@@ -1,0 +1,114 @@
+/// Draws the pieces of buildings that have no templates. A piece has its own coordinates: x to the
+/// right, y up and z to the back, seen from its front. Blocks are those of the buildings' data.
+namespace redback
+
+pub fn Piece.x_of(q: Piece, x: i32, z: i32) -> i32 { match q.front { WEST => q.at.x1 - z, EAST => q.at.x0 + z, _ => q.at.x0 + x } }
+pub fn Piece.z_of(q: Piece, x: i32, z: i32) -> i32 { match q.front { NORTH => q.at.z1 - z, SOUTH => q.at.z0 + z, _ => q.at.z0 + x } }
+pub fn Piece.y_of(q: Piece, y: i32) -> i32 { q.at.y0 + y }
+/// Whether the front faces north or south.
+pub fn Piece.upright(q: Piece) -> bool { q.front == NORTH || q.front == SOUTH }
+
+/// A side for the front of a building.
+pub fn Java.side(mut r: Java) -> u8 { match r.below(4) { 0 => NORTH, 1 => EAST, 2 => SOUTH, _ => WEST } }
+
+// Growing: a building starts with one piece and goes on at its doors.
+
+/// Width, height, length, and how far the corner is to the side of the door and below it.
+@derive(Copy) pub struct Size { pub w: i32, pub h: i32, pub l: i32, pub left: i32 = 1, pub down: i32 = 1 }
+
+/// The box of something that starts at a door.
+pub fn Size.at(s: Size, x: i32, y: i32, z: i32, side: u8) -> Extent {
+    let y0 = y - s.down
+    let y1 = y0 + s.h - 1
+    match side {
+        SOUTH => Extent { x0: x - s.left, y0, z0: z, x1: x - s.left + s.w - 1, y1, z1: z + s.l - 1 },
+        NORTH => Extent { x0: x - s.left, y0, z0: z - s.l + 1, x1: x - s.left + s.w - 1, y1, z1: z },
+        WEST => Extent { x0: x - s.l + 1, y0, z0: z - s.left, x1: x, y1, z1: z - s.left + s.w - 1 },
+        _ => Extent { x0: x, y0, z0: z - s.left, x1: x + s.l - 1, y1, z1: z - s.left + s.w - 1 },
+    }
+}
+
+@derive(Copy, std.Eq) pub enum Exit { Ahead, Left, Right }
+
+/// The place in front of a door of a piece, `up` blocks above its floor and `along` its wall, and
+/// the side that the door faces.
+pub fn Piece.door(q: Piece, way: Exit, along: i32, up: i32) -> (i32, i32, i32, u8) {
+    let to = match way {
+        .Ahead => q.front,
+        .Left => if q.upright() { WEST } else { NORTH },
+        .Right => if q.upright() { EAST } else { SOUTH },
+    }
+    let y = q.at.y0 + up
+    match to {
+        NORTH => (q.at.x0 + along, y, q.at.z0 - 1, to),
+        SOUTH => (q.at.x0 + along, y, q.at.z1 + 1, to),
+        WEST => (q.at.x0 - 1, y, q.at.z0 + along, to),
+        _ => (q.at.x1 + 1, y, q.at.z0 + along, to),
+    }
+}
+
+// Drawing.
+
+/// Puts a block at a place of the piece.
+pub fn Plot.set(mut p: Plot, q: Piece, s: u16, x: i32, y: i32, z: i32) {
+    let (bx, bz) = (q.x_of(x, z), q.z_of(x, z))
+    if !p.inside(bx, bz) { return }
+    let brick = p.kit.with { k => k.brick(s) }
+    p.lay(brick, q.front == SOUTH || q.front == WEST, match q.front { SOUTH => 2, WEST => 3, EAST => 1, _ => 0 }, bx, q.y_of(y), bz, false)
+}
+/// The block at a place of the piece by now.
+pub fn Plot.look(p: Plot, q: Piece, x: i32, y: i32, z: i32) -> u16 { p.get(q.x_of(x, z), q.y_of(y), q.z_of(x, z)) }
+
+/// Random numbers that belong to a place of the piece.
+@overflow(wrap) pub fn Plot.chance(p: Plot, q: Piece, x: i32, y: i32, z: i32, salt: u64) -> Random {
+    Random.at(p.seed.wrapping_add(salt), q.x_of(x, z), q.z_of(x, z), q.y_of(y).to_u64())
+}
+
+/// Fills the space between two places: its outside with `edge` and the rest with `inner`.
+pub fn Plot.room(mut p: Plot, q: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, edge: u16, inner: u16) {
+    // Whether it touches the chunk at all, which saves most of the work.
+    let (ax, bx, az, bz) = (q.x_of(x0, z0), q.x_of(x1, z1), q.z_of(x0, z0), q.z_of(x1, z1))
+    if std.num.max(ax, bx) < p.cx * 16 || std.num.min(ax, bx) > p.cx * 16 + 15 { return }
+    if std.num.max(az, bz) < p.cz * 16 || std.num.min(az, bz) > p.cz * 16 + 15 { return }
+    for x in x0..x1 + 1 {
+        for z in z0..z1 + 1 {
+            if !p.inside(q.x_of(x, z), q.z_of(x, z)) { continue }
+            for y in y0..y1 + 1 {
+                let side = x == x0 || x == x1 || y == y0 || y == y1 || z == z0 || z == z1
+                p.set(q, if side { edge } else { inner }, x, y, z)
+            }
+        }
+    }
+}
+pub fn Plot.box(mut p: Plot, q: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, s: u16) { p.room(q, x0, y0, z0, x1, y1, z1, s, s) }
+
+/// Boxes of one block, as six numbers each.
+pub fn Plot.boxes(mut p: Plot, q: Piece, s: u16, all: [i32]) {
+    let k = 0u64
+    while k < all.len() {
+        p.box(q, all[k], all[k + 1], all[k + 2], all[k + 3], all[k + 4], all[k + 5], s)
+        k += 6
+    }
+}
+
+/// Continues a column down to the ground.
+pub fn Plot.stand(mut p: Plot, q: Piece, s: u16, x: i32, y: i32, z: i32) {
+    let k = y
+    if !p.inside(q.x_of(x, z), q.z_of(x, z)) { return }
+    while q.y_of(k) > -60 {
+        let there = p.look(q, x, k, z)
+        if !is_open(there) && !p.replaceable(there) { return }
+        p.set(q, s, x, k, z)
+        k -= 1
+    }
+}
+
+/// A chest with a table of loot that faces a side of the piece.
+pub fn Plot.chest(mut p: Plot, q: Piece, s: u16, x: i32, y: i32, z: i32, loot: u32) {
+    p.set(q, s, x, y, z)
+    p.note(q.x_of(x, z), q.y_of(y), q.z_of(x, z), .Loot, loot)
+}
+pub fn Plot.spawner(mut p: Plot, q: Piece, x: i32, y: i32, z: i32, mob: u32) {
+    p.set(q, parts.SPAWNER, x, y, z)
+    p.note(q.x_of(x, z), q.y_of(y), q.z_of(x, z), .Spawns, mob)
+}

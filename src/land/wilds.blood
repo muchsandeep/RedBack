@@ -1,0 +1,519 @@
+/// What forms and grows in the Nether: glowstone, basalt, pools and falls of lava, ores, fires, huge
+/// fungi, vines and plants.
+///
+/// As on the surface, whether something starts at a place is decided by the bare land and random
+/// numbers alone, so that all chunks it reaches into agree. A column may be read as it is by now,
+/// because it is only ever made by one chunk.
+namespace redback
+
+/// Openings above each other that are looked at.
+priv const LEDGES: i32 = 6
+
+/// The basalt and lava that reach into the chunk. Buildings come after it.
+pub fn Plot.deep_stone(mut p: Plot) { for i in 0i32..9 { p.basalt(p.cx + i / 3 - 1, p.cz + i % 3 - 1) } }
+/// Everything else.
+pub fn Plot.deep_life(mut p: Plot) {
+    for i in 0i32..9 { p.deep_ground(p.cx + i / 3 - 1, p.cz + i % 3 - 1) }
+    for i in 0i32..9 { p.deep_plants(p.cx + i / 3 - 1, p.cz + i % 3 - 1) }
+}
+
+/// A place where something may start. Each has random numbers of its own.
+@derive(Copy) priv struct Sprout { x: i32, y: i32, z: i32, b: u8, r: Random }
+
+/// A spot in the chunk at `ox`, `oz` at any height from `low` to `high`.
+priv fn Plot.anywhere(p: Plot, mut all: Random, ox: i32, oz: i32, low: i32, high: i32) -> Sprout {
+    let r = Random.new(all.next())
+    let x = ox * 16 + r.below(16)
+    let z = oz * 16 + r.below(16)
+    let y = r.between(low, high)
+    Sprout { x, y, z, b: p.biome(x, y, z), r }
+}
+
+/// A spot right above the ground of the opening with number `layer`, counted from the roof, if
+/// there is one in reach of the chunk.
+priv fn Plot.ledge(p: Plot, mut all: Random, ox: i32, oz: i32, layer: i32, reach: i32) -> Option<Sprout> {
+    let s = p.anywhere(mut all, ox, oz, 0, 0)
+    if !p.near(s.x, s.z, reach) { return .None }
+    let found = 0i32
+    let above = AIR
+    let y = DEEP_HEIGHT - 1
+    while y > 0 {
+        let here = p.bare(s.x, y, s.z)
+        if !is_open(here) && is_open(above) && here != BLOCK_BEDROCK {
+            if found == layer { return .Some(Sprout { y: y + 1, ..s }) }
+            found += 1
+        }
+        above = here
+        y -= 1
+    }
+    .None
+}
+
+/// Whether some of a chunk is this biome.
+priv fn Plot.reaches(p: Plot, ox: i32, oz: i32, b: u8) -> bool {
+    for i in 0i32..16 { if p.biome(ox * 16 + i / 4 * 4, 64, oz * 16 + i % 4 * 4) == b { return true } }
+    false
+}
+
+// Stone.
+
+/// Basalt: deltas with pools of lava, columns, pillars and patches in the netherrack.
+priv fn Plot.basalt(mut p: Plot, ox: i32, oz: i32) {
+    let r = Random.at(p.seed, ox, oz, 40)
+    for _ in 0..10 {
+        let s = p.anywhere(mut r, ox, oz, 0, DEEP_HEIGHT - 1)
+        if s.b == SOUL_SAND_VALLEY && p.near(s.x, s.z, 3) { p.pillar(mut s) }
+    }
+    if !p.reaches(ox, oz, BASALT_DELTAS) { return }
+    for layer in 0..LEDGES { for _ in 0..40 {
+        if p.ledge(mut r, ox, oz, layer, 9) is .Some(s) && s.b == BASALT_DELTAS { p.delta(s) }
+    } }
+    for layer in 0..LEDGES { for i in 0..6 {
+        if p.ledge(mut r, ox, oz, layer, 11) is .Some(s) && s.b == BASALT_DELTAS { p.basalt_columns(s, i >= 4) }
+    } }
+    for i in 0..100 {
+        let s = p.anywhere(mut r, ox, oz, 0, DEEP_HEIGHT - 1)
+        if s.b == BASALT_DELTAS && p.near(s.x, s.z, 7) { p.lens(mut s, if i < 75 { BLOCK_BASALT } else { BLOCK_BLACKSTONE }) }
+    }
+}
+
+/// Turns ground that has something on all sides but above into magma, and next to it into lava.
+priv fn Plot.delta(mut p: Plot, s: Sprout) {
+    let r = s.r
+    let edge = r.unit() < 0.9
+    let rx = r.below(3)
+    let rz = r.below(3)
+    let wide = r.between(3, 7)
+    let long = r.between(3, 7)
+    let (mx, mz) = if edge { (rx, rz) } else { (0i32, 0i32) }
+    for i in -wide..wide + 1 { for j in -long..long + 1 {
+        if i.abs() + j.abs() > std.num.max(wide, long) { continue }
+        let (x, z) = (s.x + i, s.z + j)
+        if mx != 0 && mz != 0 && p.sunk(x, s.y, z) { p.put(x, s.y, z, BLOCK_MAGMA) }
+        // The first of the two has to be ground as well, but that may be in another chunk.
+        if p.inside(x + mx, z + mz) && p.dented(x, s.y, z) && p.sunk(x + mx, s.y, z + mz) { p.put(x + mx, s.y, z + mz, BLOCK_LAVA) }
+    } }
+}
+
+/// Whether the bare land is closed at the sides and below, and open above.
+priv fn Plot.dented(p: Plot, x: i32, y: i32, z: i32) -> bool {
+    p.bare(x, y + 1, z) == AIR && p.bare(x, y - 1, z) != AIR && !p.touches(x, y, z, AIR)
+}
+priv fn Plot.sunk(p: Plot, x: i32, y: i32, z: i32) -> bool {
+    let here = p.get(x, y, z)
+    y >= 2 && here != OUTSIDE && here != BLOCK_LAVA && here != BLOCK_BEDROCK && p.dented(x, y, z)
+}
+
+/// Whether it is air, or the lava of the sea.
+priv fn is_passable(b: u16, y: i32) -> bool { b == AIR || (b == BLOCK_LAVA && y <= 32) }
+priv fn holds_basalt(b: u16) -> bool { !is_open(b) && b != OUTSIDE && b != BLOCK_BEDROCK && b != BLOCK_MAGMA && b != BLOCK_SOUL_SAND }
+
+priv fn Plot.basalt_columns(mut p: Plot, s: Sprout, large: bool) {
+    if !holds_basalt(p.bare(s.x, s.y - 1, s.z)) { return }
+    let r = s.r
+    let tall = if large { r.between(5, 10) } else { r.between(1, 4) }
+    let dense = r.unit() < 0.9
+    let wide = std.num.min(tall, if dense { 5 } else { 8 })
+    for _ in 0..if dense { 50u64 } else { 15 } {
+        let dx = r.between(-wide, wide)
+        let dz = r.between(-wide, wide)
+        let reach = if large { r.between(2, 3) } else { 1 }
+        let up = tall - dx.abs() - dz.abs()
+        if up < 0 || !p.near(s.x + dx, s.z + dz, reach) { continue }
+        for i in -reach..reach + 1 { for j in -reach..reach + 1 {
+            let far = i.abs() + j.abs()
+            p.basalt_column(s.x + dx + i, s.y, s.z + dz + j, up - far / 2, far)
+        } }
+    }
+}
+
+/// Raises the ground at a place by `up` blocks. The ground is looked for `far` blocks up or down.
+priv fn Plot.basalt_column(mut p: Plot, x: i32, from: i32, z: i32, up: i32, far: i32) {
+    if !p.inside(x, z) { return }
+    let (y, left) = (from, far)
+    if is_passable(p.get(x, y, z), y) {
+        while !is_passable(p.get(x, y, z), y) || !holds_basalt(p.get(x, y - 1, z)) {
+            if left <= 0 || y < 3 { return }
+            left -= 1
+            y -= 1
+        }
+    } else {
+        while p.get(x, y, z) != AIR {
+            if left <= 0 || !holds_basalt(p.get(x, y, z)) || y >= DEEP_HEIGHT - 6 { return }
+            left -= 1
+            y += 1
+        }
+    }
+    for i in 0..up + 1 {
+        let here = p.get(x, y + i, z)
+        if is_passable(here, y + i) { p.put(x, y + i, z, BLOCK_BASALT) } else if here != BLOCK_BASALT { return }
+    }
+}
+
+/// A pillar of basalt from a roof down to the ground, with a foot.
+priv fn Plot.pillar(mut p: Plot, mut s: Sprout) {
+    if p.bare(s.x, s.y, s.z) != AIR || p.bare(s.x, s.y + 1, s.z) == AIR || s.y > DEEP_HEIGHT - 6 { return }
+    let sides: [bool; 4] = [true; 4]
+    let y = s.y
+    while y > 1 && p.bare(s.x, y, s.z) == AIR {
+        p.put(s.x, y, s.z, BLOCK_BASALT)
+        for k in 0..4u64 {
+            if !sides[k] { continue }
+            sides[k] = !s.r.one_in(10)
+            if sides[k] { p.put(s.x + STEP_X[k], y, s.z + STEP_Z[k], BLOCK_BASALT) }
+        }
+        y -= 1
+    }
+    if y <= 1 { return }
+    for k in 0..4u64 { if s.r.one_in(2) { p.put(s.x + STEP_X[k], y + 1, s.z + STEP_Z[k], BLOCK_BASALT) } }
+    for i in -3..4i32 { for j in -3..4i32 {
+        if s.r.below(10) >= 10 - i.abs() * j.abs() { continue }
+        let (x, z) = (s.x + i, s.z + j)
+        let h = y
+        while h > y - 3 && p.get(x, h - 1, z) == AIR { h -= 1 }
+        if p.get(x, h - 1, z) != AIR { p.put(x, h, z, BLOCK_BASALT) }
+    } }
+}
+
+/// Turns netherrack around a place into another stone.
+priv fn Plot.lens(mut p: Plot, mut s: Sprout, block: u16) {
+    let y = s.y
+    while y > 1 && p.bare(s.x, y, s.z) != BLOCK_NETHERRACK { y -= 1 }
+    if y <= 1 { return }
+    let a = s.r.between(3, 7)
+    let b = s.r.between(3, 7)
+    let c = s.r.between(3, 7)
+    let far = std.num.max(a, std.num.max(b, c))
+    for x in std.num.max(s.x - a, p.cx * 16)..std.num.min(s.x + a, p.cx * 16 + 15) + 1 {
+        for z in std.num.max(s.z - c, p.cz * 16)..std.num.min(s.z + c, p.cz * 16 + 15) + 1 {
+            let left = std.num.min(b, far - (x - s.x).abs() - (z - s.z).abs())
+            for k in -left..left + 1 { if p.get(x, y + k, z) == BLOCK_NETHERRACK { p.put(x, y + k, z, block) } }
+        }
+    }
+}
+
+// In the ground and on the roofs.
+
+priv fn Plot.deep_ground(mut p: Plot, ox: i32, oz: i32) {
+    let r = Random.at(p.seed, ox, oz, 41)
+    let b = p.biome(ox * 16 + 8, 64, oz * 16 + 8)
+    let rich = if b == BASALT_DELTAS { 2i32 } else { 1 }
+    p.vein(mut r, ox, oz, Ore { block: BLOCK_MAGMA, deep: .None, count: 4, size: 33, low: 27, high: 36 })
+    if b == SOUL_SAND_VALLEY { p.vein(mut r, ox, oz, Ore { block: BLOCK_SOUL_SAND, deep: .None, count: 12, size: 12, low: 0, high: 31 }) }
+    if b != BASALT_DELTAS {
+        p.vein(mut r, ox, oz, Ore { block: BLOCK_GRAVEL, deep: .None, count: 2, size: 33, low: 5, high: 41 })
+        p.vein(mut r, ox, oz, Ore { block: BLOCK_BLACKSTONE, deep: .None, count: 2, size: 33, low: 5, high: 31 })
+    }
+    p.vein(mut r, ox, oz, Ore { block: BLOCK_NETHER_GOLD_ORE, deep: .None, count: 10 * rich, size: 10, low: 10, high: 117 })
+    p.vein(mut r, ox, oz, Ore { block: BLOCK_QUARTZ_ORE, deep: .None, count: 16 * rich, size: 14, low: 10, high: 117 })
+    let deep = 8 + r.below(9) + r.below(9)
+    p.debris(mut r, ox, oz, deep, 3)
+    let any = r.between(8, 119)
+    p.debris(mut r, ox, oz, any, 2)
+
+    let closed = 16 * rich
+    for i in 0..closed + 16 {
+        let s = if i < closed { p.anywhere(mut r, ox, oz, 10, 117) } else { p.anywhere(mut r, ox, oz, 4, 123) }
+        if i >= closed + 8 && s.b != BASALT_DELTAS { continue }
+        if p.near(s.x, s.z, 1) { p.deep_spring(s, if i < closed { 0 } else { 1 }) }
+    }
+    for _ in 0..r.below(6) {
+        let s = p.anywhere(mut r, ox, oz, 4, 123)
+        p.strew(mut s, BLOCK_FIRE)
+    }
+    for _ in 0..r.below(6) {
+        let s = p.anywhere(mut r, ox, oz, 4, 123)
+        if s.b != CRIMSON_FOREST { p.strew(mut s, BLOCK_SOUL_FIRE) }
+    }
+    let some = r.below(10) + 1
+    let few = r.below(some)
+    for i in 0..few + 10 {
+        let s = if i < few { p.anywhere(mut r, ox, oz, 4, 123) } else { p.anywhere(mut r, ox, oz, 0, 127) }
+        if p.near(s.x, s.z, 8) { p.glowstone(mut s) }
+    }
+}
+
+priv fn is_deep_rock(b: u16) -> bool { b == BLOCK_NETHERRACK || b == BLOCK_BASALT || b == BLOCK_BLACKSTONE }
+priv fn is_deep_wall(b: u16) -> bool { is_deep_rock(b) || b == BLOCK_SOUL_SAND || b == BLOCK_GRAVEL || b == BLOCK_MAGMA }
+
+/// A few blocks of ancient debris that nobody can see from a cave.
+priv fn Plot.debris(mut p: Plot, mut all: Random, ox: i32, oz: i32, y: i32, size: i32) {
+    let r = Random.new(all.next())
+    let x = ox * 16 + r.below(16)
+    let z = oz * 16 + r.below(16)
+    for far in 0..r.below(size + 1) {
+        let bx = x + r.between(-far, far)
+        let by = y + r.between(-far, far)
+        let bz = z + r.between(-far, far)
+        if is_deep_rock(p.get(bx, by, bz)) && !p.airy(bx, by, bz) { p.put(bx, by, bz, BLOCK_ANCIENT_DEBRIS) }
+    }
+}
+
+/// Lava that is closed in, except for `gaps` sides. It falls out of the gap as far as it can.
+priv fn Plot.deep_spring(mut p: Plot, s: Sprout, gaps: i32) {
+    let here = p.bare(s.x, s.y, s.z)
+    if !is_deep_wall(p.bare(s.x, s.y + 1, s.z)) || (here != AIR && !is_deep_wall(here)) { return }
+    let (walls, open) = (0i32, 0i32)
+    let gap: Option<u64> = .None
+    for k in 0..5u64 {
+        let next = p.bare(s.x + STEP_X[k], if k == 4 { s.y - 1 } else { s.y }, s.z + STEP_Z[k])
+        if is_deep_wall(next) { walls += 1 } else if next == AIR {
+            open += 1
+            gap = .Some(k)
+        }
+    }
+    if walls != 5 - gaps || open != gaps { return }
+    if p.inside(s.x, s.z) {
+        // A building may be there by now.
+        if p.get(s.x, s.y, s.z) != here { return }
+        p.put(s.x, s.y, s.z, BLOCK_LAVA)
+    }
+    let .Some(way) = gap else { return }
+    let (x, z) = (s.x + STEP_X[way], s.z + STEP_Z[way])
+    if p.get(x, s.y, z) != AIR { return }
+    if way < 4 { p.put(x, s.y, z, STATE_LAVA_NEXT) }
+    let y = s.y - 1
+    while y > 0 && p.get(x, y, z) == AIR {
+        p.put(x, y, z, STATE_LAVA_FALL)
+        y -= 1
+    }
+}
+
+/// Puts plants or fires around a place, where they can be.
+priv fn Plot.strew(mut p: Plot, mut s: Sprout, block: u16) {
+    if !p.near(s.x, s.z, 7) { return }
+    for _ in 0..96 {
+        let (x, y, z) = s.around()
+        p.deep_plant(x, y, z, block)
+    }
+}
+/// A place at most seven blocks away and three up or down.
+priv fn Sprout.around(mut s: Sprout) -> (i32, i32, i32) {
+    let x = s.x + s.r.below(8) - s.r.below(8)
+    let y = s.y + s.r.below(4) - s.r.below(4)
+    let z = s.z + s.r.below(8) - s.r.below(8)
+    (x, y, z)
+}
+
+priv fn Plot.deep_plant(mut p: Plot, x: i32, y: i32, z: i32, block: u16) {
+    if y >= 1 && y < DEEP_HEIGHT && p.get(x, y, z) == AIR && carries(block, p.get(x, y - 1, z)) { p.put(x, y, z, block) }
+}
+priv fn is_nylium(b: u16) -> bool { b == BLOCK_CRIMSON_NYLIUM || b == BLOCK_WARPED_NYLIUM }
+/// Whether something can be on a block.
+priv fn carries(block: u16, below: u16) -> bool {
+    match block {
+        BLOCK_FIRE => below == BLOCK_NETHERRACK,
+        BLOCK_SOUL_FIRE => below == BLOCK_SOUL_SOIL,
+        BLOCK_BROWN_MUSHROOM | BLOCK_RED_MUSHROOM => is_nylium(below) || is_deep_wall(below) || below == BLOCK_SOUL_SOIL,
+        _ => is_nylium(below) || below == BLOCK_SOUL_SOIL,
+    }
+}
+
+/// Which blocks around a place are taken by something that grows there. It may reach into other
+/// chunks.
+priv struct Marks { all: Vec<bool> }
+
+priv const MARKS_WIDE: u64 = 17
+priv const MARKS_HIGH: u64 = 20
+
+priv fn Marks.new() -> Marks {
+    let m = Marks { all: Vec.filled(MARKS_WIDE * MARKS_WIDE * MARKS_HIGH, false) }
+    m.add(0, 0, 0)
+    m
+}
+priv fn mark_index(x: i32, y: i32, z: i32) -> u64 { ((x + 8).to_u64() * MARKS_WIDE + (z + 8).to_u64()) * MARKS_HIGH + (y + 16).to_u64() }
+priv fn Marks.add(mut m: Marks, x: i32, y: i32, z: i32) { m.all[mark_index(x, y, z)] = true }
+priv fn Marks.has(m: Marks, x: i32, y: i32, z: i32) -> bool { m.all[mark_index(x, y, z)] }
+/// How many of the six blocks around one are taken.
+priv fn Marks.beside(m: Marks, x: i32, y: i32, z: i32) -> i32 {
+    let n = 0i32
+    for (dx, dy, dz) in SIX {
+        if (x + dx).abs() <= 8 && (z + dz).abs() <= 8 && m.has(x + dx, y + dy, z + dz) { n += 1 }
+    }
+    n
+}
+priv const SIX: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+priv fn Plot.glowstone(mut p: Plot, mut s: Sprout) {
+    if p.bare(s.x, s.y, s.z) != AIR || !is_deep_rock(p.bare(s.x, s.y + 1, s.z)) { return }
+    let marks = Marks.new()
+    p.fill(s.x, s.y, s.z, BLOCK_GLOWSTONE)
+    for _ in 0..1500 {
+        let x = s.r.below(8) - s.r.below(8)
+        let y = -s.r.below(12)
+        let z = s.r.below(8) - s.r.below(8)
+        if marks.has(x, y, z) || marks.beside(x, y, z) != 1 || p.bare(s.x + x, s.y + y, s.z + z) != AIR { continue }
+        marks.add(x, y, z)
+        p.fill(s.x + x, s.y + y, s.z + z, BLOCK_GLOWSTONE)
+    }
+}
+
+// Living things.
+
+priv fn Plot.deep_plants(mut p: Plot, ox: i32, oz: i32) {
+    let r = Random.at(p.seed, ox, oz, 42)
+    if p.reaches(ox, oz, CRIMSON_FOREST) || p.reaches(ox, oz, WARPED_FOREST) {
+        for layer in 0..LEDGES { for _ in 0..8 {
+            if p.ledge(mut r, ox, oz, layer, 4) is .Some(s) { p.fungus(s) }
+        } }
+        for layer in 0..LEDGES { for i in 0..10 {
+            let .Some(s) = p.ledge(mut r, ox, oz, layer, 7) else { continue }
+            if s.b == CRIMSON_FOREST && i < 6 { p.undergrowth(s, .Crimson) }
+            if s.b == WARPED_FOREST && i < 9 { p.undergrowth(s, if i < 5 { .Warped } else { .Sprouts }) }
+        } }
+        for _ in 0..10 {
+            let s = p.anywhere(mut r, ox, oz, 0, 127)
+            if !p.near(s.x, s.z, 8) { continue }
+            if s.b == CRIMSON_FOREST { p.weeping(mut s) }
+            if s.b == WARPED_FOREST { p.twisting(mut s) }
+        }
+    }
+    let roots = p.anywhere(mut r, ox, oz, 0, 127)
+    if roots.b == SOUL_SAND_VALLEY { p.strew(mut roots, BLOCK_CRIMSON_ROOTS) }
+    for block in [BLOCK_BROWN_MUSHROOM, BLOCK_RED_MUSHROOM] {
+        let s = p.anywhere(mut r, ox, oz, 0, 127)
+        if s.r.one_in(2) && (s.b == NETHER_WASTES || s.b == BASALT_DELTAS) { p.strew(mut s, block) }
+    }
+}
+
+@derive(Copy, std.Eq) priv enum Growing { Crimson, Warped, Sprouts }
+
+/// The small plants of the forests.
+priv fn Plot.undergrowth(mut p: Plot, from: Sprout, kind: Growing) {
+    let s = from
+    if !is_nylium(p.bare(s.x, s.y - 1, s.z)) { return }
+    for _ in 0..64 {
+        let (x, y, z) = s.around()
+        let n = s.r.below(if kind == .Crimson { 99 } else { 100 })
+        let block = match kind {
+            .Sprouts => BLOCK_NETHER_SPROUTS,
+            .Crimson => if n < 87 { BLOCK_CRIMSON_ROOTS } else if n < 98 { BLOCK_CRIMSON_FUNGUS } else { BLOCK_WARPED_FUNGUS },
+            .Warped => if n < 85 { BLOCK_WARPED_ROOTS } else if n < 98 { BLOCK_WARPED_FUNGUS } else if n < 99 { BLOCK_CRIMSON_ROOTS } else { BLOCK_CRIMSON_FUNGUS },
+        }
+        p.deep_plant(x, y, z, block)
+    }
+}
+
+/// Puts a block of a huge fungus, which may take the place of small plants.
+priv fn Plot.flesh(mut p: Plot, x: i32, y: i32, z: i32, block: u16) {
+    match p.get(x, y, z) {
+        there if is_open(there) => p.put(x, y, z, block),
+        BLOCK_CRIMSON_ROOTS | BLOCK_WARPED_ROOTS | BLOCK_CRIMSON_FUNGUS | BLOCK_WARPED_FUNGUS | BLOCK_NETHER_SPROUTS
+            | BLOCK_WEEPING_VINES | BLOCK_TWISTING_VINES | BLOCK_FIRE => p.put(x, y, z, block),
+        _ => {},
+    }
+}
+
+/// A huge fungus: a stem and a hat with lights in it.
+priv fn Plot.fungus(mut p: Plot, s: Sprout) {
+    let crimson = s.b == CRIMSON_FOREST
+    if !crimson && s.b != WARPED_FOREST { return }
+    if p.bare(s.x, s.y - 1, s.z) != (if crimson { BLOCK_CRIMSON_NYLIUM } else { BLOCK_WARPED_NYLIUM }) { return }
+    let r = s.r
+    let tall = r.between(4, 13)
+    if r.one_in(12) { tall *= 2 }
+    if s.y + tall + 1 >= DEEP_HEIGHT { return }
+    let huge = r.unit() < 0.06
+    let thick = if huge { 1i32 } else { 0 }
+    let hat = if crimson { BLOCK_NETHER_WART_BLOCK } else { BLOCK_WARPED_WART_BLOCK }
+    let stem = if crimson { BLOCK_CRIMSON_STEM } else { BLOCK_WARPED_STEM }
+    for i in -thick..thick + 1 { for j in -thick..thick + 1 {
+        for k in 0..tall { if !(huge && i != 0 && j != 0) || r.unit() < 0.1 { p.flesh(s.x + i, s.y + k, s.z + j, stem) } }
+    } }
+    let deep = std.num.min(r.below(1 + tall / 3) + 5, tall)
+    let start = tall - deep
+    // Where the layer below has blocks of the hat, for those that hang down.
+    let hung: [bool; 81] = [false; 81]
+    for k in start..tall + 1 {
+        let wide = if k < tall - r.below(3) { 2i32 } else { 1 }
+        if deep > 8 && k < start + 4 { wide = 3 }
+        if huge { wide += 1 }
+        for i in -wide..wide + 1 { for j in -wide..wide + 1 {
+            let (x, y, z) = (s.x + i, s.y + k, s.z + j)
+            let at = ((i + 4) * 9 + j + 4).to_u64()
+            let (ex, ez) = (i.abs() == wide, j.abs() == wide)
+            let within = !ex && !ez && k != tall
+            let vine = false
+            if k < start + 3 {
+                if within { continue }
+                if hung[at] { p.flesh(x, y, z, hat) }
+                else if r.unit() < 0.15 {
+                    hung[at] = true
+                    p.flesh(x, y, z, hat)
+                    vine = crimson && r.one_in(11)
+                }
+            } else {
+                // How often there is a light, a block of the hat, and a vine below that.
+                let (light, full, hanging) = if within { (0.1f64, 0.2f64, 0.1f64) } else if ex && ez { (0.01f64, 0.7f64, 0.083f64) } else { (0.0005f64, 0.98f64, 0.07f64) }
+                if r.unit() < light { p.flesh(x, y, z, BLOCK_SHROOMLIGHT) }
+                else if r.unit() < full {
+                    p.flesh(x, y, z, hat)
+                    vine = crimson && r.unit() < hanging
+                }
+            }
+            if vine {
+                let long = r.between(1, 5)
+                if r.one_in(7) { long *= 2 }
+                p.hang_vines(x, y - 1, z, long)
+            }
+        } }
+    }
+}
+
+priv fn Plot.hang_vines(mut p: Plot, x: i32, y: i32, z: i32, long: i32) {
+    for i in 0..long {
+        if p.get(x, y - i, z) != AIR { return }
+        p.put(x, y - i, z, BLOCK_WEEPING_VINES)
+    }
+}
+
+priv fn holds_vines(b: u16) -> bool { b == BLOCK_NETHERRACK || b == BLOCK_NETHER_WART_BLOCK }
+
+/// Wart blocks on a roof, and vines that hang from it.
+priv fn Plot.weeping(mut p: Plot, mut s: Sprout) {
+    if p.bare(s.x, s.y, s.z) != AIR || !holds_vines(p.bare(s.x, s.y + 1, s.z)) { return }
+    let marks = Marks.new()
+    p.fill(s.x, s.y, s.z, BLOCK_NETHER_WART_BLOCK)
+    for _ in 0..200 {
+        let x = s.r.below(6) - s.r.below(6)
+        let y = s.r.below(2) - s.r.below(5)
+        let z = s.r.below(6) - s.r.below(6)
+        if marks.has(x, y, z) || p.bare(s.x + x, s.y + y, s.z + z) != AIR { continue }
+        let n = marks.beside(x, y, z)
+        for (dx, dy, dz) in SIX { if holds_vines(p.bare(s.x + x + dx, s.y + y + dy, s.z + z + dz)) { n += 1 } }
+        if n != 1 { continue }
+        marks.add(x, y, z)
+        p.fill(s.x + x, s.y + y, s.z + z, BLOCK_NETHER_WART_BLOCK)
+    }
+    for _ in 0..100 {
+        let x = s.x + s.r.below(8) - s.r.below(8)
+        let y = s.y + s.r.below(2) - s.r.below(7)
+        let z = s.z + s.r.below(8) - s.r.below(8)
+        let long = vine_length(mut s.r)
+        if holds_vines(p.get(x, y + 1, z)) { p.hang_vines(x, y, z, long) }
+    }
+}
+
+priv fn vine_length(mut r: Random) -> i32 {
+    let long = r.between(1, 8)
+    if r.one_in(6) { long *= 2 }
+    if r.one_in(5) { 1 } else { long }
+}
+
+/// Vines that grow up from the ground.
+priv fn Plot.twisting(mut p: Plot, mut s: Sprout) {
+    if p.bare(s.x, s.y, s.z) != AIR || !roots_in(p.bare(s.x, s.y - 1, s.z)) { return }
+    for _ in 0..64 {
+        let x = s.x + s.r.between(-8, 8)
+        let y = s.y + s.r.between(-4, 4)
+        let z = s.z + s.r.between(-8, 8)
+        let long = vine_length(mut s.r)
+        while y > 1 && p.get(x, y, z) == AIR { y -= 1 }
+        if !roots_in(p.get(x, y, z)) { continue }
+        for i in 1..long + 1 {
+            if p.get(x, y + i, z) != AIR { break }
+            p.put(x, y + i, z, BLOCK_TWISTING_VINES)
+        }
+    }
+}
+priv fn roots_in(b: u16) -> bool { b == BLOCK_NETHERRACK || b == BLOCK_WARPED_NYLIUM || b == BLOCK_WARPED_WART_BLOCK }

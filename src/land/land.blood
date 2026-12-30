@@ -1,0 +1,241 @@
+/// Puts the land of a chunk together: ground, water, veins of ore, the surface and caves. What
+/// grows on it comes later, because that reaches across the borders of chunks.
+namespace redback
+
+/// The number of blocks of a chunk.
+pub const LAND: u64 = 98304
+
+/// Points of the grid along the height.
+priv const LEVELS: u64 = 49
+/// The values at a point: the density, the thin tunnels and the veins of ore.
+@derive(Copy) priv struct Point { solid: f64 = 0.0, noodle: f64 = 0.0, thickness: f64 = 0.0, ridge_a: f64 = 0.0, ridge_b: f64 = 0.0, veins: f64 = 0.0, vein_a: f64 = 0.0, vein_b: f64 = 0.0 }
+
+priv fn Point.blend(a: Point, b: Point, t: f64) -> Point {
+    Point {
+        solid: blend(a.solid, b.solid, t), noodle: blend(a.noodle, b.noodle, t), thickness: blend(a.thickness, b.thickness, t),
+        ridge_a: blend(a.ridge_a, b.ridge_a, t), ridge_b: blend(a.ridge_b, b.ridge_b, t),
+        veins: blend(a.veins, b.veins, t), vein_a: blend(a.vein_a, b.vein_a, t), vein_b: blend(a.vein_b, b.vein_b, t),
+    }
+}
+
+/// Everything a task needs to make land.
+pub struct Digger {
+    pub m: Memory,
+    pub water: Aquifer,
+    pub s: Surface,
+    pub carver: Carver,
+    /// What shapes the ground around buildings, and whether it does now.
+    pub beard: Beard,
+    pub shaped: bool,
+    ores: Family,
+    lines: Lines,
+    pub mines: Mines,
+    /// 5 x 5 columns of points, four blocks apart.
+    grid: Vec<Point>,
+    /// Which of them matter.
+    needed: Vec<bool>,
+}
+
+pub fn Digger.new(g: Ground, data: [u8], wobble: u64) -> Digger {
+    let r = g.n.root.named(source_name(data, .Ore))
+    Digger {
+        m: Memory.new(), water: Aquifer.new(g, data), s: Surface.new(g, data, wobble), carver: Carver.new(), beard: Beard.new(),
+        shaped: false, ores: r.family(), lines: Lines.new(), mines: Mines.new(), grid: Vec.filled(25 * LEVELS, Point {}), needed: Vec.filled(25 * LEVELS, false),
+    }
+}
+
+/// Whether a point of the grid is a corner of the cell that is wanted, if only one is.
+priv fn is_wanted(cell: Option<i32>, i: i32, j: i32) -> bool {
+    let c = cell ?? { return true }
+    (i == c >> 2 || i == (c >> 2) + 1) && (j == (c & 3) || j == (c & 3) + 1)
+}
+
+/// Finds the points that matter, which are the corners of cells that may not be all air. The others
+/// get a density that is low enough.
+priv fn Digger.sift(mut d: Digger, g: Ground, cx: i32, cz: i32, cell: Option<i32>) {
+    for n in 0i32..25 {
+        if !is_wanted(cell, n / 5, n % 5) { continue }
+        let c = d.m.columns[g.column(mut d.m, cx * 16 + n / 5 * 4, cz * 16 + n % 5 * 4)]
+        for k in 0..LEVELS {
+            let at = n.to_u64() * LEVELS + k
+            d.grid[at] = Point { solid: c.most(k.to_i32() * 8 - 64), noodle: -1.0 }
+            d.needed[at] = false
+        }
+    }
+    let (first, last) = if cell is .Some(c) { (c, c + 1) } else { (0i32, 16i32) }
+    for n in first..last {
+        let a = ((n >> 2) * 5 + (n & 3)).to_u64() * LEVELS
+        for k in 0..LEVELS - 1 {
+            // What lies above all water is air as soon as it is not ground. Water also flows between
+            // bodies of rock, where the density counts down to this.
+            let base = k.to_i32() * 8 - 64
+            let enough: f64 = if base >= d.water.open && !(d.shaped && d.beard.any(base, base + 7)) { 0.0 } else { -1.6 }
+            let used = false
+            for p in [a, a + LEVELS, a + LEVELS * 5, a + LEVELS * 6] { if d.grid[p + k].solid > enough || d.grid[p + k + 1].solid > enough { used = true } }
+            if !used { continue }
+            for p in [a, a + LEVELS, a + LEVELS * 5, a + LEVELS * 6] {
+                d.needed[p + k] = true
+                d.needed[p + k + 1] = true
+            }
+        }
+    }
+}
+
+/// Works out the values at the corners of the grid, or only those around one cell.
+priv fn Digger.measure(mut d: Digger, g: Ground, cx: i32, cz: i32, cell: Option<i32>) {
+    d.sift(g, cx, cz, cell)
+    for n in 0i32..25 {
+        let (i, j) = (n / 5, n % 5)
+        if !is_wanted(cell, i, j) { continue }
+        let (bx, bz) = (cx * 16 + i * 4, cz * 16 + j * 4)
+        let column = g.column(mut d.m, bx, bz)
+        let c = d.m.columns[column]
+        let (x, z) = (bx.to_f64(), bz.to_f64())
+        d.lines.move_on()
+        for k in 0..LEVELS {
+            let by = k.to_i32() * 8 - 64
+            let y = by.to_f64()
+            if !d.needed[n.to_u64() * LEVELS + k] { continue }
+            let p = Point { noodle: -1.0, solid: g.density(mut d.lines, c, bx, by, bz) }
+            if by >= -60 && by < 51 {
+                p.veins = g.along(mut d.lines, .OreVeininess, x * 1.5, y * 1.5, z * 1.5)
+                p.vein_a = g.along(mut d.lines, .OreVeinA, x * 4.0, y * 4.0, z * 4.0)
+                p.vein_b = g.along(mut d.lines, .OreVeinB, x * 4.0, y * 4.0, z * 4.0)
+            }
+            d.grid[n.to_u64() * LEVELS + k] = p
+        }
+    }
+    // The thin tunnels only matter where there is ground around for them.
+    let fine = 2.6666666666666665f64
+    for n in 0i32..25 {
+        let (i, j) = (n / 5, n % 5)
+        if !is_wanted(cell, i, j) { continue }
+        d.lines.move_on()
+        for k in 0..LEVELS {
+            let by = k.to_i32() * 8 - 64
+            let at = n.to_u64() * LEVELS + k
+            if by < -60 || !d.needed[at] || cell.is_none() && !d.beside_ground(i, j, k.to_i32()) { continue }
+            let (x, y, z) = ((cx * 16 + i * 4).to_f64(), by.to_f64(), (cz * 16 + j * 4).to_f64())
+            d.grid[at].noodle = g.along(mut d.lines, .Noodle, x, y, z)
+            d.grid[at].thickness = g.along(mut d.lines, .NoodleThickness, x, y, z) * -0.025 - 0.07500000000000001
+            d.grid[at].ridge_a = g.along(mut d.lines, .NoodleRidgeA, x * fine, y * fine, z * fine)
+            d.grid[at].ridge_b = g.along(mut d.lines, .NoodleRidgeB, x * fine, y * fine, z * fine)
+        }
+    }
+}
+
+/// Whether any point next to a point of the grid is ground or nearly so.
+priv fn Digger.beside_ground(d: Digger, i: i32, j: i32, k: i32) -> bool {
+    for a in std.num.max(i - 1, 0)..std.num.min(i + 2, 5) {
+        for b in std.num.max(j - 1, 0)..std.num.min(j + 2, 5) {
+            for c in std.num.max(k - 1, 0)..std.num.min(k + 2, 49) {
+                if d.grid[((a * 5 + b) * 49 + c).to_u64()].solid > -0.5 { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The ore of large veins at a place in the ground, or stone.
+priv fn Digger.vein(d: Digger, g: Ground, below: Point, above: Point, u: f64, x: i32, y: i32, z: i32) -> u16 {
+    let kind = blend(below.veins, above.veins, u)
+    let copper = kind > 0.0
+    let (low, high) = if copper { (0i32, 50i32) } else { (-60i32, -8i32) }
+    if y < low || y > high { return BLOCK_STONE }
+    let edge = std.num.min(y - low, high - y)
+    if kind.abs() + between(edge.to_f64(), 0.0, 20.0, -0.2, 0.0) < 0.4000000059604645 { return BLOCK_STONE }
+    let r = d.ores.at(x, y, z)
+    if r.short() > 0.699999988079071 { return BLOCK_STONE }
+    let a = blend(below.vein_a, above.vein_a, u).abs()
+    let b = blend(below.vein_b, above.vein_b, u).abs()
+    if std.f64.max(a, b) - 0.07999999821186066 >= 0.0 { return BLOCK_STONE }
+    if r.short() < between(kind.abs(), 0.4000000059604645, 0.6000000238418579, 0.10000000149011612, 0.30000001192092896)
+        && g.n.at(.OreGap, x.to_f64(), y.to_f64(), z.to_f64()) > -0.30000001192092896 {
+        let rare = r.short() < 0.019999999552965164
+        return if copper { if rare { BLOCK_RAW_COPPER_BLOCK } else { BLOCK_COPPER_ORE } } else if rare { BLOCK_RAW_IRON_BLOCK } else { BLOCK_DEEPSLATE_IRON_ORE }
+    }
+    if copper { BLOCK_GRANITE } else { BLOCK_TUFF }
+}
+
+/// The values of a point in a cell whose lowest corner is number `p`.
+priv fn Digger.between_corners(d: Digger, p: u64, u: f64, v: f64) -> Point {
+    Point.blend(Point.blend(d.grid[p], d.grid[p + LEVELS * 5], u), Point.blend(d.grid[p + LEVELS], d.grid[p + LEVELS * 6], u), v)
+}
+
+/// Fills a column with ground and water, and notes its top.
+priv fn Digger.fill_column(mut d: Digger, g: Ground, x: i32, z: i32) {
+    // Blend the four corners around the column.
+    let corner = (((x & 15) >> 2) * 5 + ((z & 15) >> 2)).to_u64() * LEVELS
+    let u = (x & 3).to_f64() * 0.25
+    let v = (z & 3).to_f64() * 0.25
+    let line: [f64; 49] = [0.0; 49]
+    for k in 0..LEVELS {
+        let p = corner + k
+        line[k] = blend(blend(d.grid[p].solid, d.grid[p + LEVELS * 5].solid, u), blend(d.grid[p + LEVELS].solid, d.grid[p + LEVELS * 6].solid, u), v)
+    }
+    let top = -65i32
+    if d.shaped { d.beard.column(x, z) }
+    for k in 0..LEVELS - 1 {
+        let base = k.to_i32() * 8 - 64
+        let shaped = d.shaped && d.beard.any(base, base + 7)
+        if line[k] <= 0.0 && line[k + 1] <= 0.0 && base >= d.water.open && !shaped { continue }
+        let below = d.between_corners(corner + k, u, v)
+        let above = d.between_corners(corner + k + 1, u, v)
+        if line[k] > 0.0 && line[k + 1] > 0.0 && below.noodle < 0.0 && above.noodle < 0.0 && !shaped {
+            // All ground.
+            top = base + 7
+            let plain = below.veins.abs() < 0.4 && above.veins.abs() < 0.4
+            for q in 0i32..8 { d.s.put(x, base + q, z, if plain || base + q > 50 || base + q < -60 { BLOCK_STONE } else { d.vein(g, below, above, q.to_f64() * 0.125, x, base + q, z) }) }
+            continue
+        }
+        for q in 0i32..8 {
+            let y = base + q
+            let w = q.to_f64() * 0.125
+            let near = (0.64 * blend(below.solid, above.solid, w)).clamp(-1.0, 1.0)
+            let solid = near / 2.0 - near * near * near / 24.0
+            if solid > -0.15 && blend(below.noodle, above.noodle, w) >= 0.0 {
+                let a = blend(below.ridge_a, above.ridge_a, w).abs()
+                let b = blend(below.ridge_b, above.ridge_b, w).abs()
+                solid = std.f64.min(solid, blend(below.thickness, above.thickness, w) + 1.5 * std.f64.max(a, b))
+            }
+            if shaped { solid += d.beard.at(y) }
+            let block = d.water.fill(g, mut d.m, x, y, z, solid) ?? if y <= 50 && y >= -60 { d.vein(g, below, above, w, x, y, z) } else { BLOCK_STONE }
+            if block == AIR { continue }
+            top = y
+            d.s.put(x, y, z, block)
+        }
+    }
+    d.s.tops[column_index(x, z)] = top
+}
+
+/// Works out one column of blocks on its own and returns the height of its highest.
+priv fn Digger.probe(mut d: Digger, g: Ground, x: i32, z: i32) -> i32 {
+    let (cx, cz) = (x >> 4, z >> 4)
+    if d.s.blocks.len() == 0 { d.s.blocks = Vec.filled(LAND, AIR) }
+    for y in BOTTOM..BOTTOM + HEIGHT { d.s.put(x, y, z, AIR) }
+    d.water.start(g, mut d.m, cx, cz)
+    d.measure(g, cx, cz, .Some(((x & 15) >> 2) * 4 + ((z & 15) >> 2)))
+    d.fill_column(g, x, z)
+    d.s.top(x, z)
+}
+
+/// The height above the bare ground or water at a place, without surface, caves and buildings.
+pub fn Digger.height(mut d: Digger, g: Ground, x: i32, z: i32) -> i32 { d.probe(g, x, z) + 1 }
+
+/// The height above the bare ground, which may be under water.
+pub fn Digger.bed(mut d: Digger, g: Ground, x: i32, z: i32) -> i32 {
+    let y = d.probe(g, x, z)
+    while y > BOTTOM && is_open(d.s.get(x, y, z)) { y -= 1 }
+    y + 1
+}
+
+/// Makes the land of a chunk with its surface and caves.
+pub fn Digger.dig(mut d: Digger, g: Ground, seed: u64, cx: i32, cz: i32) -> Vec<u16> {
+    d.s.start(Vec.filled(LAND, AIR), cx, cz, false)
+    d.water.start(g, mut d.m, cx, cz)
+    d.measure(g, cx, cz, .None)
+    for i in 0i32..256 { d.fill_column(g, cx * 16 + (i >> 4), cz * 16 + (i & 15)) }
+    d.s.build(g, mut d.m)
+    d.carver.run(g, mut d.m, mut d.water, mut d.s, seed)
+    std.mem.take(mut d.s.blocks)
+}

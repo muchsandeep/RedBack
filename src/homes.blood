@@ -1,0 +1,335 @@
+/// Where creatures come from and where they stay: the animals of a new chunk, those of buildings,
+/// monsters in the dark, spawners, and all that is saved with the chunks.
+namespace redback
+
+/// Creatures of a chunk appear when a player is this close, in chunks.
+priv const HOME_REACH: u64 = 6
+/// Tries to find a place for a monster, per player and tick.
+priv const TRIES: i32 = 4
+/// Chunks per player and tick in which it looks for creatures that have not appeared yet.
+priv const LOOKS: u64 = 16
+/// Ticks between two looks at spawners.
+priv const SPAWNER_TICKS: u64 = 40
+/// What is saved about one creature.
+priv const MOB_RECORD: u64 = 44
+
+/// The most creatures of each category around one player.
+priv fn Category.most(c: Category) -> i32 { match c { .Monster => 70, .Animal => 10, .Ambient => 15, .Water => 12, .Other => 0 } }
+
+/// How many creatures of each category are around a player.
+@derive(Copy) pub struct Crowd { counts: [i32; 5] }
+pub fn Crowd.none() -> Crowd { Crowd { counts: [0; 5] } }
+
+pub fn Game.settle_mobs(mut g: Game) {
+    g.see_off()
+    if g.ticks % 20 == 0 { g.count_mobs() }
+    // Chunks are saved one after the other. Whole rounds take minutes.
+    if g.ticks % 4 == 0 && g.world.chunks.len() > 0 {
+        let c = g.ticks / 4 % g.world.chunks.len()
+        if g.world.chunks[c].inhabited { g.save_mobs_of(c) }
+    }
+    let near = g.spiral_ends[HOME_REACH]
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing { continue }
+        for k in 0..LOOKS { g.settle_chunk(i, (g.ticks * LOOKS + k) % near) }
+        if g.world.level.rules.on(RULE_SPAWNING) && g.players[i].mode != .Spectator { g.crowd_around(i) }
+        if (g.ticks + i) % SPAWNER_TICKS == 0 { g.run_spawners(i) }
+    }
+}
+
+// Chunks.
+
+/// Lets the creatures of a chunk near a player appear.
+priv fn Game.settle_chunk(mut g: Game, i: u64, k: u64) {
+    let (dx, dz) = g.spiral[k]
+    let (cx, cz) = (g.players[i].chunk_x + dx, g.players[i].chunk_z + dz)
+    let c = g.world.loaded(cx, cz) ?? { return }
+    if g.world.chunks[c].inhabited { return }
+    g.world.chunks[c].inhabited = true
+    if std.mem.take(mut g.world.chunks[c].creatures) is .Some(saved) {
+        g.world.chunks[c].census = std.hash.xxh64(saved, 1)
+        g.restore_mobs(saved)
+    } else { g.people_chunk(c, cx, cz) }
+}
+
+priv fn Game.restore_mobs(mut g: Game, saved: [u8]) {
+    let r = Reader.new(saved)
+    while r.left() >= MOB_RECORD {
+        let (kind, sheared, colour, size) = (r.u8(), r.flag(), r.u8(), r.u8())
+        let (x, y, z) = (r.f32(), r.f32(), r.f32())
+        let (health, yaw, age, egg_in) = (r.f32(), r.f32(), r.i32(), r.i32())
+        let (label, points, seed, job) = (r.u16(), r.u16(), r.u32(), r.u8())
+        let _ = r.take(3)
+        if kind == RIDE_RECORD && yaw >= 0.0 {
+            g.restore_ride(colour, size, x, y, z, yaw)
+            continue
+        }
+        if kind.to_u64() >= g.world.life.creatures.len() || g.mobs.len() >= MOST_MOBS { continue }
+        let m = g.appear(kind, x, y, z)
+        g.mobs[m].stays = true
+        g.mobs[m].sheared = sheared
+        g.mobs[m].colour = colour
+        g.mobs[m].size = size.to_i32()
+        g.mobs[m].health = health
+        g.mobs[m].yaw = yaw
+        g.mobs[m].head = yaw
+        g.mobs[m].age = age
+        g.mobs[m].egg_in = egg_in
+        if label.to_u64() < g.items.tags.all.len() { g.mobs[m].label = label }
+        g.reopen_shop(m, job, points, seed)
+        g.dress(m)
+    }
+}
+priv fn Mob.save(c: Mob, mut b: Buf) {
+    b.u8(c.kind)
+    b.flag(c.sheared)
+    b.u8(c.colour)
+    b.u8(c.size.to_u8())
+    for v in [c.x, c.y, c.z, c.health, c.yaw] { b.f32(v) }
+    b.u32(c.age.to_u32())
+    b.u32(c.egg_in.to_u32())
+    b.u16(c.label)
+    b.u16(c.shop.points.to_u16())
+    b.u32(c.shop.seed)
+    b.u8(c.shop.job)
+    b.zeros(3)
+}
+
+/// Writes the creatures of a chunk into the world file, if they are not what is there. `census` is
+/// the sum over what is, or 0. Returns the new one.
+priv fn Game.write_mobs(mut g: Game, x: i32, z: i32, census: u64) -> u64 {
+    let b = Buf.new()
+    for c in g.mobs { if c.chunk_x == x && c.chunk_z == z && c.stays && c.health > 0.0 { c.save(mut b) } }
+    for r in g.rides { if r.chunk_x == x && r.chunk_z == z { r.save(mut b) } }
+    let now = std.hash.xxh64(b.bytes, 1)
+    // A chunk where nobody has ever been does not need a record.
+    if now != census && !(census == 0 && b.len() == 0) { g.world.write(Key.creatures(x, z), move b.bytes) }
+    now
+}
+priv fn Game.save_mobs_of(mut g: Game, c: u64) { g.world.chunks[c].census = g.write_mobs(g.world.chunks[c].x, g.world.chunks[c].z, g.world.chunks[c].census) }
+
+/// Creatures leave together with their chunk.
+priv fn Game.see_off(mut g: Game) {
+    while (try g.world.dropped.pop()).ok() is .Some((x, z)) {
+        // The sum is unknown by now.
+        let _ = g.write_mobs(x, z, 1)
+        let m = g.mobs.len()
+        while m > 0 {
+            m -= 1
+            if g.mobs[m].chunk_x == x && g.mobs[m].chunk_z == z { g.remove_mob(m) }
+        }
+        g.see_off_rides(x, z)
+    }
+}
+
+pub fn Game.save_mobs(mut g: Game) {
+    g.see_off()
+    for c in 0..g.world.chunks.len() { if g.world.chunks[c].inhabited { g.save_mobs_of(c) } }
+}
+
+/// The notes of a kind about blocks in chunk `c`: their places and what they say.
+priv fn World.noted(w: World, c: u64, topic: Topic) -> Vec<(i32, i32, i32, u32)> {
+    let out: Vec<(i32, i32, i32, u32)> = []
+    let chunk = w.chunks[c]
+    let (x, y, z) = (realm.plain(chunk.x) * 16, realm.base(realm.of_chunk(chunk.x)) + BOTTOM, chunk.z * 16)
+    for n in chunk.notes() { if n.topic == topic { out.push((x + n.x.to_i32(), y + n.y.to_i32(), z + n.z.to_i32(), n.value)) } }
+    out
+}
+/// The kind of creature that a note names.
+priv fn Game.noted_kind(g: Game, word: u32) -> Option<u8> { g.world.life.find(std.text.from_utf8_lossy(g.words.word(word))) }
+
+/// Fills a chunk that nobody has seen before: who lives in its buildings, and animals.
+priv fn Game.people_chunk(mut g: Game, c: u64, cx: i32, cz: i32) {
+    for (x, y, z, word) in g.world.noted(c, .Lives) {
+        let kind = g.noted_kind(word) ?? { continue }
+        if g.mobs.len() >= MOST_MOBS { break }
+        let m = g.appear(kind, x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5)
+        g.mobs[m].stays = true
+    }
+    if !g.world.level.rules.on(RULE_SPAWNING) { return }
+    let base = realm.base(realm.of_chunk(cx))
+    let (x, z) = (realm.plain(cx) * 16, cz * 16)
+    let r = Random.at(g.world.level.seed, cx, cz, 0x616E_696D_616C_73)
+    let y = g.world.roof(x + 8, base, z + 8)
+    let biome = g.world.biome(x + 8, y, z + 8)
+    // One chunk in ten or so has a herd.
+    if r.unit() * 255.0 >= g.world.life.biome(biome).animals.to_f64() { return }
+    let resident = g.world.life.biome(biome).choose(.Animal, mut r) ?? { return }
+    let (hx, hz) = (x + r.below(16), z + r.below(16))
+    let _ = g.herd(resident, mut r, hx, y, hz, true)
+}
+
+/// Picks one of the inhabitants of a biome, by weight.
+priv fn Biome.choose(b: Biome, category: Category, mut r: Random) -> Option<Resident> {
+    let total: i32 = 0
+    for s in b.residents { if s.category == category { total += s.weight } }
+    if total == 0 { return .None }
+    let at = r.below(total)
+    for s in b.residents {
+        if s.category != category { continue }
+        at -= s.weight
+        if at < 0 { return .Some(s) }
+    }
+    .None
+}
+
+/// Puts a group of one kind around a place. Returns how many there are.
+priv fn Game.herd(mut g: Game, s: Resident, mut r: Random, x: i32, y: i32, z: i32, surface: bool) -> i32 {
+    let done: i32 = 0
+    let (px, pz) = (x, z)
+    for _ in 0..r.between(s.least, s.most) {
+        for _ in 0..4 {
+            px += r.below(6) - r.below(6)
+            pz += r.below(6) - r.below(6)
+            // Never make land for this.
+            if g.world.loaded(realm.column(px, y), pz >> 4).is_none() { continue }
+            let py = if surface { g.world.roof(px, y, pz) } else { y }
+            if !g.has_space(s.kind, px, py, pz) || g.mobs.len() >= MOST_MOBS { continue }
+            let m = g.appear(s.kind, px.to_f32() + 0.5, py.to_f32(), pz.to_f32() + 0.5)
+            if s.category == .Animal && r.one_in(20) {
+                g.mobs[m].age = -CHILDHOOD
+                g.dress(m)
+            }
+            done += 1
+            break
+        }
+    }
+    done
+}
+
+// Places.
+
+priv fn Game.in_water(mut g: Game, x: i32, y: i32, z: i32) -> bool { g.world.blocks.of(g.world.peek(x, y, z)).water && g.world.blocks.of(g.world.peek(x, y + 1, z)).water }
+
+/// Whether there is room for a kind of creature, on the ground or in the water it needs.
+priv fn Game.has_space(mut g: Game, kind: u8, x: i32, y: i32, z: i32) -> bool {
+    if g.world.loaded(realm.column(x, y), z >> 4).is_none() || !realm.inside(y) { return false }
+    let c = g.world.life.creatures[kind.to_u64()]
+    let (width, height, category, swims, swimmer, strider) = (c.width, c.height, c.category, c.swims, c.mind == .Swimmer, c.name == "strider")
+    if swimmer { return g.in_water(x, y, z) }
+    let below = g.world.peek(x, y - 1, z)
+    if strider { return g.world.blocks.of(below).lava && g.world.peek(x, y, z) == AIR }
+    if category == .Monster && swims { if !g.in_water(x, y, z) { return false } } else {
+        if category == .Animal && realm.of(y) == realm.OVERWORLD && below != BLOCK_GRASS_BLOCK && !g.world.under_sky(x, y, z) { return false }
+        let n = g.world.life.of(below)
+        if !g.world.blocks.of(below).opaque || n.top != 16 || n.growth == .Leaves || below == BLOCK_BEDROCK { return false }
+    }
+    let half: i32 = if width > 1.0 { ((width - 1.0) / 2.0).ceil().to_i32() } else { 0 }
+    for h in 0..height.ceil().to_i32() {
+        for dx in -half..half + 1 {
+            for dz in -half..half + 1 {
+                let block = g.world.peek(x + dx, y + h, z + dz)
+                let b = g.world.blocks.of(block)
+                if g.world.life.of(block).top != 0 || b.lava || is_fire(block) || (b.water && !swims) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Whether it is dark enough for monsters. The light of the sky reaches in from openings nearby.
+priv fn Game.dark(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    let above = realm.of(y) == realm.OVERWORLD
+    if above && g.world.dusk() < 8 {
+        if g.world.under_sky(x, y, z) { return false }
+        for d in [1i32, 3, 5, 7, 9] { for s in 2..6u64 { if g.world.under_sky(x + SIDES[s].0 * d, y, z + SIDES[s].2 * d) { return false } } }
+    }
+    g.world.glow(x, y, z) <= if above { 0 } else { 11 }
+}
+
+// Crowds.
+
+priv fn Game.count_mobs(mut g: Game) {
+    for i in 0..g.players.len() {
+        g.crowds[i] = Crowd.none()
+        if g.players[i].stage != .Playing { continue }
+        for m in 0..g.mobs.len() {
+            if g.mobs[m].far_from(g.players[i].x, g.players[i].y, g.players[i].z) > 16384.0 { continue }
+            g.crowds[i].counts[g.kind_of(m).category.tag()] += 1
+        }
+    }
+}
+
+/// Tries to add creatures around a player, not too close and not too far.
+priv fn Game.crowd_around(mut g: Game, i: u64) {
+    let turn = (g.ticks + i * 3) % 400
+    for _ in 0..TRIES { g.attempt(i, .Monster) }
+    if turn == 0 { g.attempt(i, .Animal) }
+    if turn % 20 == 1 { g.attempt(i, .Ambient) }
+    if turn % 10 == 2 { g.attempt(i, .Water) }
+}
+
+priv fn Game.attempt(mut g: Game, i: u64, category: Category) {
+    if g.crowds[i].counts[category.tag()] >= category.most() { return }
+    let of = g.players[i].realm()
+    let base = realm.base(of)
+    let x = block_of(g.players[i].x) + g.random.between(-80, 80)
+    let z = block_of(g.players[i].z) + g.random.between(-80, 80)
+    if g.world.loaded(realm.column(x, base), z >> 4).is_none() { return }
+    let bottom = realm.bottom(of) + base
+    let roof = g.world.roof(x, base, z)
+    if roof <= bottom { return }
+    let y = if category == .Animal { roof } else { g.random.between(bottom, roof) }
+    // Most places are inside of stone.
+    if g.top_at(x, y, z) != 0 { return }
+    for p in g.players { if p.stage == .Playing && square(p.x - x.to_f32(), p.y - y.to_f32(), p.z - z.to_f32()) < 576.0 { return } }
+    if (category == .Monster || category == .Ambient) && !g.dark(x, y, z) { return }
+    let biome = g.world.biome(x, y, z)
+    let s = g.world.life.biome(biome).choose(category, mut g.random) ?? { return }
+    let done = if category == .Monster { g.gang(s, biome, x, y, z) } else {
+        let r = Random.new(g.random.next())
+        g.herd(s, mut r, x, y, z, category == .Animal)
+    }
+    if done == 0 { return }
+    // They count for everybody around, or each of many players would add as many.
+    for j in 0..g.players.len() {
+        let p = g.players[j]
+        if p.stage == .Playing && square(p.x - x.to_f32(), p.y - y.to_f32(), p.z - z.to_f32()) <= 16384.0 { g.crowds[j].counts[category.tag()] += done }
+    }
+}
+
+/// Puts some monsters into the dark. Returns how many there are.
+priv fn Game.gang(mut g: Game, s: Resident, biome: u8, x: i32, y: i32, z: i32) -> i32 {
+    if g.world.life.creatures[s.kind.to_u64()].mind == .Hopper && realm.of(y) == realm.OVERWORLD {
+        // Slimes only live in some chunks deep down, and in swamps.
+        let r = Random.at(g.world.level.seed, x >> 4, z >> 4, 0x73_6C69_6D65)
+        let swamp = g.world.life.biome(biome).humid && y > 50 && y < 70 && g.random.one_in(2)
+        if !swamp && (y >= 40 || !r.one_in(10)) { return 0 }
+    }
+    let done: i32 = 0
+    for k in 0..g.random.between(1, std.num.min(s.most, 4)) {
+        let (px, pz) = if k == 0 { (x, z) } else { (x + g.random.between(-5, 5), z + g.random.between(-5, 5)) }
+        if !g.has_space(s.kind, px, y, pz) || (k > 0 && !g.dark(px, y, pz)) || g.mobs.len() >= MOST_MOBS { continue }
+        let _ = g.appear(s.kind, px.to_f32() + 0.5, y.to_f32(), pz.to_f32() + 0.5)
+        done += 1
+    }
+    done
+}
+
+/// Spawners near a player bring up to four creatures at a time.
+priv fn Game.run_spawners(mut g: Game, i: u64) {
+    for k in 0..g.spiral_ends[2] {
+        let (dx, dz) = g.spiral[k]
+        let c = g.world.loaded(g.players[i].chunk_x + dx, g.players[i].chunk_z + dz) ?? { continue }
+        for (x, y, z, word) in g.world.noted(c, .Spawns) {
+            // On average every 25 seconds, between 10 and 40.
+            if !g.random.one_in(12) || g.world.life.of(g.world.peek(x, y, z)).growth != .Spawner { continue }
+            if square(g.players[i].x - x.to_f32(), g.players[i].y - y.to_f32(), g.players[i].z - z.to_f32()) > 256.0 { continue }
+            if g.noted_kind(word) is .Some(kind) { g.bring(kind, x, y, z) }
+        }
+    }
+}
+
+priv fn Game.bring(mut g: Game, kind: u8, x: i32, y: i32, z: i32) {
+    let near: i32 = 0
+    for c in g.mobs { if c.kind == kind && c.far_from(x.to_f32(), y.to_f32(), z.to_f32()) < 81.0 { near += 1 } }
+    for _ in 0..4 {
+        if near >= 6 || g.mobs.len() >= MOST_MOBS { return }
+        let px = x + g.random.between(-4, 4)
+        let py = y + g.random.between(-1, 1)
+        let pz = z + g.random.between(-4, 4)
+        if !g.has_space(kind, px, py, pz) || g.world.glow(px, py, pz) > 7 { continue }
+        let _ = g.appear(kind, px.to_f32() + 0.5, py.to_f32(), pz.to_f32() + 0.5)
+        near += 1
+    }
+}

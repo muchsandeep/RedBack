@@ -1,0 +1,165 @@
+/// What lies, falls or flashes in the world without a will, and how blocks change in the game.
+namespace redback
+
+/// Items, orbs of experience, lit TNT and lightning.
+@derive(Copy, std.Eq) pub enum ThingKind { Item, Orb, Tnt, Bolt }
+
+pub struct Thing {
+    pub kind: ThingKind,
+    pub id: i64,
+    /// The items. For anything else only their count matters: the experience in an orb or the ticks
+    /// until TNT explodes.
+    pub stack: Stack,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub resting: bool = false,
+    pub since: u64 = 0,
+    /// Nobody can take it before this tick.
+    pub free_at: u64 = 0,
+    /// It has been through a portal, or has tried to.
+    pub carried: bool = false,
+}
+
+/// Things that can be around at a time. The oldest ones vanish when there are more.
+priv const MAX_THINGS: u64 = 4096
+/// How much experience orbs hold.
+priv const ORBS: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1]
+
+pub fn Thing.write(d: Thing, mut out: Buf, items: Items) {
+    let count = d.stack.count.to_i32()
+    let (name, detail, flags): (str, Detail, u64) = match d.kind {
+        .Item => {
+            out.add_item(d.id, d.stack, d.x, d.y, d.z, d.vx, d.vy, d.vz, items)
+            return
+        },
+        .Orb => ("xp_orb", .Points(count), 0),
+        .Tnt => ("tnt", .Fuse(count), IGNITED),
+        .Bolt => ("lightning_bolt", .None, 0),
+    }
+    out.add_actor(Actor { id: d.id, kind: name, x: d.x, y: d.y, z: d.z, vx: d.vx, vy: d.vy, vz: d.vz, flags, detail, width: 0.25, height: 0.25 })
+}
+
+pub fn Game.add_thing(mut g: Game, move d: Thing, wait: u64) {
+    if g.things.len() >= MAX_THINGS { g.remove_thing(0) }
+    d.id = g.number()
+    d.since = g.ticks
+    d.free_at = g.ticks + wait
+    g.things.push(move d)
+    let t = g.things.len() - 1
+    let x = column_of(g.things[t].x, g.things[t].y)
+    let z = block_of(g.things[t].z) >> 4
+    for i in 0..g.players.len() { if g.players[i].stage == .Playing && g.sees(i, x, z) { g.show_thing(i, t) } }
+}
+
+/// Removes a thing. The last one takes its index.
+pub fn Game.remove_thing(mut g: Game, t: u64) {
+    let x = column_of(g.things[t].x, g.things[t].y)
+    let z = block_of(g.things[t].z) >> 4
+    for i in 0..g.players.len() { if g.players[i].stage == .Playing && g.sees(i, x, z) { g.players[i].out.remove_actor(g.things[t].id) } }
+    let _ = try g.things.swap_remove(t)
+}
+
+/// Puts items into the world.
+pub fn Game.cast(mut g: Game, stack: Stack, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, wait: u64) {
+    if stack.item != 0 && stack.count != 0 { g.add_thing(Thing { kind: .Item, id: 0, stack, x, y, z, vx, vy, vz }, wait) }
+}
+
+/// A little speed in some direction.
+pub fn Game.jitter(mut g: Game) -> f32 { (g.random.unit() * 0.2 - 0.1).to_f32() }
+
+/// Scatters orbs with this much experience.
+pub fn Game.reward(mut g: Game, points: i32, x: f32, y: f32, z: f32) {
+    let left = points
+    for size in ORBS {
+        while left >= size {
+            left -= size
+            g.add_thing(Thing { kind: .Orb, id: 0, stack: Stack { item: 0, count: size.to_u32(), damage: 0, magic: 0, net: 0 }, x, y, z, vx: g.jitter(), vy: 0.25, vz: g.jitter() }, 10)
+        }
+    }
+}
+
+/// Lights TNT at a place that is empty by now. It explodes after `fuse` ticks.
+pub fn Game.prime(mut g: Game, x: i32, y: i32, z: i32, fuse: u32) {
+    g.add_thing(Thing { kind: .Tnt, id: 0, stack: Stack { item: 0, count: fuse, damage: 0, magic: 0, net: 0 }, x: x.to_f32() + 0.5, y: y.to_f32(), z: z.to_f32() + 0.5, vx: 0.0, vy: 0.1875, vz: 0.0 }, 0)
+    g.sound_at("fuse", x, y, z)
+}
+
+/// Drops items out of the middle of a block.
+pub fn Game.drop_at(mut g: Game, stack: Stack, x: i32, y: i32, z: i32) {
+    let vx = g.jitter()
+    let vz = g.jitter()
+    g.cast(stack, x.to_f32() + 0.5, y.to_f32() + 0.25, z.to_f32() + 0.5, vx, 0.25, vz, 10)
+}
+
+/// The direction of a look, for angles in degrees.
+pub fn direction(pitch: f32, yaw: f32) -> (f32, f32, f32) {
+    let p = pitch * 0.017453292
+    let y = yaw * 0.017453292
+    (-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos())
+}
+
+/// Throws what player `i` let go of, forwards or in all directions.
+pub fn Game.spill(mut g: Game, i: u64, everywhere: bool) {
+    if g.players[i].items.thrown.len() == 0 { return }
+    let (dx, dy, dz) = direction(g.players[i].pitch, g.players[i].yaw)
+    for s in std.mem.take(mut g.players[i].items.thrown) {
+        let (vx, vy, vz): (f32, f32, f32) = if everywhere { (g.jitter() * 4.0, 0.25, g.jitter() * 4.0) } else { (dx * 0.3, 0.1 + dy * 0.3, dz * 0.3) }
+        g.cast(s, g.players[i].x, g.players[i].y - 0.25, g.players[i].z, vx, vy, vz, 40)
+    }
+}
+
+// Blocks.
+
+/// The neighbour on a side: 0 below, 1 above, 2 north, 3 south, 4 west, 5 east.
+pub fn beside(x: i32, y: i32, z: i32, side: u8) -> (i32, i32, i32) {
+    let s = SIDES[side.to_u64()]
+    (x + s.0, y + s.1, z + s.2)
+}
+
+/// Changes a block for everybody and wakes up what is next to it.
+pub fn Game.change_block(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    if !realm.inside(y) { return }
+    let wet = g.world.wet(x, y, z)
+    let was = g.world.block(x, y, z)
+    if g.world.life.of(was).growth == .Log && g.world.life.of(block).growth != .Log { g.updates.add(.Felled, x, y, z, g.ticks) }
+    if g.world.blocks.of(was).on_use == .Chest && block != was { g.part_chest(x, y, z) }
+    g.world.set(x, y, z, block)
+    let b = Buf.new()
+    if wet { b.clear_water(x, y, z) }
+    b.update_block(x, y, z, block)
+    let entity = g.world.blocks.of(block).entity
+    if entity != 0 { b.block_entity(x, y, z, entity) }
+    g.show_at(x, y, z, .None, b)
+    if g.gadgets.any(was) || g.gadgets.any(block) || g.world.blocks.of(was).opaque != g.world.blocks.of(block).opaque || g.world.life.of(block).growth == .Tnt { g.spark(x, y, z, false) }
+    g.start_machine(x, y, z, block)
+    g.wake(x, y, z)
+    for side in 0..6u8 {
+        let (nx, ny, nz) = beside(x, y, z, side)
+        g.wake(nx, ny, nz)
+        let there = g.world.peek(nx, ny, nz)
+        if g.gadgets.any(there) { g.nudge(nx, ny, nz, there, side) }
+    }
+}
+
+/// Looks at a block again soon if it could be affected by its neighbours.
+pub fn Game.wake(mut g: Game, x: i32, y: i32, z: i32) {
+    let block = g.world.peek(x, y, z)
+    let b = g.world.blocks.of(block)
+    let task: Task = if b.water { .Water } else if b.lava { if realm.of(y) == realm.NETHER { .QuickLava } else { .Lava } } else if b.falls { .Falling }
+        else if b.support_side.is_some() || b.mate_side.is_some() || is_portal(block) || is_fire(block) { .Loose } else { return }
+    g.updates.add(task, x, y, z, g.ticks)
+}
+
+/// Looks after a fire that has just been lit. Those that came with the world burn forever.
+pub fn Game.kindle(mut g: Game, x: i32, y: i32, z: i32) { g.updates.add(.Burning, x, y, z, g.ticks) }
+
+/// Whether rain falls on a place. What falls in cold and dry places does not make anything wet.
+pub fn Game.wet_by_rain(mut g: Game, x: f32, y: f32, z: f32) -> bool {
+    if !g.world.level.rain || !g.world.under_sky(block_of(x), block_of(y), block_of(z)) { return false }
+    let biome = g.world.biome(block_of(x), block_of(y), block_of(z))
+    g.world.life.biome(biome).rains && g.world.life.biome(biome).warmth >= 15
+}

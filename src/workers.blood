@@ -1,0 +1,145 @@
+/// The tasks beside the game, which only exchange messages with it: the keeper has the world file
+/// for itself, and the makers generate chunks. So the game waits neither for the disk nor for the
+/// land.
+namespace redback
+
+/// What the game asks of the keeper, who does one after the other.
+pub enum Order {
+    /// Get a chunk, from the file or from the makers.
+    Load { x: i32, z: i32 },
+    /// The same at once, as an answer. The game is waiting for it.
+    Need { x: i32, z: i32 },
+    /// Look for a building near a chunk, as an answer.
+    Locate { kind: Site, first: Option<Part>, x: i32, z: i32 },
+    Read { key: Key },
+    Write { key: Key, data: Vec<u8> },
+    /// Save a chunk, which is compressed before.
+    Save { x: i32, z: i32, data: Vec<u8> },
+    /// Answer when everything before is on the disk.
+    Finish,
+}
+pub enum Answer { Chunk(Arrival), Record(Option<Vec<u8>>), Place(Option<(i32, i32)>), Finished { ok: bool } }
+
+pub struct Arrival {
+    pub x: i32,
+    pub z: i32,
+    pub chunk: Packed,
+    /// The creatures that were saved with it.
+    pub creatures: Option<Vec<u8>>,
+    /// The saved form was damaged, so this is a new one.
+    pub damaged: bool,
+}
+/// What comes without being waited for.
+pub enum News { Chunk(Arrival), NotSaved { key: Key } }
+
+/// A chunk that is made again takes the creatures that were saved with it.
+pub enum Job { Make { x: i32, z: i32, creatures: Option<Vec<u8>> }, Sync }
+
+/// The ends of the lines to the tasks that the game holds.
+pub linear struct Ends {
+    pub orders: std.sync.Sink<Order>,
+    pub answers: std.sync.Receiver<Answer>,
+    pub news: std.sync.Receiver<News>,
+    pub jobs: std.sync.Sink<Job>,
+}
+pub fn Ends.of(orders: std.sync.Channel<Order>, answers: std.sync.Channel<Answer>, news: std.sync.Channel<News>, jobs: std.sync.Channel<Job>) -> Ends {
+    Ends { orders: orders.sink(), answers: answers.with_receiver { r => r.share() }, news: news.with_receiver { r => r.share() }, jobs: jobs.sink() }
+}
+/// Lets the tasks finish what they have been asked for, and then end.
+pub fn Ends.release(move e: Ends) {
+    let Ends { orders, answers, news, jobs } = move e
+    orders.close()
+    std.sync.Sink.release(move orders)
+    std.sync.Receiver.release(move answers)
+    std.sync.Receiver.release(move news)
+    std.sync.Sink.release(move jobs)
+}
+
+priv const MAX_CHUNK: u64 = 8388608
+/// How hard chunks are compressed. More takes much longer and saves little.
+priv const FILE_LEVEL: u8 = 3
+
+/// What unpacking and packing for the file needs again and again.
+priv struct Press { squeeze: std.compress.deflate.CompressScratch, stretch: std.compress.deflate.InflateScratch }
+
+priv fn unpack_chunk(data: [u8], mut p: Press) -> Option<Packed> {
+    let plain: Vec<u8> = []
+    let done = try std.compress.deflate.inflate_with_scratch_into(data, std.compress.deflate.Options { max_out: MAX_CHUNK }, mut p.stretch, mut plain)
+    if done.is_err() { return .None }
+    Packed.parse(plain)
+}
+
+/// Runs the world file until there are no more orders. `files` hands over the file.
+pub fn keep(
+    files: std.sync.Channel<Store>, orders: std.sync.Channel<Order>, answers: std.sync.Channel<Answer>, news: std.sync.Channel<News>, jobs: std.sync.Channel<Job>,
+    terrain: Terrain, waker: std.sys.Waker,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let s = files.recv() catch { _ => { return } }
+    let maker = terrain.maker()
+    let press = Press { squeeze: std.compress.deflate.CompressScratch.new(), stretch: std.compress.deflate.InflateScratch.new() }
+    let ok = true
+    while true {
+        let order = orders.recv() catch { _ => { break } }
+        match move order {
+            .Load { x, z } => {
+                if s.has(Key.chunk(x, z)) {
+                    let _ = news.send(.Chunk(s.arrival(x, z, terrain, mut maker, mut press)))
+                    waker.wake()
+                } else { let _ = jobs.send(.Make { x, z, creatures: s.read(Key.creatures(x, z)) }) }
+            },
+            .Need { x, z } => { let _ = answers.send(.Chunk(s.arrival(x, z, terrain, mut maker, mut press))) },
+            .Locate { kind, first, x, z } => { let _ = answers.send(.Place(terrain.locate(mut maker, kind, first, x, z, SEARCH_TIME))) },
+            .Read { key } => { let _ = answers.send(.Record(s.read(key))) },
+            .Write { key, data } => if !s.write(key, data) {
+                ok = false
+                let _ = news.send(.NotSaved { key })
+            },
+            .Save { x, z, data } => {
+                let small: Vec<u8> = []
+                let _ = std.compress.deflate.deflate_level_with_scratch_into(data, FILE_LEVEL, mut press.squeeze, mut small)
+                if !s.write(Key.chunk(x, z), small) {
+                    ok = false
+                    let _ = news.send(.NotSaved { key: Key.chunk(x, z) })
+                }
+            },
+            .Finish => {
+                let _ = answers.send(.Finished { ok: s.sync() && ok })
+                ok = true
+            },
+        }
+    }
+    jobs.close()
+    s.close()
+}
+
+priv fn Store.arrival(s: Store, x: i32, z: i32, terrain: Terrain, mut maker: Maker, mut press: Press) -> Arrival needs { std.sys.Fs } {
+    let creatures = s.read(Key.creatures(x, z))
+    let damaged = false
+    if s.read(Key.chunk(x, z)) is .Some(data) {
+        if unpack_chunk(data, mut press) is .Some(chunk) { return Arrival { x, z, chunk: move chunk, creatures: move creatures, damaged } }
+        damaged = true
+    }
+    Arrival { x, z, chunk: terrain.make(mut maker, x, z), creatures: move creatures, damaged }
+}
+
+/// Makes chunks until there are no more jobs.
+pub fn make_chunks(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, terrain: Terrain, waker: std.sys.Waker) needs { std.sys.Fs } {
+    let maker = terrain.maker()
+    while true {
+        let job = jobs.recv() catch { _ => { return } }
+        match move job {
+            .Make { x, z, creatures } => {
+                let _ = news.send(.Chunk(Arrival { x, z, chunk: terrain.make(mut maker, x, z), creatures: move creatures, damaged: false }))
+                waker.wake()
+            },
+            .Sync => sync_file(),
+        }
+    }
+}
+
+/// Makes sure that what was saved is on the disk, beside everything else.
+priv fn sync_file() needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(WORLD_PATH, .Read) catch { _ => { return } }
+    std.sys.Fs.sync(file, .Stable) ?? ()
+    std.sys.Fs.close_quiet(move file)
+}

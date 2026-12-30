@@ -1,0 +1,355 @@
+/// What happens to blocks at random moments near players: crops, trees and cane grow, grass spreads,
+/// leaves fall, copper turns green and ice melts. Bone meal and hoes help.
+///
+/// A chunk remembers which of its sections have such blocks, and single blocks are read without
+/// unpacking anything, so most of the world costs next to nothing.
+namespace redback
+
+/// Things happen in chunks this close to a player.
+pub const GROWTH_REACH: u64 = 4
+/// Every chunk has its turn once in this many ticks, and then for all of them.
+priv const GROWTH_TURNS: i32 = 4
+/// How far leaves may be from wood.
+priv const HOLD: i32 = 4
+
+/// When a chunk has its turn.
+priv fn turn_of(x: i32, z: i32) -> i32 { x + z * 2 & GROWTH_TURNS - 1 }
+pub fn growing_places(around: [(i32, i32)]) -> Vec<Vec<(i32, i32)>> {
+    let out: Vec<Vec<(i32, i32)>> = []
+    for turn in 0..GROWTH_TURNS {
+        let places: Vec<(i32, i32)> = []
+        for (x, z) in around { if turn_of(x, z) == turn { places.push((x, z)) } }
+        out.push(move places)
+    }
+    out
+}
+
+pub fn Game.grow_nearby(mut g: Game) {
+    let turn = (g.ticks % GROWTH_TURNS.to_u64()).to_i32()
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing { continue }
+        let now = (turn - turn_of(g.players[i].chunk_x, g.players[i].chunk_z) & GROWTH_TURNS - 1).to_u64()
+        for k in 0..g.growing[now].len() {
+            let (dx, dz) = g.growing[now][k]
+            let (cx, cz) = (g.players[i].chunk_x + dx, g.players[i].chunk_z + dz)
+            if g.world.visit(cx, cz) is .Some(c) { g.grow_chunk(c, cx, cz) }
+        }
+    }
+}
+
+/// Starts the machines of a chunk that has just been loaded.
+priv fn Game.start_machines(mut g: Game, c: u64, sections: u32, cx: i32, cz: i32) {
+    for s in 0..SECTIONS {
+        if sections >> s.to_u32() & 1 == 0 { continue }
+        for at in 0..4096i32 {
+            let block = g.world.sample(c, s, at.to_u64())
+            if g.world.life.of(block).machine { g.start_machine(realm.plain(cx) * 16 + (at >> 8), realm.base(realm.of_chunk(cx)) + BOTTOM + s.to_i32() * 16 + (at & 15), cz * 16 + (at >> 4 & 15), block) }
+        }
+    }
+}
+
+priv fn Game.grow_chunk(mut g: Game, c: u64, cx: i32, cz: i32) {
+    let of = realm.of_chunk(cx)
+    if of == realm.OVERWORLD { g.rain_on(cx * 16, cz * 16, GROWTH_TURNS) }
+    let speed = g.world.level.rules.speed * GROWTH_TURNS
+    let machines = g.world.machines(c)
+    let lively = g.world.lively(c)
+    if machines != 0 { g.start_machines(c, machines, cx, cz) }
+    if lively == 0 || speed == 0 { return }
+    for s in 0..SECTIONS {
+        if lively & 1u32 << s.to_u32() == 0 { continue }
+        for _ in 0..speed {
+            let at = g.random.below(4096)
+            // Chunks may change their index while something grows, so this looks it up again.
+            let i = g.world.loaded(cx, cz) ?? { return }
+            let block = g.world.sample(i, s, at.to_u64())
+            if g.world.life.of(block).ticks { g.grow(realm.plain(cx) * 16 + (at >> 8), realm.base(of) + BOTTOM + s.to_i32() * 16 + (at & 15), cz * 16 + (at >> 4 & 15), block) }
+        }
+    }
+}
+
+/// Whether plants have enough light. The sky counts at night as well.
+priv fn Game.bright(mut g: Game, x: i32, y: i32, z: i32) -> bool { g.world.under_sky(x, y, z) || g.world.glow(x, y, z) >= 9 }
+priv fn Game.growth_at(mut g: Game, x: i32, y: i32, z: i32) -> Growth { g.world.life.of(g.world.peek(x, y, z)).growth }
+
+priv fn Game.grow(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let n = g.world.life.of(block)
+    let ages = match n.growth {
+        .Crop => g.bright(x, y, z) && g.thrives(x, y, z, block),
+        .Stem => {
+            if !g.bright(x, y, z) || !g.thrives(x, y, z, block) { return }
+            if n.param >= 7 {
+                g.bear(x, y, z, n.next)
+                return
+            }
+            true
+        },
+        .Sapling => {
+            if g.random.one_in(7) && g.bright(x, y + 1, z) { g.ripen(x, y, z, block) }
+            return
+        },
+        .Cane | .Cactus => {
+            g.stack_up(x, y, z, n)
+            return
+        },
+        .Grass => {
+            g.spread_grass(x, y, z, block, n)
+            return
+        },
+        .Leaves => {
+            if !g.held_by_wood(x, y, z) {
+                g.destroy(x, y, z, .None, Stack.default(), true)
+                return
+            }
+            true
+        },
+        .Farmland => {
+            g.soak(x, y, z, n)
+            return
+        },
+        .Ice => {
+            if g.world.glow(x, y + 1, z) > 11 { g.change_block(x, y, z, if realm.of(y) == realm.NETHER { AIR } else { BLOCK_WATER }) }
+            return
+        },
+        .Snow => {
+            if g.world.glow(x, y, z) > 11 { g.change_block(x, y, z, AIR) }
+            return
+        },
+        .Kelp => {
+            let above = g.world.blocks.of(g.world.peek(x, y + 1, z))
+            if above.water && above.depth == 0 && g.random.unit() < 0.14 { g.change_block(x, y + 1, z, n.next) }
+            return
+        },
+        .Wart => g.random.one_in(10),
+        .Berry => g.random.one_in(5) && g.bright(x, y + 1, z),
+        .Cocoa => g.random.one_in(5),
+        .Copper => g.random.unit() < 0.05688889 && g.tarnishes(x, y, z, n.param),
+        .Fire => {
+            g.kindle(x, y, z)
+            return
+        },
+        .Mushroom => {
+            if g.random.one_in(25) { g.sprout(x, y, z, block) }
+            return
+        },
+        _ => false,
+    }
+    if ages { g.change_block(x, y, z, n.next) }
+}
+
+// Crops.
+
+priv fn Game.same_plant(mut g: Game, x: i32, y: i32, z: i32, item: u16) -> bool { g.items.for_block(g.world.peek(x, y, z)) == item }
+
+/// Whether a crop grows now. Wet farmland around it helps, and rows of the same crop do better than
+/// fields.
+priv fn Game.thrives(mut g: Game, x: i32, y: i32, z: i32, block: u16) -> bool {
+    let points = 0.0f64
+    for dx in -1..2i32 {
+        for dz in -1..2i32 {
+            let soil = g.world.life.of(g.world.peek(x + dx, y - 1, z + dz))
+            if soil.growth != .Farmland { continue }
+            let v = if soil.param > 0 { 3.0 } else { 1.0 }
+            points += if dx == 0 && dz == 0 { v + 1.0 } else { v / 4.0 }
+        }
+    }
+    let item = g.items.for_block(block)
+    let along_x = g.same_plant(x - 1, y, z, item) || g.same_plant(x + 1, y, z, item)
+    let along_z = g.same_plant(x, y, z - 1, item) || g.same_plant(x, y, z + 1, item)
+    let corner = false
+    for dx in [-1i32, 1] { for dz in [-1i32, 1] { corner = corner || g.same_plant(x + dx, y, z + dz, item) } }
+    if (along_x && along_z) || corner { points /= 2.0 }
+    points > 0.0 && g.random.below((25.0 / points).to_i32() + 1) == 0
+}
+
+/// A ripe stem puts its fruit onto free ground beside it, unless it has one.
+priv fn Game.bear(mut g: Game, x: i32, y: i32, z: i32, fruit: u16) {
+    for side in 2..6u8 {
+        let (nx, _, nz) = beside(x, y, z, side)
+        if g.world.peek(nx, y, nz) == fruit { return }
+    }
+    let side = g.random.between(2, 5).to_u8()
+    let (fx, _, fz) = beside(x, y, z, side)
+    let ground = g.world.peek(fx, y - 1, fz)
+    if g.world.peek(fx, y, fz) != AIR || !(is_soil(ground) || g.world.life.of(ground).growth == .Farmland) { return }
+    g.change_block(fx, y, fz, fruit)
+    g.change_block(x, y, z, g.world.life.holding_stem(fruit != BLOCK_MELON_BLOCK, side))
+}
+
+/// Farmland drinks from water nearby and from rain. Without it, it dries out and turns to dirt.
+priv fn Game.soak(mut g: Game, x: i32, y: i32, z: i32, n: Nature) {
+    if g.wet_by_rain(x.to_f32(), y.to_f32() + 1.0, z.to_f32()) || g.water_near(x, y, z) {
+        if n.param < 7 { g.change_block(x, y, z, g.world.life.wet_farmland) }
+        return
+    }
+    let above = g.growth_at(x, y + 1, z)
+    if n.param > 0 || (above != .Crop && above != .Stem) { g.change_block(x, y, z, n.next) }
+}
+priv fn Game.water_near(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    for dy in 0..2i32 { for dx in -4..5i32 { for dz in -4..5i32 { if g.world.blocks.of(g.world.peek(x + dx, y + dy, z + dz)).water { return true } } } }
+    false
+}
+
+// Other plants.
+
+/// What trees and flowers grow on.
+pub fn is_soil(block: u16) -> bool { SOILS.any { s => s == block } }
+priv const SOILS: [u16; 9] = [
+    BLOCK_GRASS_BLOCK, BLOCK_DIRT, BLOCK_COARSE_DIRT, BLOCK_PODZOL, BLOCK_DIRT_WITH_ROOTS, BLOCK_MYCELIUM, BLOCK_MUD, BLOCK_MOSS_BLOCK, BLOCK_PALE_MOSS_BLOCK,
+]
+
+/// Cane and cactus grow up to three blocks high.
+priv fn Game.stack_up(mut g: Game, x: i32, y: i32, z: i32, n: Nature) {
+    if g.world.peek(x, y + 1, z) != AIR { return }
+    let height: i32 = 1
+    while height < 3 && g.growth_at(x, y - height, z) == n.growth { height += 1 }
+    if height == 3 { return }
+    if n.param < 15 {
+        g.change_block(x, y, z, n.next)
+        return
+    }
+    let young = if n.growth == .Cane { BLOCK_REEDS } else { BLOCK_CACTUS }
+    g.change_block(x, y + 1, z, young)
+    g.change_block(x, y, z, young)
+}
+
+/// Grass goes over to dirt nearby, and dies in the dark. Nylium only does the latter.
+priv fn Game.spread_grass(mut g: Game, x: i32, y: i32, z: i32, block: u16, n: Nature) {
+    let nylium = n.param != 0
+    let above = g.world.blocks.of(g.world.peek(x, y + 1, z))
+    if above.opaque || (!nylium && above.liquid()) {
+        g.change_block(x, y, z, n.next)
+        return
+    }
+    if nylium || !g.bright(x, y + 1, z) { return }
+    for _ in 0..4 {
+        let (tx, ty, tz) = (x + g.random.between(-1, 1), y + g.random.between(-3, 1), z + g.random.between(-1, 1))
+        if g.world.peek(tx, ty, tz) != BLOCK_DIRT { continue }
+        let over = g.world.blocks.of(g.world.peek(tx, ty + 1, tz))
+        if !over.opaque && !over.liquid() { g.change_block(tx, ty, tz, block) }
+    }
+}
+
+/// Mushrooms spread in the dark until there are five close to each other.
+priv fn Game.sprout(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let count: i32 = 0
+    for dx in -4..5i32 { for dy in -1..2i32 { for dz in -4..5i32 { if g.world.peek(x + dx, y + dy, z + dz) == block { count += 1 } } } }
+    if count >= 5 { return }
+    let (tx, ty, tz) = (x + g.random.between(-1, 1), y + g.random.between(-1, 1), z + g.random.between(-1, 1))
+    let fits = g.world.peek(tx, ty, tz) == AIR && g.world.blocks.of(g.world.peek(tx, ty - 1, tz)).opaque
+    if fits && !g.world.under_sky(tx, ty, tz) && g.world.glow(tx, ty, tz) <= 12 { g.change_block(tx, ty, tz, block) }
+}
+
+/// Copper gets older the sooner the older the copper around it is.
+priv fn Game.tarnishes(mut g: Game, x: i32, y: i32, z: i32, age: u8) -> bool {
+    let older: i32 = 0
+    let equal: i32 = 0
+    for dx in -4..5i32 {
+        for dy in -4..5i32 {
+            for dz in -4..5i32 {
+                let far = dx.abs() + dy.abs() + dz.abs()
+                if far > 4 || far == 0 { continue }
+                let n = g.world.life.of(g.world.peek(x + dx, y + dy, z + dz))
+                if n.growth != .Copper { continue }
+                if n.param < age { return false }
+                if n.param > age { older += 1 } else { equal += 1 }
+            }
+        }
+    }
+    let share = (older + 1).to_f64() / (older + equal + 1).to_f64()
+    g.random.unit() < share * share * if age == 0 { 0.75 } else { 1.0 }
+}
+
+// Leaves.
+
+/// Whether leaves are connected to wood.
+priv fn Game.held_by_wood(mut g: Game, x: i32, y: i32, z: i32) -> bool { g.search_leaves(x, y, z, false) }
+/// Wood has gone from a place: the leaves around it that are not held by other wood may fall now.
+pub fn Game.let_leaves_go(mut g: Game, x: i32, y: i32, z: i32) { let _ = g.search_leaves(x, y, z, true) }
+
+/// Looks around in rings, through leaves. Returns whether there is wood, or, with `mark`, tells the
+/// leaves that they may fall.
+priv fn Game.search_leaves(mut g: Game, x: i32, y: i32, z: i32, mark: bool) -> bool {
+    let seen: [bool; 1331] = [false; 1331]
+    let wave: Vec<(i32, i32, i32)> = [(0, 0, 0)]
+    seen[5 * 121 + 5 * 11 + 5] = true
+    let head: u64 = 0
+    for _ in 0..HOLD {
+        let ring = wave.len()
+        while head < ring {
+            let at = wave[head]
+            head += 1
+            for side in SIDES {
+                let (dx, dy, dz) = (at.0 + side.0, at.1 + side.1, at.2 + side.2)
+                let n = ((dx + 5) * 121 + (dy + 5) * 11 + dz + 5).to_u64()
+                if seen[n] { continue }
+                seen[n] = true
+                let block = g.world.peek(x + dx, y + dy, z + dz)
+                let nature = g.world.life.of(block)
+                // What is not loaded may be wood.
+                if !mark && (nature.growth == .Log || block == BLOCK_BEDROCK) { return true }
+                if nature.growth != .Leaves { continue }
+                wave.push((dx, dy, dz))
+                if mark && nature.param == 0 { g.change_block(x + dx, y + dy, z + dz, nature.next) }
+            }
+        }
+    }
+    false
+}
+
+// What players do.
+
+/// Uses bone meal on a block. Returns whether it did anything.
+pub fn Game.feed_plant(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    let block = g.world.peek(x, y, z)
+    let n = g.world.life.of(block)
+    match n.growth {
+        .Crop | .Stem | .Berry | .Cocoa => {
+            let ripe = match n.growth { .Stem => n.param >= 7, .Berry => n.param >= 3, _ => !n.ticks }
+            if ripe { return false }
+            let now = block
+            for _ in 0..if n.growth == .Crop || n.growth == .Stem { g.random.between(2, 5) } else { 1 } {
+                let next = g.world.life.of(now).next
+                if g.world.life.of(now).ticks && g.world.life.of(next).growth == n.growth { now = next }
+            }
+            g.change_block(x, y, z, now)
+        },
+        .Sapling => if g.random.unit() < 0.45 { g.ripen(x, y, z, block) },
+        .Kelp => {
+            if !g.world.blocks.of(g.world.peek(x, y + 1, z)).water { return false }
+            g.change_block(x, y + 1, z, n.next)
+        },
+        _ if block == BLOCK_BROWN_MUSHROOM || block == BLOCK_RED_MUSHROOM => if g.random.unit() < 0.4 { g.grow_mushroom(x, y, z, block == BLOCK_RED_MUSHROOM) },
+        _ if block == BLOCK_GRASS_BLOCK => {
+            if g.world.peek(x, y + 1, z) != AIR { return false }
+            g.scatter_flowers(x, y, z)
+        },
+        _ => { return false },
+    }
+    let b = Buf.new()
+    b.growth(x, y, z)
+    b.sound("item.bone_meal.use", x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, .None)
+    g.show_at(x, y, z, .None, b)
+    true
+}
+
+/// Grass and a few flowers come up around a place.
+priv fn Game.scatter_flowers(mut g: Game, x: i32, y: i32, z: i32) {
+    for _ in 0..64 {
+        let tx = x + g.random.between(-3, 3) + g.random.between(-2, 2)
+        let tz = z + g.random.between(-3, 3) + g.random.between(-2, 2)
+        let ty = y + g.random.between(-1, 1)
+        if g.world.peek(tx, ty, tz) != BLOCK_GRASS_BLOCK || g.world.peek(tx, ty + 1, tz) != AIR || g.random.one_in(3) { continue }
+        g.change_block(tx, ty + 1, tz, match g.random.below(16) { 0 => BLOCK_DANDELION, 1 => BLOCK_POPPY, _ => BLOCK_SHORT_GRASS })
+    }
+}
+
+/// Uses a hoe on a block. Returns whether it did anything.
+pub fn Game.till(mut g: Game, x: i32, y: i32, z: i32, face: u8) -> bool {
+    let block = g.world.peek(x, y, z)
+    let n = g.world.life.of(block)
+    if face == 0 || g.world.peek(x, y + 1, z) != AIR || (n.growth != .Soil && block != BLOCK_GRASS_BLOCK) { return false }
+    g.change_block(x, y, z, if n.growth == .Soil { n.next } else { g.world.life.of(BLOCK_DIRT).next })
+    g.sound("item.use.on", x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, .Some(block), .None)
+    true
+}

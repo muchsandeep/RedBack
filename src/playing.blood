@@ -1,0 +1,428 @@
+/// What clients send while they play.
+namespace redback
+
+priv const MAX_CHAT: u64 = 512
+/// How far away players can change blocks. The game itself allows less.
+priv const REACH: f32 = 8.0
+/// Heights further away than this would be in another realm.
+priv const HEIGHT_LIMIT: f32 = 1900.0
+
+// Flags in PlayerAuthInput.
+priv const INPUT_SNEAKING: i32 = 8
+priv const INPUT_START_SPRINTING: i32 = 25
+priv const INPUT_STOP_SPRINTING: i32 = 26
+priv const INPUT_START_SWIMMING: i32 = 29
+priv const INPUT_STOP_SWIMMING: i32 = 30
+priv const INPUT_START_JUMPING: i32 = 31
+priv const INPUT_MISSED_SWING: i32 = 39
+priv const INPUT_START_FLYING: i32 = 42
+priv const INPUT_STOP_FLYING: i32 = 43
+priv const INPUT_START_SNEAKING: i32 = 27
+priv const INPUT_DRIVING: i32 = 45
+priv const INPUT_VERTICAL_COLLISION: i32 = 50
+
+pub fn Game.play(mut g: Game, i: u64, id: u32, mut r: Reader) {
+    match id {
+        144 => g.auth_input(i, mut r),
+        175 => g.send_sections(i, mut r),
+        9 => g.chat(i, mut r),
+        77 => g.command(i, mut r),
+        30 => g.inventory_transaction(i, mut r),
+        147 => g.item_requests(i, mut r),
+        31 => g.select_item(i, mut r),
+        44 => g.swing(i),
+        33 => {
+            let action = r.u8()
+            if action == 3 { g.get_off(i) } else { g.open_inventory(i, action) }
+        },
+        47 => g.close_container(i, mut r),
+        34 => g.pick_block(i, mut r),
+        69 => g.set_radius(i, r.vari32()),
+        45 => {
+            let _ = r.take(12)
+            if r.u8() == 2 { g.respawn(i) }
+        },
+        36 => {
+            let _ = r.varu64()
+            if r.vari32() == 6 && r.ok { g.wake_up(i) }
+        },
+        56 => {
+            let (x, y, z) = g.players[i].read_block(mut r)
+            if r.ok && g.players[i].in_reach(x, y, z) { g.edit_sign(i, x, y, z, mut r) }
+        },
+        184 => {
+            let ability = r.vari32()
+            let kind = r.u8()
+            let on = r.flag()
+            if ability == 9 && kind == 1 { g.set_flying(i, on) }
+        },
+        // Everything else is about features this server does not have.
+        _ => {},
+    }
+}
+
+priv fn sane(v: f32) -> bool { v > -30000000.0 && v < 30000000.0 }
+
+/// Turns a height that a client sent into one of the game, see `realm`.
+priv fn Player.own_height(p: Player, y: f32) -> f32 {
+    let inside = if y > HEIGHT_LIMIT { HEIGHT_LIMIT } else if y < -HEIGHT_LIMIT { -HEIGHT_LIMIT } else { y }
+    inside + realm.base(p.realm()).to_f32()
+}
+/// Reads the place of a block. Heights that make no sense stay out of reach.
+priv fn Player.read_block(p: Player, mut r: Reader) -> (i32, i32, i32) {
+    let x = r.vari32()
+    let y = r.vari32()
+    let z = r.vari32()
+    (x, (if y > 1900 || y < -1900 { 1900 } else { y }) + realm.base(p.realm()), z)
+}
+
+/// Movement and actions of one client tick.
+priv fn Game.auth_input(mut g: Game, i: u64, mut r: Reader) {
+    let pitch = r.f32()
+    let yaw = r.f32()
+    let x = r.f32()
+    let y = g.players[i].own_height(r.f32())
+    let z = r.f32()
+    let aside = r.f32()
+    let ahead = r.f32()
+    let head = r.f32()
+    let flags = g.players[i].flags & ~SNEAKING
+    let ground = false
+    let jumped = false
+    let driving = false
+    let off = false
+    for _ in 0..r.count() {
+        match r.vari32() {
+            INPUT_SNEAKING => { flags = flags | SNEAKING },
+            INPUT_START_SPRINTING => { flags = flags | SPRINTING },
+            INPUT_STOP_SPRINTING => { flags = flags & ~SPRINTING },
+            INPUT_START_SWIMMING => { flags = flags | SWIMMING },
+            INPUT_STOP_SWIMMING => { flags = flags & ~SWIMMING },
+            INPUT_START_JUMPING => { jumped = true },
+            INPUT_START_SNEAKING => { off = true },
+            INPUT_DRIVING => { driving = true },
+            INPUT_VERTICAL_COLLISION => { ground = true },
+            INPUT_START_FLYING => g.set_flying(i, true),
+            INPUT_STOP_FLYING => g.set_flying(i, false),
+            INPUT_MISSED_SWING => g.swing(i),
+            _ => {},
+        }
+    }
+    if !r.ok || g.players[i].dead { return }
+    if jumped { g.players[i].tire(if flags & SPRINTING != 0 { 0.2 } else { 0.05 }) }
+    // Positions can be infinite right after a teleport.
+    let sound = sane(x) && sane(y) && sane(z) && sane(pitch) && sane(yaw) && sane(head) && sane(ahead) && sane(aside)
+    let riding = g.players[i].ride != 0
+    if riding && off {
+        g.get_off(i)
+        flags = flags & ~RIDING
+    } else if sound && !riding { g.move_to(i, x, y, z, pitch, yaw, head, ground) }
+    if flags != g.players[i].flags {
+        g.players[i].flags = flags
+        g.show_flags(i)
+    }
+
+    let _ = r.varu32()
+    let _ = r.varu32()
+    let _ = r.vari32()
+    let _ = r.take(8)
+    let _ = r.varu64()
+    let _ = r.take(12)
+    if r.flag() {
+        let _ = r.vari32()
+        if r.flag() { r.skip_legacy_slots() }
+        r.skip_actions()
+        g.read_use(i, mut r)
+    }
+    // Mining asks for changes to the tool. A request that cannot be read ends the packet.
+    if r.flag() && !g.item_request(i, mut r) { return }
+    if r.flag() {
+        for _ in 0..r.count() {
+            let action = r.vari32()
+            let (bx, by, bz) = g.players[i].read_block(mut r)
+            let face = r.vari32()
+            if r.ok { g.block_action(i, action, bx, by, bz, face) }
+        }
+    }
+    if !sound || g.players[i].ride == 0 { return }
+    let turn: Option<f32> = .None
+    if r.flag() {
+        let _ = r.f32()
+        turn = .Some(r.f32())
+    }
+    if turn is .Some(v) && !(r.ok && sane(v)) { return }
+    g.players[i].pitch = pitch
+    g.players[i].yaw = yaw
+    g.players[i].head = head
+    g.steer(i, x, y, z, yaw, ahead, aside, driving, turn)
+}
+
+priv fn Game.move_to(mut g: Game, i: u64, x: f32, y: f32, z: f32, pitch: f32, yaw: f32, head: f32, ground: bool) {
+    let p = g.players[i]
+    let (dx, dy, dz) = (x - p.x, y - p.y, z - p.z)
+    if p.teleporting {
+        // Ignore movement from before the client noticed.
+        if square(dx, dy, dz) > 1.0 {
+            // Say it again when it does not seem to have arrived.
+            if g.ticks - p.teleported > 100 { g.players[i].send_place(g.ticks) }
+            return
+        }
+        g.players[i].teleporting = false
+    }
+    if g.players[i].bed.is_some() { return }
+    let still = dx == 0.0 && dy == 0.0 && dz == 0.0 && pitch == g.players[i].pitch && yaw == g.players[i].yaw && head == g.players[i].head
+    if still && ground == g.players[i].on_ground { return }
+    g.players[i].x = x
+    g.players[i].y = y
+    g.players[i].z = z
+    g.players[i].pitch = pitch
+    g.players[i].yaw = yaw
+    g.players[i].head = head
+    g.players[i].on_ground = ground
+    g.players[i].moved = true
+    g.recenter(i, false)
+    if g.players[i].mode != .Spectator {
+        let (bx, by, bz) = (block_of(x), block_of(y - EYES + 0.0625), block_of(z))
+        if g.gadgets.kind(g.world.peek(bx, by, bz)) == .Plate { g.tread(bx, by, bz) }
+    }
+    g.has_moved(i, dx, dy, dz, ground)
+}
+
+priv fn Game.set_flying(mut g: Game, i: u64, flying: bool) {
+    let mode = g.players[i].mode
+    let now = (flying && mode == .Creative) || mode == .Spectator
+    g.players[i].flying = now
+    if now != flying { g.players[i].out.update_abilities(mode, now) }
+}
+
+pub fn Game.swing(mut g: Game, i: u64) {
+    let b = Buf.new()
+    b.swing(entity_of(i))
+    g.show(i, b)
+}
+
+// Chat.
+
+pub fn Game.chat(mut g: Game, i: u64, mut r: Reader) {
+    let _ = r.take(2)
+    if r.u8() != 1 { return }
+    let _ = r.blob()
+    let message = r.blob().to_vec()
+    if !r.ok || message.len() == 0 || message.len() > MAX_CHAT { return }
+    if g.players[i].chat_budget <= 0 {
+        g.tell(i, "§cYou are sending messages too quickly.")
+        return
+    }
+    g.players[i].chat_budget -= 1
+    for k in 0..message.len() { if message[k] < 32 { message[k] = 32 } }
+    g.announce("<${g.players[i].name}> ${std.text.from_utf8_lossy(message)}")
+}
+
+priv fn Game.command(mut g: Game, i: u64, mut r: Reader) {
+    let line = std.text.from_utf8_lossy(r.blob())
+    let _ = r.blob()
+    // Where the command came from has to be repeated in the answer.
+    let origin = r.take(16).to_vec()
+    let id = Buf.new()
+    id.blob(r.blob())
+    origin.push_bytes(id.bytes)
+    origin.push_bytes(r.take(8))
+    if !r.ok { return }
+    let reply = g.run_command(.Some(i), line)
+    g.players[i].out.command_output(origin, reply.ok, reply.text)
+}
+
+// Items.
+
+/// Carries out one item stack request. Returns false when the rest of the packet cannot be read.
+priv fn Game.item_request(mut g: Game, i: u64, mut r: Reader) -> bool {
+    g.lend_window(i)
+    let creative = g.players[i].mode == .Creative
+    g.players[i].items.levels = if creative { -1 } else { g.players[i].level() }
+    let readable = g.players[i].items.request(mut r, creative, mut g.players[i].out, g.charms, mut g.items)
+    g.return_window(i)
+    g.save_tags()
+    g.settle_work(i)
+    if g.players[i].items.open == .Enchanting { g.offer_charms(i) }
+    g.after_items(i)
+    readable
+}
+priv fn Game.item_requests(mut g: Game, i: u64, mut r: Reader) {
+    let before = g.players[i].items.held_stack().item
+    for _ in 0..r.count() { if !g.item_request(i, mut r) { break } }
+    if g.players[i].items.held_stack().item != before { g.show_held(i) }
+}
+
+priv fn Game.hold(mut g: Game, i: u64, slot: i32) { if slot >= 0 && slot < 9 { g.players[i].items.held = slot.to_u64() } }
+
+priv fn Game.select_item(mut g: Game, i: u64, mut r: Reader) {
+    let _ = r.varu64()
+    r.skip_stack()
+    let _ = r.u8()
+    let slot = r.u8()
+    let window = r.u8()
+    if !r.ok || window != 0 || slot > 8 { return }
+    g.hold(i, slot.to_i32())
+    g.stop_using(i)
+    g.show_held(i)
+}
+
+priv fn Game.open_inventory(mut g: Game, i: u64, action: u8) {
+    // Opening the inventory twice crashes the client.
+    if action != 6 || g.players[i].inventory_open { return }
+    g.players[i].inventory_open = true
+    let (x, y, z) = (block_of(g.players[i].x), block_of(g.players[i].y), block_of(g.players[i].z))
+    g.players[i].out.open_container(0, 255, x, y, z)
+}
+
+pub fn Game.close_container(mut g: Game, i: u64, mut r: Reader) {
+    let window = r.u8()
+    let kind = r.u8()
+    if window == g.players[i].window && window != 0 {
+        g.players[i].out.close_container(window, kind, false)
+        g.close_window(i, false)
+    } else if window == 0 || window == 255 {
+        g.players[i].inventory_open = false
+        g.players[i].items.put_away(mut g.players[i].out, g.items)
+        if window != 255 { g.players[i].out.close_container(window, kind, false) }
+        g.spill(i, false)
+    }
+}
+
+priv fn Game.pick_block(mut g: Game, i: u64, mut r: Reader) {
+    let (x, y, z) = g.players[i].read_block(mut r)
+    if !r.ok || g.players[i].mode != .Creative { return }
+    let item = g.items.for_block(g.world.peek(x, y, z))
+    if item == 0 { return }
+    g.players[i].items.pick(item, mut g.players[i].out, g.items)
+    g.show_held(i)
+}
+
+priv fn Reader.skip_legacy_slots(mut r: Reader) {
+    for _ in 0..r.count() {
+        let _ = r.u8()
+        let _ = r.blob()
+    }
+}
+priv fn Reader.skip_actions(mut r: Reader) { for _ in 0..r.count() { let _ = r.action() } }
+
+/// One action of a transaction: where it takes place and how many items there are afterwards.
+priv struct Action { source: u32, slot: u32, count: u32 }
+
+priv fn Reader.action(mut r: Reader) -> Action {
+    let source = r.varu32()
+    if r.flag() { let _ = r.u8() }
+    if r.flag() { let _ = r.varu32() }
+    let slot = r.varu32()
+    r.skip_stack()
+    // The number of the item and the count begin the stack.
+    let ahead = r
+    let _ = ahead.u16()
+    let count = ahead.u16().to_u32()
+    r.skip_stack()
+    Action { source, slot, count }
+}
+
+priv fn Game.inventory_transaction(mut g: Game, i: u64, mut r: Reader) {
+    let _ = r.vari32()
+    if r.flag() { r.skip_legacy_slots() }
+    let kind = r.varu32()
+    if kind == 0 {
+        g.drop_held(i, mut r)
+        return
+    }
+    r.skip_actions()
+    if g.players[i].dead { return }
+    match kind {
+        // The client believes something else than the server: show it what is there.
+        1 => g.players[i].send_items(g.items),
+        2 => g.read_use(i, mut r),
+        3 => {
+            let target = r.varu64().to_i64()
+            let attack = r.vari32() == 1
+            let slot = r.vari32()
+            if !r.ok { return }
+            g.hold(i, slot)
+            if attack { g.attack(i, target) } else if g.ride_with(target) is .Some(r) { g.get_on(i, r) } else { g.touch_mob(i, target) }
+        },
+        4 => g.release_bow(i),
+        _ => {},
+    }
+}
+
+/// The key to drop the held item: one action takes it from a slot, another puts it into the world.
+priv fn Game.drop_held(mut g: Game, i: u64, mut r: Reader) {
+    let slot: u64 = 1000
+    let amount: u32 = 0
+    for _ in 0..r.count() {
+        let a = r.action()
+        if a.source == 2 { amount = a.count } else if a.source == 0 { slot = a.slot.to_u64() }
+    }
+    if !r.ok || g.players[i].dead { return }
+    g.players[i].items.drop_from(slot, amount, mut g.players[i].out, g.items)
+    g.after_items(i)
+    g.show_held(i)
+}
+
+// Blocks.
+
+priv fn Player.in_reach(p: Player, x: i32, y: i32, z: i32) -> bool {
+    realm.inside(y) && square(x.to_f32() + 0.5 - p.x, y.to_f32() + 0.5 - p.y, z.to_f32() + 0.5 - p.z) <= REACH * REACH
+}
+
+/// Reads how an item is used and does it.
+priv fn Game.read_use(mut g: Game, i: u64, mut r: Reader) {
+    let action = r.vari32()
+    let _ = r.u8()
+    let (x, y, z) = g.players[i].read_block(mut r)
+    let face = r.u8()
+    let slot = r.vari32()
+    let _ = r.u8()
+    r.skip_stack()
+    let _ = r.take(16)
+    let height = r.f32()
+    let _ = r.take(4)
+    let _ = r.varu32()
+    let _ = r.take(2)
+    if !r.ok || g.players[i].dead || (face > 5 && action == 0) { return }
+    g.hold(i, slot)
+    if action == 1 && !g.use_tool_in_air(i) { g.use_item(i) }
+    if action != 0 { return }
+    if !g.players[i].in_reach(x, y, z) {
+        let (bx, by, bz) = beside(x, y, z, face)
+        g.restore(i, x, y, z)
+        g.restore(i, bx, by, bz)
+        return
+    }
+    if !g.use_tool_on(i, x, y, z, face) { g.use_on(i, x, y, z, face, height > 0.5) }
+}
+
+priv fn Game.block_action(mut g: Game, i: u64, action: i32, x: i32, y: i32, z: i32, face: i32) {
+    if action == 6 {
+        g.wake_up(i)
+        return
+    }
+    if action == 1 || action == 2 {
+        g.stop_mining(i)
+        return
+    }
+    // Creative players break a block as soon as they touch it (start, continue, creative destroy);
+    // others when their client has finished breaking it (predicted destroy).
+    let start = action == 0 || action == 27
+    let done = action == 26 || (g.players[i].mode == .Creative && (start || action == 13))
+    if !start && !done { return }
+    if !g.players[i].in_reach(x, y, z) {
+        g.restore(i, x, y, z)
+        return
+    }
+    if action == 0 && g.put_out(i, x, y, z, face) { return }
+    if done {
+        g.mine(i, x, y, z)
+        return
+    }
+    let p = g.players[i]
+    let busy = p.mining_since != 0
+    if action == 27 && busy && p.mine_x == x && p.mine_y == y && p.mine_z == z { return }
+    if busy { g.stop_mining(i) }
+    g.start_mining(i, x, y, z)
+}

@@ -1,0 +1,144 @@
+/// DTLS sessions over memory buffers. The network itself is the caller's business.
+namespace redback.crypto
+
+priv const SET_MTU: i32 = 17
+priv const HANDLE_TIMEOUT: i32 = 74
+priv const SET_MIN_VERSION: i32 = 123
+priv const SET_EOF_RETURN: i32 = 130
+priv const DTLS1_2: i64 = 0xFEFD
+priv const NO_QUERY_MTU: u64 = 4096
+priv const WANT_READ: i32 = 2
+priv const WANT_WRITE: i32 = 3
+
+/// What all sessions share, with a certificate made at the start. Peers check that certificate by
+/// its fingerprint, which the signed answer carries.
+pub linear struct Dtls {
+    priv ctx: Ctx,
+    /// SHA-256 of the certificate as `AB:CD:...`.
+    pub fingerprint: str,
+}
+
+pub fn Dtls.new() -> Dtls needs { OpenSsl } {
+    let made = generate(c"P-256")
+    assert made.is_some()
+    let .Some(key) = move made else { return Dtls.new() }
+    defer key.free()
+    let cert = OpenSsl.cert_new()
+    defer OpenSsl.cert_free(cert)
+    let name = OpenSsl.cert_subject(cert)
+    assert OpenSsl.cert_version(cert, 2) == 1
+        && OpenSsl.number_set(OpenSsl.cert_serial(cert), (random_u32() >> 1).to_i64() + 1) == 1
+        && OpenSsl.time_adj(OpenSsl.cert_not_before(cert), -86400).is_some()
+        && OpenSsl.time_adj(OpenSsl.cert_not_after(cert), 315360000).is_some()
+        && OpenSsl.cert_key(cert, key.raw) == 1
+        && OpenSsl.name_add(name, c"CN", 0x1001, c"redback", -1, -1, 0) == 1
+        && OpenSsl.cert_issuer(cert, name) == 1
+        && OpenSsl.cert_sign(cert, key.raw, OpenSsl.sha256()) > 0
+
+    let ctx = OpenSsl.ctx_new(OpenSsl.dtls_client())
+    let _ = OpenSsl.ctx_ctrl(ctx, SET_MIN_VERSION, DTLS1_2, .None)
+    assert OpenSsl.ctx_ciphers(ctx, c"ECDHE+AESGCM:ECDHE+CHACHA20") == 1
+        // There is no audio or video, but WebRTC peers insist on agreeing on how to encrypt it.
+        && OpenSsl.ctx_srtp(ctx, c"SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80") == 0
+        && OpenSsl.ctx_cert(ctx, cert) == 1
+        && OpenSsl.ctx_key(ctx, key.raw) == 1
+
+    let fingerprint = ""
+    let digest = digest_of(cert)
+    for i in 0..32u64 {
+        let b = digest[i]
+        if i > 0 { fingerprint.push(":") }
+        fingerprint.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+        fingerprint.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+    }
+    Dtls { ctx, fingerprint }
+}
+
+priv fn digest_of(cert: Cert) -> [u8; 32] needs { OpenSsl } {
+    let out: [u8; 32] = [0; 32]
+    let _ = OpenSsl.cert_digest(cert, OpenSsl.sha256(), mut out, .None)
+    out
+}
+
+pub enum Read { Nothing, Closed, Record { len: u64 } }
+
+pub fn Dtls.free(move d: Dtls) needs { OpenSsl } {
+    let Dtls { ctx, .. } = move d
+    OpenSsl.ctx_free(ctx)
+}
+
+/// One session, in which the server takes the client role: WebRTC offers leave that choice to the
+/// answering side. Datagrams go in with `feed` and come out with `output`. End it with `free`.
+pub struct Session { priv s: Ssl, priv input: Bio, priv wire: Bio, pub open: bool }
+
+pub fn Dtls.start(d: Dtls, mtu: i64) -> Session needs { OpenSsl } {
+    let s = OpenSsl.ssl_new(d.ctx)
+    let input = OpenSsl.bio_new(OpenSsl.bio_mem())
+    let wire = OpenSsl.bio_new(OpenSsl.bio_mem())
+    // An empty buffer means "try again", not "end of stream".
+    let _ = OpenSsl.bio_ctrl(input, SET_EOF_RETURN, -1, .None)
+    let _ = OpenSsl.bio_ctrl(wire, SET_EOF_RETURN, -1, .None)
+    OpenSsl.ssl_bio(s, input, wire)
+    let _ = OpenSsl.ssl_options(s, NO_QUERY_MTU)
+    let _ = OpenSsl.ssl_ctrl(s, SET_MTU, mtu, .None)
+    OpenSsl.ssl_connect_state(s)
+    Session { s, input, wire, open: false }
+}
+
+pub fn Session.free(move x: Session) needs { OpenSsl } {
+    let Session { s, .. } = move x
+    OpenSsl.ssl_free(s)
+}
+
+/// Hands over one received datagram.
+pub fn Session.feed(x: Session, data: [u8]) needs { OpenSsl } { let _ = OpenSsl.bio_write(x.input, data, data.len().to_i32()) }
+
+priv fn waits(x: Session, result: i32) -> bool needs { OpenSsl } {
+    let e = OpenSsl.ssl_error(x.s, result)
+    e == WANT_READ || e == WANT_WRITE
+}
+
+/// Moves the handshake forward. Returns false when it failed.
+pub fn Session.handshake(mut x: Session) -> bool needs { OpenSsl } {
+    OpenSsl.clear_errors()
+    let r = OpenSsl.ssl_handshake(x.s)
+    if r == 1 { x.open = true }
+    r == 1 || waits(x, r)
+}
+
+/// Repeats lost handshake messages when their timer has run out.
+pub fn Session.timeout(x: Session) needs { OpenSsl } { let _ = OpenSsl.ssl_ctrl(x.s, HANDLE_TIMEOUT, 0, .None) }
+
+/// Decrypts one record.
+pub fn Session.read(x: Session, mut out: [u8]) -> Read needs { OpenSsl } {
+    OpenSsl.clear_errors()
+    let max = out.len().to_i32()
+    let n = OpenSsl.ssl_read(x.s, mut out, max)
+    if n > 0 { .Record(n.to_u64()) } else if waits(x, n) { .Nothing } else { .Closed }
+}
+
+pub fn Session.write(x: Session, data: [u8]) needs { OpenSsl } { let _ = OpenSsl.ssl_write(x.s, data, data.len().to_i32()) }
+
+/// Tells the peer that the session is over.
+pub fn Session.shutdown(x: Session) needs { OpenSsl } {
+    OpenSsl.clear_errors()
+    let _ = OpenSsl.ssl_shutdown(x.s)
+}
+
+/// Takes one outgoing record, which fits one datagram. Returns its size, or 0 when there is none.
+pub fn Session.output(x: Session, mut out: [u8]) -> u64 needs { OpenSsl } {
+    // Records are queued back to back; the 13-byte header ends with the size of the payload.
+    if OpenSsl.bio_read(x.wire, mut out, 13) != 13 { return 0 }
+    let len = std.bytes.load_u16_be(out, 11).to_u64()
+    if len + 13 > out.len() { return 0 }
+    let _ = OpenSsl.bio_read(x.wire, mut out[13..], len.to_i32())
+    len + 13
+}
+
+/// Whether the peer's certificate has this SHA-256 fingerprint.
+pub fn Session.peer_is(x: Session, fingerprint: [u8]) -> bool needs { OpenSsl } {
+    let .Some(cert) = OpenSsl.ssl_peer_cert(x.s) else { return false }
+    let found = digest_of(cert)
+    OpenSsl.cert_free(cert)
+    std.bytes.cmp(found, fingerprint) == .Equal
+}

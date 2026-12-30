@@ -1,0 +1,38 @@
+/// The enchanting table.
+namespace redback
+
+/// Bookshelves that count.
+priv const MOST_SHELVES: i32 = 15
+
+/// The bookshelves around a table that have nothing before them.
+priv fn Game.shelves_around(mut g: Game, x: i32, y: i32, z: i32) -> i32 {
+    let shelf = g.items.find("bookshelf")
+    let count: i32 = 0
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            if dx == 0 && dz == 0 { continue }
+            if g.world.peek(x + dx, y, z + dz) != AIR || g.world.peek(x + dx, y + 1, z + dz) != AIR { continue }
+            for h in 0..2i32 {
+                let places = [(dx * 2, dz * 2), (dx * 2, dz), (dx, dz * 2)]
+                for k in 0..if dx != 0 && dz != 0 { 3u64 } else { 1u64 } {
+                    let (ox, oz) = places[k]
+                    if g.items.for_block(g.world.peek(x + ox, y + h, z + oz)) == shelf { count += 1 }
+                }
+            }
+        }
+    }
+    std.num.min(count, MOST_SHELVES)
+}
+
+/// Offers enchantments for what lies on the table of a player.
+pub fn Game.offer_charms(mut g: Game, i: u64) {
+    let s = g.players[i].items.at(TABLE_ITEM)
+    if s.net == g.players[i].items.offered_for { return }
+    g.players[i].items.offered_for = s.net
+    g.players[i].items.offers = []
+    if s.count > 0 {
+        let shelves = g.shelves_around(g.players[i].window_x, g.players[i].window_y, g.players[i].window_z)
+        g.players[i].items.offers = g.charms.offers(s, g.items.of(s.item), g.players[i].charm_seed, shelves)
+    }
+    g.players[i].out.charm_offers(g.players[i].items.offers)
+}

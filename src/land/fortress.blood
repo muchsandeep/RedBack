@@ -1,0 +1,362 @@
+/// Fortresses of the Nether: bridges on tall pillars, and halls that lie behind them.
+namespace redback
+
+/// The pieces, in the order in which they are chosen. The first six are bridges, the rest are
+/// halls. The last is where one ends.
+@derive(Copy, std.Eq, std.EnumTag) pub enum Fort { Bridge, Crossing, Room, Stairs, Throne, Entrance, Hall, HallCrossing, TurnRight, TurnLeft, HallStairs, Balcony, Farm, End }
+priv const BRIDGES: [Fort; 6] = [.Bridge, .Crossing, .Room, .Stairs, .Throne, .Entrance]
+priv const HALLS: [Fort; 7] = [.Hall, .HallCrossing, .TurnRight, .TurnLeft, .HallStairs, .Balcony, .Farm]
+
+/// How likely a piece is and how many there may be, 0 for any number.
+priv fn Fort.rule(kind: Fort) -> (i32, i32) {
+    match kind {
+        .Bridge => (30, 0),
+        .Crossing | .Room => (10, 4),
+        .Stairs | .HallStairs => (10, 3),
+        .Throne | .Farm | .End => (5, 2),
+        .Entrance => (5, 1),
+        .Hall => (25, 0),
+        .HallCrossing => (15, 5),
+        .TurnRight | .TurnLeft => (5, 10),
+        .Balcony => (7, 2),
+    }
+}
+/// Whether two of a kind may follow each other.
+priv fn Fort.repeats(kind: Fort) -> bool { kind == .Bridge || kind == .Hall || kind == .HallStairs }
+
+priv fn Fort.size(kind: Fort) -> Size {
+    match kind {
+        .Bridge => Size { w: 5, h: 10, l: 19, down: 3 },
+        .Crossing => Size { w: 19, h: 10, l: 19, left: 8, down: 3 },
+        .Room => Size { w: 7, h: 9, l: 7, left: 2, down: 0 },
+        .Stairs => Size { w: 7, h: 11, l: 7, left: 2, down: 0 },
+        .Throne => Size { w: 7, h: 8, l: 9, left: 2, down: 0 },
+        .Entrance | .Farm => Size { w: 13, h: 14, l: 13, left: 5, down: 3 },
+        .HallStairs => Size { w: 5, h: 14, l: 10, down: 7 },
+        .Balcony => Size { w: 9, h: 7, l: 9, left: 3, down: 0 },
+        .End => Size { w: 5, h: 10, l: 8, down: 3 },
+        .Hall | .HallCrossing | .TurnRight | .TurnLeft => Size { w: 5, h: 7, l: 5, down: 0 },
+    }
+}
+
+/// A fortress that grows. `more` of a piece says whether there is a chest in a turn, or is the
+/// random number by which an end is broken.
+priv struct Span { plan: Plan, r: Java, waiting: Vec<u64> = [], placed: [i32; 14] = [0; 14], last: Option<Fort> = .None }
+
+pub fn fortress(move r: Java, cx: i32, cz: i32) -> Plan {
+    let s = Span { plan: Plan {}, r: move r }
+    let (x, z) = (cx * 16 + 2, cz * 16 + 2)
+    let front = s.r.side()
+    s.plan.pieces.push(Piece { part: .Fort(.Crossing), front, at: Extent { x0: x, y0: 64, z0: z, x1: x + 18, y1: 73, z1: z + 18 } })
+    s.follow(0)
+    while !s.waiting.is_empty() {
+        let k = s.r.below(s.waiting.len().to_i32()).to_u64()
+        let .Some(i) = s.waiting.try_remove(k) else { break }
+        s.follow(i)
+    }
+    // Somewhere between 48 and 70.
+    let (low, high) = s.plan.span()
+    let room = 22 - (high - low)
+    s.plan.shift(48 + (if room > 1 { s.r.below(room) } else { 0 }) - low)
+    let Span { plan, .. } = move s
+    move plan
+}
+
+/// Adds a piece of a kind at a door if there is space for it.
+priv fn Span.build(mut s: Span, kind: Fort, x: i32, y: i32, z: i32, side: u8, depth: i32) -> bool {
+    let at = kind.size().at(x, y, z, side)
+    if at.y0 <= 10 || s.plan.hit(at) is .Some(_) { return false }
+    let more = match kind {
+        .TurnLeft | .TurnRight => if s.r.below(3) == 0 { 1 } else { 0 },
+        .End => s.r.bits(32),
+        _ => 0,
+    }
+    s.waiting.push(s.plan.pieces.len())
+    s.plan.pieces.push(Piece { part: .Fort(kind), front: side, at, depth, more })
+    true
+}
+
+/// Continues at a door, with a bridge or with a hall.
+priv fn Span.go(mut s: Span, x: i32, y: i32, z: i32, side: u8, before: i32, halls: bool) {
+    let first = s.plan.pieces[0].at
+    if (x - first.x0).abs() > 112 || (z - first.z0).abs() > 112 {
+        // It ends here, but a number is drawn as if there were an end.
+        let at = Fort.End.size().at(x, y, z, side)
+        if at.y0 > 10 && s.plan.hit(at) is .None { let _ = s.r.bits(32) }
+        return
+    }
+    let depth = before + 1
+    let kinds = if halls { HALLS[..] } else { BRIDGES[..] }
+    let total = 0i32
+    let some = false
+    for kind in kinds {
+        let (weight, most) = kind.rule()
+        if most > 0 && s.placed[kind.tag()] >= most { continue }
+        total += weight
+        if most > 0 { some = true }
+    }
+    if some && depth <= 30 {
+        for _ in 0..5 {
+            let left = s.r.below(total)
+            for kind in kinds {
+                let (weight, most) = kind.rule()
+                if most > 0 && s.placed[kind.tag()] >= most { continue }
+                left -= weight
+                if left >= 0 { continue }
+                if s.last == .Some(kind) && !kind.repeats() { break }
+                if s.build(kind, x, y, z, side, depth) {
+                    s.placed[kind.tag()] += 1
+                    s.last = .Some(kind)
+                    return
+                }
+            }
+        }
+    }
+    let _ = s.build(.End, x, y, z, side, depth)
+}
+
+/// Continues at a door of a piece: `up` blocks above its floor and `along` its wall.
+priv fn Span.door(mut s: Span, q: Piece, way: Exit, along: i32, up: i32, halls: bool) {
+    let (x, y, z, side) = q.door(way, along, up)
+    s.go(x, y, z, side, q.depth, halls)
+}
+
+/// Continues at all doors of a piece.
+priv fn Span.follow(mut s: Span, i: u64) {
+    let q = s.plan.pieces[i]
+    let .Fort(kind) = q.part else { return }
+    match kind {
+        .Bridge => s.door(q, .Ahead, 1, 3, false),
+        .Crossing => for way in [Exit.Ahead, .Left, .Right] { s.door(q, way, 8, 3, false) },
+        .Room => for way in [Exit.Ahead, .Left, .Right] { s.door(q, way, 2, 0, false) },
+        .Stairs => s.door(q, .Right, 2, 6, false),
+        .Entrance => s.door(q, .Ahead, 5, 3, true),
+        .Farm => {
+            s.door(q, .Ahead, 5, 3, true)
+            s.door(q, .Ahead, 5, 11, true)
+        },
+        .Hall | .HallStairs => s.door(q, .Ahead, 1, 0, true),
+        .HallCrossing => for way in [Exit.Ahead, .Left, .Right] { s.door(q, way, 1, 0, true) },
+        .TurnRight => s.door(q, .Right, 1, 0, true),
+        .TurnLeft => s.door(q, .Left, 1, 0, true),
+        .Balcony => {
+            let along = if q.front == WEST || q.front == NORTH { 5i32 } else { 1 }
+            for way in [Exit.Left, .Right] {
+                let halls = s.r.below(8) > 0
+                s.door(q, way, along, 0, halls)
+            }
+        },
+        .Throne | .End => {},
+    }
+}
+
+// Drawing.
+
+/// Pillars below all of a part of the floor.
+priv fn Plot.pillars(mut p: Plot, q: Piece, x0: i32, z0: i32, x1: i32, z1: i32) {
+    for x in x0..x1 + 1 { for z in z0..z1 + 1 { p.stand(q, parts.NETHER_BRICKS, x, -1, z) } }
+}
+
+pub fn Plot.fort(mut p: Plot, kind: Fort, q: Piece) {
+    match kind {
+        .Bridge => p.bridge(q),
+        .Crossing => p.bridge_crossing(q),
+        .Room => p.fort_room(q),
+        .Stairs => p.fort_stairs(q),
+        .Throne => p.blaze_throne(q),
+        .Farm => {
+            p.fort_keep(q)
+            p.wart_farm(q)
+        },
+        .Entrance => {
+            p.fort_keep(q)
+            p.box(q, 5, 8, 0, 7, 8, 0, parts.NETHER_BRICK_FENCE)
+            p.box(q, 5, 5, 5, 7, 5, 7, parts.NETHER_BRICKS)
+            p.box(q, 6, 1, 6, 6, 4, 6, parts.AIR)
+            p.set(q, parts.NETHER_BRICKS, 6, 0, 6)
+            p.set(q, parts.LAVA, 6, 5, 6)
+        },
+        .HallStairs => p.hall_stairs(q),
+        .Balcony => p.fort_balcony(q),
+        .End => p.bridge_end(q),
+        .Hall | .HallCrossing | .TurnRight | .TurnLeft => p.fort_hall(q, kind),
+    }
+}
+
+priv fn Plot.bridge(mut p: Plot, q: Piece) {
+    p.boxes(q, parts.NETHER_BRICKS, [0, 3, 0, 4, 4, 18])
+    p.box(q, 1, 5, 0, 3, 7, 18, parts.AIR)
+    p.boxes(q, parts.NETHER_BRICKS, [0, 5, 0, 0, 5, 18, 4, 5, 0, 4, 5, 18, 0, 2, 0, 4, 2, 5, 0, 2, 13, 4, 2, 18, 0, 0, 0, 4, 1, 3, 0, 0, 15, 4, 1, 18])
+    p.pillars(q, 0, 0, 4, 2)
+    p.pillars(q, 0, 16, 4, 18)
+    for i in 0i32..2 {
+        let x = i * 4
+        p.boxes(q, parts.NETHER_BRICK_FENCE, [x, 1, 1, x, 4, 1, x, 3, 4, x, 4, 4, x, 3, 14, x, 4, 14, x, 1, 17, x, 4, 17])
+    }
+}
+
+priv fn Plot.bridge_crossing(mut p: Plot, q: Piece) {
+    p.boxes(q, parts.NETHER_BRICKS, [7, 3, 0, 11, 4, 18, 0, 3, 7, 18, 4, 11])
+    p.boxes(q, parts.AIR, [8, 5, 0, 10, 7, 18, 0, 5, 8, 18, 7, 10])
+    p.boxes(q, parts.NETHER_BRICKS, [7, 5, 0, 7, 5, 7, 7, 5, 11, 7, 5, 18, 11, 5, 0, 11, 5, 7, 11, 5, 11, 11, 5, 18, 0, 5, 7, 7, 5, 7, 11, 5, 7, 18, 5, 7,
+        0, 5, 11, 7, 5, 11, 11, 5, 11, 18, 5, 11, 7, 2, 0, 11, 2, 5, 7, 2, 13, 11, 2, 18, 7, 0, 0, 11, 1, 3, 7, 0, 15, 11, 1, 18,
+        0, 2, 7, 5, 2, 11, 13, 2, 7, 18, 2, 11, 0, 0, 7, 3, 1, 11, 15, 0, 7, 18, 1, 11]);
+    p.pillars(q, 7, 0, 11, 2)
+    p.pillars(q, 7, 16, 11, 18)
+    p.pillars(q, 0, 7, 2, 11)
+    p.pillars(q, 16, 7, 18, 11)
+}
+
+/// Every end of a bridge that leads nowhere is broken in its own way.
+priv fn Plot.bridge_end(mut p: Plot, q: Piece) {
+    let r = Random.new(q.more.to_u64())
+    for x in 0i32..5 {
+        for y in 3i32..5 {
+            let far = r.below(8)
+            p.box(q, x, y, 0, x, y, far, parts.NETHER_BRICKS)
+        }
+    }
+    let left = r.below(8)
+    p.box(q, 0, 5, 0, 0, 5, left, parts.NETHER_BRICKS)
+    let right = r.below(8)
+    p.box(q, 4, 5, 0, 4, 5, right, parts.NETHER_BRICKS)
+    for x in 0i32..5 {
+        let far = r.below(5)
+        p.box(q, x, 2, 0, x, 2, far, parts.NETHER_BRICKS)
+    }
+    for x in 0i32..5 {
+        for y in 0i32..2 {
+            let far = r.below(3)
+            p.box(q, x, y, 0, x, y, far, parts.NETHER_BRICKS)
+        }
+    }
+}
+
+priv fn Plot.fort_room(mut p: Plot, q: Piece) {
+    p.box(q, 0, 0, 0, 6, 1, 6, parts.NETHER_BRICKS)
+    p.box(q, 0, 2, 0, 6, 7, 6, parts.AIR)
+    p.boxes(q, parts.NETHER_BRICKS, [0, 2, 0, 1, 6, 0, 0, 2, 6, 1, 6, 6, 5, 2, 0, 6, 6, 0, 5, 2, 6, 6, 6, 6, 0, 2, 0, 0, 6, 1, 0, 2, 5, 0, 6, 6, 6, 2, 0, 6, 6, 1,
+        6, 2, 5, 6, 6, 6, 2, 6, 0, 4, 6, 0, 2, 6, 6, 4, 6, 6, 0, 6, 2, 0, 6, 4, 6, 6, 2, 6, 6, 4]);
+    p.boxes(q, parts.NETHER_BRICK_FENCE, [2, 5, 0, 4, 5, 0, 2, 5, 6, 4, 5, 6, 0, 5, 2, 0, 5, 4, 6, 5, 2, 6, 5, 4])
+    p.pillars(q, 0, 0, 6, 6)
+}
+
+priv fn Plot.fort_stairs(mut p: Plot, q: Piece) {
+    p.box(q, 0, 0, 0, 6, 1, 6, parts.NETHER_BRICKS)
+    p.box(q, 0, 2, 0, 6, 10, 6, parts.AIR)
+    p.boxes(q, parts.NETHER_BRICKS, [0, 2, 0, 1, 8, 0, 5, 2, 0, 6, 8, 0, 0, 2, 1, 0, 8, 6, 6, 2, 1, 6, 8, 6, 1, 2, 6, 5, 8, 6])
+    p.boxes(q, parts.NETHER_BRICK_FENCE, [0, 3, 2, 0, 5, 4, 6, 3, 2, 6, 5, 2, 6, 3, 4, 6, 5, 4])
+    p.boxes(q, parts.NETHER_BRICKS, [5, 2, 5, 5, 2, 5, 4, 2, 5, 4, 3, 5, 3, 2, 5, 3, 4, 5, 2, 2, 5, 2, 5, 5, 1, 2, 5, 1, 6, 5, 1, 7, 1, 5, 7, 4])
+    p.box(q, 6, 8, 2, 6, 8, 4, parts.AIR)
+    p.box(q, 2, 6, 0, 4, 8, 0, parts.NETHER_BRICKS)
+    p.box(q, 2, 5, 0, 4, 5, 0, parts.NETHER_BRICK_FENCE)
+    p.pillars(q, 0, 0, 6, 6)
+}
+
+/// The place where blazes come from.
+priv fn Plot.blaze_throne(mut p: Plot, q: Piece) {
+    p.box(q, 0, 2, 0, 6, 7, 7, parts.AIR)
+    p.boxes(q, parts.NETHER_BRICKS, [1, 0, 0, 5, 1, 7, 1, 2, 1, 5, 2, 7, 1, 3, 2, 5, 3, 7, 1, 4, 3, 5, 4, 7, 1, 2, 0, 1, 4, 2, 5, 2, 0, 5, 4, 2,
+        1, 5, 2, 1, 5, 3, 5, 5, 2, 5, 5, 3, 0, 5, 3, 0, 5, 8, 6, 5, 3, 6, 5, 8, 1, 5, 8, 5, 5, 8]);
+    p.boxes(q, parts.NETHER_BRICK_FENCE, [0, 6, 3, 1, 6, 3, 5, 6, 3, 6, 6, 3, 0, 6, 4, 0, 6, 8, 6, 6, 4, 6, 6, 8, 1, 6, 8, 5, 6, 8, 1, 7, 8, 5, 7, 8, 2, 8, 8, 4, 8, 8])
+    p.spawner(q, 3, 5, 5, parts.MOB_BLAZE)
+    p.pillars(q, 0, 0, 6, 6)
+}
+
+/// The walls of the large rooms.
+priv fn Plot.fort_keep(mut p: Plot, q: Piece) {
+    p.box(q, 0, 3, 0, 12, 4, 12, parts.NETHER_BRICKS)
+    p.box(q, 0, 5, 0, 12, 13, 12, parts.AIR)
+    p.boxes(q, parts.NETHER_BRICKS, [0, 5, 0, 1, 12, 12, 11, 5, 0, 12, 12, 12, 2, 5, 11, 4, 12, 12, 8, 5, 11, 10, 12, 12, 5, 9, 11, 7, 12, 12,
+        2, 5, 0, 4, 12, 1, 8, 5, 0, 10, 12, 1, 5, 9, 0, 7, 12, 1, 2, 11, 2, 10, 12, 10]);
+    for k in 0i32..6 {
+        let i = 1 + k * 2
+        p.boxes(q, parts.NETHER_BRICK_FENCE, [i, 10, 0, i, 11, 0, i, 10, 12, i, 11, 12, 0, 10, i, 0, 11, i, 12, 10, i, 12, 11, i])
+        p.boxes(q, parts.NETHER_BRICKS, [i, 13, 0, i, 13, 0, i, 13, 12, i, 13, 12, 0, 13, i, 0, 13, i, 12, 13, i, 12, 13, i])
+        if k < 5 {
+            p.boxes(q, parts.NETHER_BRICK_FENCE, [i + 1, 13, 0, i + 1, 13, 0, i + 1, 13, 12, i + 1, 13, 12, 0, 13, i + 1, 0, 13, i + 1, 12, 13, i + 1, 12, 13, i + 1])
+        }
+    }
+    p.boxes(q, parts.NETHER_BRICK_FENCE, [0, 13, 0, 0, 13, 0, 0, 13, 12, 0, 13, 12, 12, 13, 12, 12, 13, 12, 12, 13, 0, 12, 13, 0])
+    for k in 0i32..4 {
+        let z = 3 + k * 2
+        p.boxes(q, parts.NETHER_BRICK_FENCE, [1, 7, z, 1, 8, z, 11, 7, z, 11, 8, z])
+    }
+    p.boxes(q, parts.NETHER_BRICKS, [4, 2, 0, 8, 2, 12, 0, 2, 4, 12, 2, 8, 4, 0, 0, 8, 1, 3, 4, 0, 9, 8, 1, 12, 0, 0, 4, 3, 1, 8, 9, 0, 4, 12, 1, 8])
+    p.pillars(q, 4, 0, 8, 2)
+    p.pillars(q, 4, 10, 8, 12)
+    p.pillars(q, 0, 4, 2, 8)
+    p.pillars(q, 10, 4, 12, 8)
+}
+
+/// Stairs up to the roof, and nether wart on both sides of them.
+priv fn Plot.wart_farm(mut p: Plot, q: Piece) {
+    for k in 0i32..7 {
+        let i = k
+        let z = i + 4
+        if z <= 8 && z >= 5 { p.box(q, 5, 5, z, 7, i + 4, z, parts.NETHER_BRICKS) }
+        if z >= 9 { p.box(q, 5, 8, z, 7, i + 4, z, parts.NETHER_BRICKS) }
+        p.box(q, 5, 5 + i, z, 7, 5 + i, z, parts.NETHER_BRICK_STAIRS_NORTH)
+        if i >= 1 { p.box(q, 5, 6 + i, z, 7, 9 + i, z, parts.AIR) }
+    }
+    p.box(q, 5, 12, 11, 7, 12, 11, parts.NETHER_BRICK_STAIRS_NORTH)
+    p.boxes(q, parts.NETHER_BRICK_FENCE, [5, 6, 7, 5, 7, 7, 7, 6, 7, 7, 7, 7])
+    p.box(q, 5, 13, 12, 7, 13, 12, parts.AIR)
+    p.boxes(q, parts.NETHER_BRICKS, [2, 5, 2, 3, 5, 3, 2, 5, 9, 3, 5, 10, 2, 5, 4, 2, 5, 8, 9, 5, 2, 10, 5, 3, 9, 5, 9, 10, 5, 10, 10, 5, 4, 10, 5, 8])
+    p.boxes(q, parts.NETHER_BRICK_STAIRS_WEST, [4, 5, 2, 4, 5, 3, 4, 5, 9, 4, 5, 10])
+    p.boxes(q, parts.NETHER_BRICK_STAIRS_EAST, [8, 5, 2, 8, 5, 3, 8, 5, 9, 8, 5, 10])
+    p.boxes(q, parts.SOUL_SAND, [3, 4, 4, 4, 4, 8, 8, 4, 4, 9, 4, 8])
+    p.boxes(q, parts.NETHER_WART, [3, 5, 4, 4, 5, 8, 8, 5, 4, 9, 5, 8])
+}
+
+priv fn Plot.fort_hall(mut p: Plot, q: Piece, kind: Fort) {
+    p.box(q, 0, 0, 0, 4, 1, 4, parts.NETHER_BRICKS)
+    p.box(q, 0, 2, 0, 4, 5, 4, parts.AIR)
+    if kind == .Hall {
+        p.boxes(q, parts.NETHER_BRICKS, [0, 2, 0, 0, 5, 4, 4, 2, 0, 4, 5, 4])
+        p.boxes(q, parts.NETHER_BRICK_FENCE, [0, 3, 1, 0, 4, 1, 0, 3, 3, 0, 4, 3, 4, 3, 1, 4, 4, 1, 4, 3, 3, 4, 4, 3])
+    } else if kind == .HallCrossing {
+        p.boxes(q, parts.NETHER_BRICKS, [0, 2, 0, 0, 5, 0, 4, 2, 0, 4, 5, 0, 0, 2, 4, 0, 5, 4, 4, 2, 4, 4, 5, 4])
+    } else {
+        // Where x is 0 depends on the side, but a turn to the right always opens at the higher x or z.
+        let x: i32 = if kind == .TurnRight { 0 } else { 4 }
+        p.box(q, x, 2, 0, x, 5, 4, parts.NETHER_BRICKS)
+        p.boxes(q, parts.NETHER_BRICK_FENCE, [x, 3, 1, x, 4, 1, x, 3, 3, x, 4, 3])
+        p.box(q, 4 - x, 2, 0, 4 - x, 5, 0, parts.NETHER_BRICKS)
+        p.box(q, 0, 2, 4, 4, 5, 4, parts.NETHER_BRICKS)
+        p.boxes(q, parts.NETHER_BRICK_FENCE, [1, 3, 4, 1, 4, 4, 3, 3, 4, 3, 4, 4])
+        if q.more != 0 {
+            p.chest(q, parts.CHEST_NORTH, if kind == .TurnRight { 1 } else { 3 }, 2, 3, parts.LOOT_NETHER_BRIDGE)
+        }
+    }
+    p.box(q, 0, 6, 0, 4, 6, 4, parts.NETHER_BRICKS)
+    p.pillars(q, 0, 0, 4, 4)
+}
+
+priv fn Plot.hall_stairs(mut p: Plot, q: Piece) {
+    for k in 0i32..10 {
+        let z = k
+        let low: i32 = if z < 6 { 7 - z } else { 1 }
+        let high: i32 = if low + 5 > 14 - z { low + 5 } else { 14 - z }
+        if high > 13 { high = 13 }
+        p.box(q, 0, 0, z, 4, low, z, parts.NETHER_BRICKS)
+        p.box(q, 1, low + 1, z, 3, high - 1, z, parts.AIR)
+        if z <= 6 { p.box(q, 1, low + 1, z, 3, low + 1, z, parts.NETHER_BRICK_STAIRS_SOUTH) }
+        p.box(q, 0, high, z, 4, high, z, parts.NETHER_BRICKS)
+        p.box(q, 0, low + 1, z, 0, high - 1, z, parts.NETHER_BRICKS)
+        p.box(q, 4, low + 1, z, 4, high - 1, z, parts.NETHER_BRICKS)
+        if z & 1 == 0 { p.boxes(q, parts.NETHER_BRICK_FENCE, [0, low + 2, z, 0, low + 3, z, 4, low + 2, z, 4, low + 3, z]) }
+    }
+    p.pillars(q, 0, 0, 4, 9)
+}
+
+priv fn Plot.fort_balcony(mut p: Plot, q: Piece) {
+    p.box(q, 0, 0, 0, 8, 1, 8, parts.NETHER_BRICKS)
+    p.box(q, 0, 2, 0, 8, 5, 8, parts.AIR)
+    p.boxes(q, parts.NETHER_BRICKS, [0, 6, 0, 8, 6, 5, 0, 2, 0, 2, 5, 0, 6, 2, 0, 8, 5, 0, 0, 2, 4, 8, 2, 8])
+    p.boxes(q, parts.NETHER_BRICK_FENCE, [1, 3, 0, 1, 4, 0, 7, 3, 0, 7, 4, 0, 0, 3, 8, 8, 3, 8, 0, 3, 6, 0, 3, 7, 8, 3, 6, 8, 3, 7])
+    p.boxes(q, parts.AIR, [1, 1, 4, 2, 2, 4, 6, 1, 4, 7, 2, 4])
+    p.boxes(q, parts.NETHER_BRICKS, [0, 3, 4, 0, 5, 5, 8, 3, 4, 8, 5, 5, 1, 3, 5, 2, 5, 5, 6, 3, 5, 7, 5, 5])
+    p.boxes(q, parts.NETHER_BRICK_FENCE, [1, 4, 5, 1, 5, 5, 7, 4, 5, 7, 5, 5])
+    p.pillars(q, 0, 0, 8, 5)
+}

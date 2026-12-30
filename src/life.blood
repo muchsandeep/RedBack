@@ -1,0 +1,184 @@
+/// What lives: how blocks grow, burn and shine, what a biome is home to and what creatures are
+/// like. The tables are generated.
+namespace redback
+
+/// The kinds of blocks that something happens to, in the order of the generated table.
+@derive(Copy, std.Eq, std.EnumTag) pub enum Growth {
+    Nothing, Crop, Stem, Sapling, Cane, Cactus, Grass, Leaves, Farmland, Ice, Snow, Fire, Wart, Kelp, Berry, Cocoa, Copper, Mushroom, Log, Spawner, Tnt, Soil,
+}
+priv const GROWTHS: [Growth; 22] = [.Nothing, .Crop, .Stem, .Sapling, .Cane, .Cactus, .Grass, .Leaves, .Farmland, .Ice, .Snow, .Fire, .Wart, .Kelp, .Berry, .Cocoa, .Copper, .Mushroom, .Log, .Spawner, .Tnt, .Soil]
+
+@derive(Copy) pub struct Nature {
+    pub growth: Growth,
+    /// Whether something happens to the block at random moments.
+    pub ticks: bool,
+    /// Whether it has to be started when its chunk is loaded.
+    pub machine: bool,
+    /// Its age, moisture or height. For saplings the lowest bit is the age and the rest the tree.
+    pub param: u8,
+    /// What the block turns into next.
+    pub next: u16,
+    /// How easily fire comes to a block, and how easily it burns away.
+    pub tinder: u8,
+    pub fuel: u8,
+    pub light: u8,
+    /// The least and the most experience for breaking it.
+    pub least_points: u8,
+    pub most_points: u8,
+    /// The height of what creatures stand on, in sixteenths of a block. 0 means that they can walk
+    /// through, and a fence is higher than its block.
+    pub top: u8,
+    /// How well it withstands explosions.
+    pub resistance: f32,
+}
+
+@derive(Copy, std.Eq, std.EnumTag) pub enum Category { Monster, Animal, Ambient, Water, Other }
+priv const CATEGORIES: [Category; 5] = [.Monster, .Animal, .Ambient, .Water, .Other]
+
+/// One kind of creature that appears in a biome, with its weight among those of its category.
+@derive(Copy) pub struct Resident { pub category: Category, pub kind: u8, pub weight: i32, pub least: i32, pub most: i32 }
+
+pub struct Biome {
+    pub rains: bool,
+    pub humid: bool,
+    /// The temperature times 100. Rain falls as snow below 15.
+    pub warmth: i32,
+    /// The chance in percent that a new chunk has one more group of animals.
+    pub animals: i32,
+    pub residents: Vec<Resident>,
+}
+
+/// How creatures think.
+@derive(Copy, std.Eq) pub enum Mind { Passive, Melee, Neutral, Archer, Creeper, Hopper, Swimmer, Blaze, Ghast, Bat, Guard, Witch }
+priv const MINDS: [Mind; 12] = [.Passive, .Melee, .Neutral, .Archer, .Creeper, .Hopper, .Swimmer, .Blaze, .Ghast, .Bat, .Guard, .Witch]
+
+/// What a creature may leave behind. `chance` is out of 255. `cooked` is what a burning one drops,
+/// if that is something else.
+pub struct Loot { pub item: str, pub cooked: str, pub least: i32, pub most: i32, pub chance: i32, pub by_player: bool }
+
+pub struct Creature {
+    /// The names without `minecraft:` in Bedrock and in Java, which the data of buildings uses.
+    pub name: str,
+    pub java_name: str,
+    pub width: f32,
+    pub height: f32,
+    pub health: f32,
+    /// Blocks per tick when it is in a hurry.
+    pub speed: f32,
+    pub damage: f32,
+    pub category: Category,
+    pub mind: Mind,
+    pub burns: bool,
+    pub fireproof: bool,
+    pub swims: bool,
+    pub flies: bool,
+    pub climbs: bool,
+    pub breeds: bool,
+    pub lays_eggs: bool,
+    pub teleports: bool,
+    pub wool: bool,
+    pub hates_water: bool,
+    pub light: bool,
+    pub pack: bool,
+    pub least_reward: i32,
+    pub most_reward: i32,
+    /// What it follows and eats.
+    pub food: Vec<str>,
+    /// What it has in its hand, or an empty name.
+    pub holds: str,
+    pub loot: Vec<Loot>,
+}
+
+pub struct Life {
+    blocks: Vec<Nature>,
+    biomes: Vec<Biome>,
+    pub creatures: Vec<Creature>,
+    stems: Vec<u16>,
+    pub wet_farmland: u16,
+}
+
+priv const LIFE_HEAD: u64 = 64
+
+/// Reads data/life.bin. Fails when it is for another version.
+pub fn Life.parse(file: [u8]) -> Life fails { WrongData } {
+    if file.len() < LIFE_HEAD || std.bytes.load_u32_le(file, 0) != BLOCK_STATES { fail WrongData {} }
+    let blocks: Vec<Nature> = []
+    for i in 0..BLOCK_STATES.to_u64() { blocks.push(parse_nature(file[LIFE_HEAD + i * 12..LIFE_HEAD + i * 12 + 12])) }
+    let biomes: Vec<Biome> = []
+    for n in 0..(part(file, 3) - part(file, 2)) / 8 {
+        let b = file[part(file, 2) + n * 8..part(file, 2) + n * 8 + 8]
+        let first = std.bytes.load_u16_le(b, 2).to_u64()
+        let residents: Vec<Resident> = []
+        for i in first..first + b[1].to_u64() {
+            let r = file[part(file, 3) + i * 8..part(file, 3) + i * 8 + 8]
+            residents.push(Resident { category: CATEGORIES[r[0].to_u64()], kind: r[1], weight: std.bytes.load_u16_le(r, 2).to_i32(), least: r[4].to_i32(), most: r[5].to_i32() })
+        }
+        biomes.push(Biome { rains: b[0] & 1 != 0, humid: b[0] & 2 != 0, warmth: std.bytes.load_u16_le(b, 4).to_i16().to_i32(), animals: b[6].to_i32(), residents: move residents })
+    }
+    let creatures: Vec<Creature> = []
+    for n in 0..part(file, 7) { creatures.push(parse_creature(file[part(file, 4) + n * 64..part(file, 4) + n * 64 + 64], file[part(file, 5)..], file[part(file, 6)..])) }
+    let stems: Vec<u16> = []
+    for i in 0..8u64 { stems.push(std.bytes.load_u16_le(file, 32 + i * 2)) }
+    Life { blocks: move blocks, biomes: move biomes, creatures: move creatures, stems: move stems, wet_farmland: std.bytes.load_u32_le(file, 48).to_u16() }
+}
+
+/// Where a part of the file begins, or how many there are of something.
+priv fn part(file: [u8], n: u64) -> u64 { std.bytes.load_u32_le(file, n * 4).to_u64() }
+
+priv fn parse_nature(r: [u8]) -> Nature {
+    Nature {
+        growth: GROWTHS[(r[0] & 127).to_u64()], ticks: r[0] >= 128, machine: false, param: r[1], next: std.bytes.load_u16_le(r, 2), tinder: r[4], fuel: r[5], light: r[6],
+        least_points: r[7], most_points: r[8], top: r[9], resistance: std.bytes.load_u16_le(r, 10).to_f32() / 10.0,
+    }
+}
+
+/// A text starts with its length.
+priv fn name_at(names: [u8], at: u32) -> str {
+    let from = at.to_u64() + 1
+    std.text.from_utf8_lossy(names[from..from + names[at.to_u64()].to_u64()])
+}
+
+priv fn number_at(r: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(r, at)) }
+
+priv fn parse_creature(r: [u8], loot: [u8], names: [u8]) -> Creature {
+    let flags = std.bytes.load_u16_le(r, 26)
+    let food: Vec<str> = []
+    for i in 0..3u64 {
+        let name = name_at(names, std.bytes.load_u32_le(r, 32 + i * 4))
+        if name.len() > 0 { food.push(move name) }
+    }
+    let left: Vec<Loot> = []
+    let first = std.bytes.load_u16_le(r, 44).to_u64()
+    for i in first..first + std.bytes.load_u16_le(r, 46).to_u64() {
+        let d = loot[i * 12..i * 12 + 12]
+        left.push(Loot { item: name_at(names, std.bytes.load_u32_le(d, 0)), cooked: name_at(names, std.bytes.load_u32_le(d, 8)), least: d[4].to_i32(), most: d[5].to_i32(), chance: d[6].to_i32(), by_player: d[7] & 1 != 0 })
+    }
+    Creature {
+        name: name_at(names, std.bytes.load_u32_le(r, 0)), java_name: name_at(names, std.bytes.load_u32_le(r, 52)), width: number_at(r, 4), height: number_at(r, 8), health: number_at(r, 12), speed: number_at(r, 16), damage: number_at(r, 20),
+        category: CATEGORIES[r[24].to_u64()], mind: MINDS[r[25].to_u64()],
+        burns: flags & 1 != 0, fireproof: flags & 2 != 0, swims: flags & 4 != 0, flies: flags & 8 != 0, climbs: flags & 16 != 0, breeds: flags & 32 != 0,
+        lays_eggs: flags & 64 != 0, teleports: flags & 128 != 0, wool: flags & 256 != 0, hates_water: flags & 512 != 0, light: flags & 1024 != 0, pack: flags & 2048 != 0,
+        least_reward: r[28].to_i32(), most_reward: r[29].to_i32(), food: move food, holds: name_at(names, std.bytes.load_u32_le(r, 48)), loot: move left,
+    }
+}
+
+/// Those that healing hurts, and those with too many legs.
+pub fn Creature.undead(c: Creature) -> bool {
+    match c.name {
+        "phantom" | "zoglin" | "drowned" | "husk" | "stray" | "bogged" | "parched" => true,
+        _ => c.name.contains("zombie") || c.name.contains("skeleton"),
+    }
+}
+pub fn Creature.crawls(c: Creature) -> bool { c.name.ends_with("spider") || c.name == "silverfish" || c.name == "endermite" || c.name == "bee" }
+
+@inline pub fn Life.of(l: Life, block: u16) -> Nature { l.blocks[(block & ~WET).to_u64()] }
+pub fn Life.biome(l: Life, n: u8) -> view Biome from { l } { l.biomes[n.to_u64()] }
+/// The stem of a melon, or of a pumpkin, whose fruit is on a side.
+pub fn Life.holding_stem(l: Life, pumpkin: bool, side: u8) -> u16 { l.stems[side.to_u64() - 2 + if pumpkin { 4 } else { 0 }] }
+
+/// The number of the creature with a name in either edition.
+pub fn Life.find(l: Life, name: str) -> Option<u8> {
+    let short = if name.starts_with("minecraft:") { name[10..].clone() } else { name.clone() }
+    if l.creatures.find_index({ c => c.name == short }) is .Some(i) { return .Some(i.to_u8()) }
+    if l.creatures.find_index({ c => c.java_name == short }) is .Some(i) { .Some(i.to_u8()) } else { .None }
+}

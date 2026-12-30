@@ -1,0 +1,209 @@
+/// What clients send: batches of packets, and the conversation that leads into the game.
+namespace redback
+
+/// The most a batch may expand to, before and after a player has joined. Logins carry skins.
+priv const MAX_LOGIN_BATCH: u64 = 8388608
+priv const MAX_BATCH: u64 = 1048576
+
+/// Handles everything a player has sent since the last call.
+pub fn Game.receive(mut g: Game, i: u64) needs { redback.crypto.OpenSsl } {
+    if !g.net.serving(i) { return }
+    if g.players[i].stage == .Nobody { g.connect(i) }
+    for data in std.mem.take(mut g.net.peers[i].assoc.inbox) {
+        if g.players[i].stage == .Nobody { return }
+        g.read_batch(i, data)
+    }
+    // Joining is a conversation, so do not make it wait for the next tick.
+    if g.players[i].stage != .Nobody && g.players[i].stage != .Playing { g.flush(i) }
+}
+
+/// The client broke the protocol. There is no point in going on.
+priv fn Game.protocol_error(mut g: Game, i: u64, what: str, id: u32) {
+    g.log.warn("${g.players[i].name} sent a bad packet: $what $id")
+    g.kick(i, KICKED, "Your game sent a packet the server does not understand.")
+}
+
+/// Handles one batch: packets with a size in front of each, usually compressed.
+priv fn Game.read_batch(mut g: Game, i: u64, data: [u8]) needs { redback.crypto.OpenSsl } {
+    if !g.players[i].compressed {
+        g.each_packet(i, data)
+        return
+    }
+    if data.len() == 0 { return }
+    if data[0] == 255 {
+        g.each_packet(i, data[1..])
+        return
+    }
+    let plain: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: if g.players[i].stage == .Playing { MAX_BATCH } else { MAX_LOGIN_BATCH } }
+    let done = try std.compress.deflate.inflate_with_scratch_into(data[1..], options, mut g.stretch, mut plain)
+    if data[0] == 0 && done.is_ok() { g.each_packet(i, plain) } else { g.protocol_error(i, "compression", data[0].to_u32()) }
+}
+
+priv fn Game.each_packet(mut g: Game, i: u64, data: [u8]) needs { redback.crypto.OpenSsl } {
+    let r = Reader.new(data)
+    while r.left() > 0 && g.players[i].stage != .Nobody {
+        let p = Reader.new(r.blob())
+        let id = p.varu32() & 0x3FF
+        if !r.ok || !p.ok {
+            g.protocol_error(i, "batch", id)
+            return
+        }
+        if id == 156 { g.complaint(i, mut p) }
+        if g.players[i].stage == .Playing { g.play(i, id, mut p) } else { g.join(i, id, mut p) }
+        if !p.ok && g.players[i].stage != .Nobody {
+            g.protocol_error(i, "packet", id)
+            return
+        }
+    }
+}
+
+/// Logs what a client did not like about a packet from the server. It usually leaves right after.
+priv fn Game.complaint(mut g: Game, i: u64, mut r: Reader) {
+    let _ = r.vari32()
+    let _ = r.vari32()
+    let id = r.vari32()
+    let what = r.blob().to_vec()
+    if r.ok && g.players[i].known { g.log.error("The game of ${g.players[i].name} could not read packet $id: ${printable(what[..std.num.min(what.len(), 500)])}") }
+}
+
+priv fn Game.join(mut g: Game, i: u64, id: u32, mut r: Reader) needs { redback.crypto.OpenSsl } {
+    match (g.players[i].stage, id) {
+        (.Connected, 193) => g.agree(i, r.be32()),
+        (.Login, 1) => {
+            let _ = r.be32()
+            g.log_in(i, r.blob())
+        },
+        (.Packs, 8) => g.packs_response(i, r.varu32()),
+        (.Loading, 69) => g.set_radius(i, r.vari32()),
+        (.Loading, 175) => g.send_sections(i, mut r),
+        (.Loading, 113) => if g.players[i].radius > 0 { g.start_playing(i) },
+        _ => {},
+    }
+}
+
+/// Agrees on compression with a client of the same version.
+priv fn Game.agree(mut g: Game, i: u64, version: u32) {
+    if version != PROTOCOL_VERSION {
+        // 1: update the game, 2: the server is older.
+        g.players[i].out.play_status(if version < PROTOCOL_VERSION { 1 } else { 2 })
+        g.hang_up(i)
+        return
+    }
+    g.players[i].out.network_settings(THRESHOLD)
+    // Compression starts right after this packet.
+    g.flush(i)
+    g.players[i].compressed = true
+    g.players[i].stage = .Login
+}
+
+priv fn Game.log_in(mut g: Game, i: u64, request: [u8]) needs { redback.crypto.OpenSsl } {
+    let who = redback.auth.Login.parse(request, mut g.keys, g.net.peers[i].key, g.time, g.now) catch { e => {
+        g.kick(i, KICKED, e.message)
+        return
+    } }
+    // The same player cannot be here twice. The new connection wins: the old one may be dead.
+    for j in 0..g.players.len() {
+        if j != i && g.players[j].known && g.players[j].uuid == who.uuid { g.kick(j, ELSEWHERE, "You joined from another place.") }
+    }
+    if g.lists.banned.has(who.name) {
+        g.kick(i, KICKED, "You are banned from this server.")
+        return
+    }
+    if g.config.whitelist && !g.lists.allowed.has(who.name) && !g.lists.operators.has(who.name) && !g.config.is_operator(who.name) {
+        g.kick(i, KICKED, "You are not on the whitelist of this server.")
+        return
+    }
+    let full = g.online >= g.config.max_players
+    g.enter(i, move who)
+    if full {
+        g.kick(i, FULL, "The server is full.")
+        return
+    }
+    g.players[i].stage = .Packs
+    g.players[i].out.play_status(0)
+    g.players[i].out.resource_packs_info()
+}
+
+priv fn Game.packs_response(mut g: Game, i: u64, answer: u32) {
+    if answer == 2 { g.send_prepared(i, g.prepared.pack_stack) }
+    if answer != 3 { return }
+    g.send_prepared(i, g.prepared.before_start)
+    let l = g.world.level
+    let start = Start {
+        x: g.players[i].x, y: g.players[i].y, z: g.players[i].z, mode: g.players[i].mode, world_mode: g.config.mode,
+        spawn: (l.spawn_x, l.spawn_y, l.spawn_z), time: l.time, rules: l.rules,
+    }
+    g.players[i].out.start_game(start, g.config.motd, g.definitions)
+    g.send_prepared(i, g.prepared.after_start)
+    g.players[i].stage = .Loading
+}
+
+pub fn Game.set_radius(mut g: Game, i: u64, wanted: i32) {
+    let first = g.players[i].radius == 0
+    let radius = std.num.min(std.num.max(wanted, 2), g.config.view_distance)
+    g.catch_up(i)
+    g.players[i].radius = radius
+    g.players[i].out.chunk_radius(radius)
+    g.recenter(i, true)
+    if first { g.players[i].send_all(g.world.level.time, g.items) }
+}
+/// Tells a client everything about its own player.
+priv fn Player.send_all(mut p: Player, time: i64, items: Items) {
+    p.out.set_time(time)
+    p.out.attributes(p.vitals(), true)
+    p.out.update_abilities(p.mode, p.flying)
+    p.out.player_data(SELF, 0, FULL_AIR)
+    p.items.send(mut p.out, items)
+    p.items.send_selected(mut p.out, items)
+    p.out.play_status(3)
+}
+
+/// Sends the sections of chunks that a client asks for.
+pub fn Game.send_sections(mut g: Game, i: u64, mut r: Reader) {
+    let dimension = r.vari32()
+    let count = r.count()
+    let offsets = r.take(count * 3).to_vec()
+    let x = r.i32()
+    let y = r.i32()
+    let z = r.i32()
+    if !r.ok || dimension != g.players[i].realm() || count.to_i32() > g.players[i].requests { return }
+    g.players[i].requests -= count.to_i32()
+    let first = realm.first_section(dimension).to_i32()
+    let last = first + realm.sections(dimension).to_i32()
+    // Clients usually ask for the sections of one chunk at a time.
+    let (px, pz) = (realm.chunk(dimension, x), z)
+    let single = count > 0 && g.may_see(i, px, pz)
+    for k in 0..count {
+        let s = y.wrapping_add(offsets[k * 3 + 1].to_i8().to_i32() + 4)
+        if offsets[k * 3] != 0 || offsets[k * 3 + 2] != 0 || s < first || s >= last { single = false }
+    }
+    let key = if single { reply_key(px, y, pz, offsets) } else { 0 }
+    let version = if single { g.world.version(px, pz) } else { 0 }
+    if single && g.replies.find(key, version, g.ticks) is .Some(m) {
+        g.send_prepared(i, m)
+        return
+    }
+    let b = Buf.new()
+    for k in 0..count {
+        let o = offsets[k * 3..k * 3 + 3]
+        b.raw(o)
+        let cx = realm.chunk(dimension, x.wrapping_add(o[0].to_i8().to_i32()))
+        let s = y.wrapping_add(o[1].to_i8().to_i32() + 4)
+        let cz = z.wrapping_add(o[2].to_i8().to_i32())
+        if s >= first && s < last && g.may_see(i, cx, cz) { g.world.answer_section(mut b, cx, cz, s.to_u64(), g.words) } else {
+            // 5: no such section, 2: no such chunk. Neither has blocks, heights or a hash.
+            b.u8(if s < first || s >= last { 5 } else { 2 })
+            b.zeros(6)
+        }
+    }
+    if !single {
+        g.players[i].out.sub_chunks(px, y, z, count, b.bytes)
+        return
+    }
+    let out = Buf.new()
+    out.sub_chunks(px, y, z, count, b.bytes)
+    let m = g.pack(out.bytes, true)
+    g.replies.keep(mut g.net.pool, key, version, g.ticks, m)
+    g.send_prepared(i, m)
+}

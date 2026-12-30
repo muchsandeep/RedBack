@@ -1,0 +1,145 @@
+/// The settings of the server, read from redback.conf as `key = value` lines.
+namespace redback
+
+priv const CONFIG_PATH: str = "redback.conf"
+
+pub struct Config {
+    pub port: u16 = 19132,
+    pub motd: str = "RedBack Server",
+    pub max_players: u64 = 100,
+    pub view_distance: i32 = 8,
+    /// What a new world is like. Without a seed, a random one is used.
+    pub flat: bool = false,
+    pub seed: Option<u64> = .None,
+    pub mode: Mode = .Survival,
+    pub pvp: bool = true,
+    pub keep_inventory: bool = false,
+    /// Whether days pass.
+    pub daylight: bool = true,
+    /// Whether creatures appear by themselves.
+    pub mobs: bool = true,
+    pub whitelist: bool = false,
+    pub public_address: Option<std.sys.Ipv4Addr> = .None,
+    pub online: bool = true,
+    pub operators: Vec<str> = [],
+}
+
+/// A setting that cannot be used.
+pub struct BadSetting { pub key: str, pub problem: str }
+
+/// Reads the settings, after writing the defaults when there is no file yet.
+pub fn Config.load(mut log: Log) -> Config needs { std.sys.Fs } fails { BadSetting } {
+    let text = std.sys.Fs.read_text(CONFIG_PATH) catch { _ => {
+        if (try std.sys.Fs.write(CONFIG_PATH, std.bytes.of_str(DEFAULTS))).is_err() { log.warn("Could not write $CONFIG_PATH; using the default settings.") }
+        DEFAULTS.clone()
+    } }
+    let c = Config {}
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
+        let split = trimmed.find("=") ?? trimmed.len()
+        let value = trimmed[std.num.min(split + 1, trimmed.len())..].trim()
+        set(mut c, trimmed[..split].trim(), value, mut log)?
+    }
+    c
+}
+
+priv fn set(mut c: Config, key: str, value: str, mut log: Log) fails { BadSetting } {
+    match key {
+        "port" => { c.port = number(key, value, 1, 65535)?.to_u16() },
+        "motd" => { c.motd = value.clone() },
+        "max-players" => { c.max_players = number(key, value, 1, 4000)? },
+        "view-distance" => { c.view_distance = number(key, value, 2, 16)?.to_i32() },
+        "pvp" => { c.pvp = switch(key, value)? },
+        "keep-inventory" => { c.keep_inventory = switch(key, value)? },
+        "daylight-cycle" => { c.daylight = switch(key, value)? },
+        "spawn-mobs" => { c.mobs = switch(key, value)? },
+        "online-mode" => { c.online = switch(key, value)? },
+        "whitelist" => { c.whitelist = switch(key, value)? },
+        "seed" => if value.len() > 0 { c.seed = .Some(parse_seed(value)) },
+        "generator" => {
+            if value != "flat" && value != "normal" { fail BadSetting { key: key.clone(), problem: "is neither normal nor flat" } }
+            c.flat = value == "flat"
+        },
+        "gamemode" => {
+            let .Some(mode) = Mode.parse(value) else { fail BadSetting { key: key.clone(), problem: "is not a game mode" } }
+            c.mode = mode
+        },
+        "public-address" => if value.len() > 0 {
+            c.public_address = .Some(std.sys.Ipv4Addr.parse(value) catch { _ => { fail BadSetting { key: key.clone(), problem: "is not an IPv4 address" } } })
+        },
+        "operators" => for name in value.split(",") { c.operators.push(name.trim().clone()) },
+        _ => log.warn("$CONFIG_PATH: $key is not a known setting"),
+    }
+}
+
+priv fn number(key: str, value: str, least: u64, most: u64) -> u64 fails { BadSetting } {
+    let n = std.num.parse_u64(value) ?? most + 1
+    if n < least || n > most { fail BadSetting { key: key.clone(), problem: "is not a number from $least to $most" } }
+    n
+}
+priv fn switch(key: str, value: str) -> bool fails { BadSetting } {
+    match value {
+        "on" | "true" | "yes" => true,
+        "off" | "false" | "no" => false,
+        _ => { fail BadSetting { key: key.clone(), problem: "is neither on nor off" } },
+    }
+}
+
+/// A number stands for itself. Other text is mixed into one.
+pub fn parse_seed(text: str) -> u64 {
+    let number: Option<i64> = try std.num.parse_i64(text)
+    if number is .Some(n) { return n.to_u64() }
+    let h: u64 = 0
+    for b in std.bytes.of_str(text) { h = mix(h ^ b.to_u64()) }
+    h
+}
+
+pub fn Config.is_operator(c: Config, name: str) -> bool {
+    for o in c.operators { if o.len() > 0 && std.text.eq_ignore_ascii_case(o, name) { return true } }
+    false
+}
+
+priv const DEFAULTS: str = """
+# RedBack - Minecraft Bedrock Server Software In Blood
+
+# The port players connect to. Open it for both TCP and UDP.
+port = 19132
+
+# The name shown in the server list, and the most players allowed at once.
+motd = RedBack Server
+max-players = 100
+
+# How far players can see, in chunks (2 to 16).
+view-distance = 8
+
+# A new world is normal or flat. Any text can be its seed; without one, a random seed is used.
+# Neither matters once there is a world. Delete the folder "world" to start over.
+generator = normal
+seed =
+
+# The game mode of new players: survival, creative, adventure or spectator.
+gamemode = survival
+
+# Whether players can hurt each other, keep their items when they die, and whether days pass.
+# Operators can change these and more with /gamerule, which counts from then on.
+pvp = on
+keep-inventory = off
+daylight-cycle = on
+
+# Whether animals and monsters appear by themselves.
+spawn-mobs = on
+
+# Whether only the players in whitelist.txt may join. See also /whitelist.
+whitelist = off
+
+# The public IPv4 address, for when the server is behind a router and players cannot join.
+public-address =
+
+# Whether players must be signed in to a Microsoft account. When this is off, anybody can join under
+# any name, including that of an operator.
+online-mode = on
+
+# Operators, separated by commas. They can use all commands. See also /op.
+operators =
+"""

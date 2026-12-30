@@ -1,0 +1,57 @@
+/// Messages that several players get.
+///
+/// A batch of packets for everybody is encoded and compressed once and then queued on every
+/// connection. All of them share the one copy in the pool until the last player has it.
+namespace redback.net
+
+/// The largest piece of a game message that fits one message of a data channel.
+pub const SEGMENT: u64 = 262143
+
+priv struct Message { data: Vec<u8>, users: u32 }
+
+/// The number of a message in the pool. Whoever has one from `Pool` gives it back with `release`.
+@derive(Copy, Eq) pub struct Handle { priv at: u32 }
+
+pub struct Pool { priv messages: Vec<Message>, priv unused: Vec<u32> }
+
+pub fn Pool.new() -> Pool { Pool { messages: [], unused: [] } }
+
+pub fn Pool.add(mut p: Pool, move data: Vec<u8>) -> Handle {
+    let message = Message { data, users: 1 }
+    if p.unused.len() > 0 {
+        let at = p.unused[p.unused.len() - 1]
+        p.unused.truncate(p.unused.len() - 1)
+        p.messages[at.to_u64()] = message
+        return Handle { at }
+    }
+    p.messages.push(message)
+    Handle { at: (p.messages.len() - 1).to_u32() }
+}
+
+pub fn Pool.data(p: Pool, h: Handle) -> [u8] from { p } { p.messages[h.at.to_u64()].data.view_of() }
+
+pub fn Pool.retain(mut p: Pool, h: Handle) { p.messages[h.at.to_u64()].users += 1 }
+
+pub fn Pool.release(mut p: Pool, h: Handle) {
+    let at = h.at.to_u64()
+    p.messages[at].users -= 1
+    if p.messages[at].users == 0 {
+        p.messages[at].data = []
+        p.unused.push(h.at)
+    }
+}
+
+/// How many messages somebody still waits for.
+pub fn Pool.used(p: Pool) -> u64 { p.messages.len() - p.unused.len() }
+
+/// Adds a game message. NetherNet cuts it into segments that each start with the number of segments
+/// still to come.
+pub fn Pool.add_game(mut p: Pool, packets: [u8]) -> Handle {
+    let count = (packets.len() + SEGMENT - 1) / SEGMENT
+    let data = Vec.with_capacity<u8>(packets.len() + count)
+    for i in 0..count {
+        data.push((count - 1 - i).to_u8())
+        data.push_bytes(packets[i * SEGMENT..std.num.min((i + 1) * SEGMENT, packets.len())])
+    }
+    p.add(move data)
+}

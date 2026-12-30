@@ -1,0 +1,110 @@
+/// Fetches the keys that verify logins over HTTPS. This waits for the network, so it is for tasks
+/// beside the game.
+namespace redback.net
+
+priv const PATIENCE_SECONDS: i64 = 10
+priv const MAX_ANSWER: u64 = 262144
+
+@derive(Copy, std.Eq, std.Show) pub enum FetchError { Unreachable, NotTrusted, BadAnswer }
+
+/// How the environment wants connections to be made: through a proxy, and with other authorities to
+/// trust than those of the system.
+pub struct Route { proxy: str, own_roots: bool }
+
+pub fn Route.from_env() -> Route needs { std.sys.Env } {
+    Route {
+        proxy: std.sys.Env.var("https_proxy") ?? std.sys.Env.var("HTTPS_PROXY") ?? "",
+        own_roots: std.sys.Env.var("SSL_CERT_FILE").is_some() || std.sys.Env.var("SSL_CERT_DIR").is_some(),
+    }
+}
+
+/// The document with the keys that verify logins.
+pub fn fetch_keys(route: Route) -> Vec<u8>
+needs { redback.crypto.OpenSsl, std.sys.Net, std.sys.Dns, std.tasks.Tasks } fails { FetchError } {
+    let host = redback.auth.HOST.to_str() ?? ""
+    let answer = try {
+        with_timeout(std.time.seconds(PATIENCE_SECONDS)) {
+            let socket = reach(host, route.proxy)?
+            defer std.sys.Net.close_quiet(move socket)
+            let tls = redback.crypto.Tls.new(redback.auth.HOST, route.own_roots)
+            defer tls.free()
+            // Version 1.0 keeps the server from sending the document in chunks.
+            exchange(socket, tls, "GET ${redback.auth.PATH} HTTP/1.0\r\nHost: $host\r\nUser-Agent: RedBack\r\nAccept: application/json\r\nConnection: close\r\n\r\n")?
+        }
+    } catch {
+        std.tasks.Timeout { .. } => { fail .Unreachable },
+        _ => ?,
+    }
+    let end = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
+    if end == answer.len() || !accepted(answer) { fail .BadAnswer }
+    answer[end + 4..].to_vec()
+}
+
+/// Whether an answer begins with a line such as "HTTP/1.1 200 OK".
+priv fn accepted(answer: [u8]) -> bool { answer.len() > 12 && std.bytes.cmp(answer[8..12], " 200") == .Equal }
+
+/// Sends a request and returns the whole answer. Only a complete one counts, which the server
+/// confirms by closing the session.
+priv fn exchange(socket: std.os.Fd, tls: redback.crypto.Tls, request: str) -> Vec<u8> needs { redback.crypto.OpenSsl, std.sys.Net } fails { FetchError } {
+    let greeting = true
+    let answer: Vec<u8> = []
+    let input = std.bytes.Bytes.new()
+    while true {
+        if greeting {
+            match tls.handshake() {
+                .Done => {
+                    greeting = false
+                    tls.write(request)
+                },
+                .Waiting => {},
+                .Untrusted => { fail .NotTrusted },
+                .Failed => { fail .BadAnswer },
+            }
+        }
+        if !greeting {
+            match tls.read(mut answer) {
+                .Done => { return answer },
+                .Waiting => {},
+                _ => { fail .BadAnswer },
+            }
+        }
+        let output: Vec<u8> = []
+        tls.output(mut output)
+        if output.len() > 0 { std.sys.Net.send(socket, output) catch { _ => { fail .Unreachable } } }
+        input.clear()
+        let n = std.sys.Net.recv(socket, mut input) catch { _ => { fail .Unreachable } }
+        if n == 0 || answer.len() > MAX_ANSWER { fail .BadAnswer }
+        tls.feed(input)
+    }
+    answer
+}
+
+/// A connection to port 443 of a host, through a proxy if there is one.
+priv fn reach(host: str, proxy: str) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { FetchError } {
+    if proxy.len() == 0 { return dial(host, 443)? }
+    let address = if proxy.starts_with("http://") { proxy[7..].clone() } else { proxy.clone() }
+    let place = address.split("/")[0].split(":")
+    if place.len() != 2 { fail .Unreachable }
+    let socket = dial(place[0], std.num.parse_u16(place[1]) ?? 8080)?
+    if tunnel(socket, host) ?? false { return move socket }
+    std.sys.Net.close_quiet(move socket)
+    fail .Unreachable
+}
+
+priv fn dial(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { FetchError } {
+    let found = std.sys.Dns.resolve(host) catch { _ => { fail .Unreachable } }
+    for address in found {
+        let ip = std.sys.IpAddr.parse(address) catch { _ => { continue } }
+        return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .None) catch { _ => { continue } }
+    }
+    fail .Unreachable
+}
+
+/// Asks a proxy for a connection to the host. Returns whether it agreed.
+priv fn tunnel(socket: std.os.Fd, host: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(socket, "CONNECT $host:443 HTTP/1.1\r\nHost: $host:443\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    // One byte at a time, as everything after the blank line belongs to the server behind it.
+    while !std.bytes.ends_with(answer, "\r\n\r\n") { if answer.len() > 4096 || std.sys.Net.recv_upto(socket, mut answer, 1)? == 0 { return false } }
+    accepted(answer)
+}

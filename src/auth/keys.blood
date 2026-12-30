@@ -1,0 +1,114 @@
+/// Finds out whether an identity token was issued by Microsoft. A client gets such a token by
+/// signing in with its account; it states name, XUID and the public key of the client.
+///
+/// The keys that verify tokens are fetched from Microsoft by a task of its own at the start and
+/// every half an hour, so the game never waits for them.
+namespace redback.auth
+
+pub const HOST: std.ffi.CStr = c"authorization.franchise.minecraft-services.net"
+pub const PATH: str = "/.well-known/keys"
+priv const ISSUER: str = "https://authorization.franchise.minecraft-services.net/"
+priv const AUDIENCE: str = "api://auth-minecraft-services/multiplayer"
+
+// Milliseconds between fetches: normally, after a failure, and at least for unknown keys.
+priv const REFRESH: u64 = 1800000
+priv const RETRY: u64 = 15000
+priv const HURRY: u64 = 60000
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Seconds that clocks may differ.
+priv const LEEWAY: i64 = 60
+
+@derive(Copy, std.Eq, std.Show) pub enum BadToken {
+    /// Not signed by Microsoft, or not meant for game servers.
+    Foreign,
+    Expired,
+    /// There is no key to check the token with yet.
+    Unknown,
+}
+
+priv struct Known { id: str, key: redback.crypto.Key }
+
+/// The keys of Microsoft. End it with `free`.
+pub struct Keys {
+    /// Whether players are verified at all.
+    pub on: bool,
+    known: Vec<Known>,
+    /// Whether a fetch is under way, when the last one began and when the next one is due.
+    waiting: bool,
+    asked: u64,
+    due: u64,
+    failing: bool,
+    ready: bool,
+}
+
+pub fn Keys.new(on: bool) -> Keys { Keys { on, known: [], waiting: false, asked: 0, due: 0, failing: false, ready: false } }
+/// Uses fixed keys instead of Microsoft's, for tests. Returns whether there are any.
+pub fn Keys.fix(mut k: Keys, document: [u8]) -> bool needs { redback.crypto.OpenSsl } {
+    k.due = NEVER
+    replace(mut k, document)
+}
+pub fn Keys.free(mut k: Keys) needs { redback.crypto.OpenSsl } { for old in move std.mem.take(mut k.known) { old.key.free() } }
+
+/// Whether it is time to fetch the keys. Then somebody has to do so and call `arrived`.
+pub fn Keys.wanted(mut k: Keys, now: u64) -> bool {
+    if !k.on || k.waiting || now < k.due { return false }
+    k.waiting = true
+    k.asked = now
+    true
+}
+
+/// Takes over what was fetched. Returns whether it was of use, if that is news.
+pub fn Keys.arrived(mut k: Keys, document: Option<Vec<u8>>, now: u64) -> Option<bool> needs { redback.crypto.OpenSsl } {
+    let good = document is .Some(d) && replace(mut k, d)
+    k.waiting = false
+    k.due = now + if good { REFRESH } else { RETRY }
+    let news = if good { k.failing || !k.ready } else { !k.failing }
+    k.failing = !good
+    k.ready = k.ready || good
+    if news { .Some(good) } else { .None }
+}
+pub fn Keys.any(k: Keys) -> bool { k.known.len() > 0 }
+
+@derive(std.Json) priv struct KeySet { keys: Vec<PublicKey> }
+@derive(std.Json) priv struct PublicKey { kid: str = "", kty: str = "", r#use: str = "sig", n: str = "", e: str = "" }
+
+/// Replaces the keys with those in a JSON Web Key Set, unless there is none in it.
+priv fn replace(mut k: Keys, document: [u8]) -> bool needs { redback.crypto.OpenSsl } {
+    let set = std.json.decode<KeySet>(std.text.from_utf8_lossy(document)) catch { _ => { return false } }
+    let fresh: Vec<Known> = []
+    for p in set.keys {
+        if p.kty != "RSA" || p.r#use != "sig" { continue }
+        let n = unbase64(p.n) catch { _ => { continue } }
+        let e = unbase64(p.e) catch { _ => { continue } }
+        if redback.crypto.Key.rsa(n, e) is .Some(key) { fresh.push(Known { id: p.kid.clone(), key: move key }) }
+    }
+    if fresh.len() == 0 { return false }
+    k.free()
+    k.known = move fresh
+    true
+}
+
+/// Checks that Microsoft issued a token for playing on servers and that it is valid at `time`, in
+/// seconds.
+pub fn Keys.check(mut k: Keys, t: Token, time: i64, now: u64) needs { redback.crypto.OpenSsl } fails { BadToken } {
+    if text_of(t.header, "alg") != "RS256" { fail .Foreign }
+    let id = text_of(t.header, "kid")
+    let .Some(i) = k.known.find_index { x => x.id == id } else {
+        // Microsoft may have begun to use a new key.
+        if k.due > now && k.due != NEVER && now - k.asked > HURRY { k.due = now }
+        fail .Unknown
+    }
+    if !k.known[i].key.verify_rs256(t.signature, t.signed) { fail .Foreign }
+    if text_of(t.claims, "iss") != ISSUER || !for_servers(t.claims) { fail .Foreign }
+    if time > number_of(t.claims, "exp") + LEEWAY || time < number_of(t.claims, "nbf") - LEEWAY { fail .Expired }
+}
+
+/// The audience is one name or a list of them.
+priv fn for_servers(claims: [u8]) -> bool {
+    try {
+        let audience = std.json.Cursor.new(claims).field("aud")?
+        if audience.kind()? == .Str { return audience.as_str()? == AUDIENCE }
+        while audience.next_elem()? is .Some(name) { if name.as_str()? == AUDIENCE { return true } }
+        false
+    } catch { _ => false }
+}

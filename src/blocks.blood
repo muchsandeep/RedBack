@@ -1,0 +1,94 @@
+/// What block states are like: how hard they are, what they drop and how they behave. The table is
+/// generated, with 32 bytes for each state.
+namespace redback
+
+/// This bit of a block says that water fills the rest of its place.
+pub const WET: u16 = 0x8000
+pub const AIR: u16 = BLOCK_AIR
+
+/// Blocks that react to being used.
+@derive(Copy, std.Eq) pub enum Use {
+    Nothing, CraftingTable, Chest, Barrel, Furnace, Door, Lever, Button, Dial, Detector, Note, Dispenser, Dropper, Hopper, Bed, Sign, Enchanting, Brewing, EnderChest, Cake,
+    Anvil, Grindstone, Stonecutter, Smithing,
+}
+
+@derive(Copy) pub struct Drop { pub item: u16, pub min: u8, pub max: u8, pub chance: u8 }
+
+@derive(Copy) pub struct Block {
+    /// Seconds of work. Below zero for blocks that cannot be broken.
+    pub hardness: f32,
+    /// It stops all light.
+    pub opaque: bool,
+    pub solid: bool,
+    /// Another block can be put in its place, as with air, water and grass.
+    pub replaceable: bool,
+    pub falls: bool,
+    pub water: bool,
+    pub lava: bool,
+    /// The kind of tool that breaks the block faster.
+    pub effective_tool: u8,
+    /// The kind of tool without which nothing drops, or 0, and the level it must have.
+    pub needed_tool: u8,
+    pub needed_level: u8,
+    pub on_use: Use,
+    /// 0 for a source, 1 to 7 further away from it, 8 and more when falling.
+    pub depth: u8,
+    /// The side of the other half of a door, bed or tall plant, and what that half is.
+    pub mate_side: Option<u8>,
+    pub mate: u16,
+    /// The side of the block it is attached to.
+    pub support_side: Option<u8>,
+    /// The state after opening, closing, lighting or putting out.
+    pub toggled: u16,
+    pub drops: [Drop; 3],
+    /// The number of its block entity, or 0. See `ENTITY_NAMES`.
+    pub entity: u8,
+}
+
+pub fn Block.liquid(b: Block) -> bool { b.water || b.lava }
+
+/// A generated file belongs to another version.
+@derive(Copy, std.Show) pub struct WrongData {}
+
+pub struct Blocks { pub all: Vec<Block> }
+
+priv const RECORD: u64 = 32
+
+/// Reads data/blocks.bin. Fails when it is for another version.
+pub fn Blocks.parse(table: [u8]) -> Blocks fails { WrongData } {
+    if table.len() != BLOCK_STATES.to_u64() * RECORD { fail WrongData {} }
+    let all = Vec.with_capacity<Block>(BLOCK_STATES.to_u64())
+    for i in 0..BLOCK_STATES.to_u64() { all.push(parse_block(table[i * RECORD..(i + 1) * RECORD])) }
+    Blocks { all: move all }
+}
+
+priv fn side_of(v: u8) -> Option<u8> { if v == 0 { .None } else { .Some(v - 1) } }
+priv fn drop_of(r: [u8], i: u64) -> Drop {
+    Drop { item: std.bytes.load_u16_le(r, 16 + i * 4), min: r[18 + i * 4], max: r[19 + i * 4], chance: r[28 + i] }
+}
+
+priv fn parse_block(r: [u8]) -> Block {
+    Block {
+        hardness: std.f32.from_bits(std.bytes.load_u32_le(r, 0)),
+        opaque: r[4] & 1 != 0, solid: r[4] & 2 != 0, replaceable: r[4] & 4 != 0, falls: r[4] & 16 != 0, water: r[4] & 64 != 0, lava: r[4] & 128 != 0,
+        effective_tool: r[5], needed_tool: r[6], needed_level: r[7],
+        on_use: match r[8] { 1 => .CraftingTable, 2 => .Chest, 3 => .Barrel, 4 => .Furnace, 5 => .Door, _ => .Nothing },
+        depth: r[9], mate_side: side_of(r[10]), support_side: side_of(r[11]),
+        mate: std.bytes.load_u16_le(r, 12), toggled: std.bytes.load_u16_le(r, 14),
+        drops: [drop_of(r, 0), drop_of(r, 1), drop_of(r, 2)], entity: r[31],
+    }
+}
+
+/// The properties of a block, whether or not it is wet.
+@inline pub fn Blocks.of(t: Blocks, block: u16) -> Block { t.all[(block & 0x7FFF).to_u64()] }
+
+/// Whether it is a plant that stands in water and leaves water behind.
+pub fn sunken(block: u16) -> bool {
+    match block {
+        BLOCK_SEAGRASS | BLOCK_KELP | BLOCK_SEA_PICKLE | BLOCK_TUBE_CORAL | BLOCK_BRAIN_CORAL | BLOCK_BUBBLE_CORAL | BLOCK_FIRE_CORAL | BLOCK_HORN_CORAL => true,
+        _ => false,
+    }
+}
+
+pub fn is_portal(block: u16) -> bool { block == STATE_PORTAL_X || block == STATE_PORTAL_Z }
+pub fn is_fire(block: u16) -> bool { block == BLOCK_FIRE || block == BLOCK_SOUL_FIRE }

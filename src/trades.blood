@@ -1,0 +1,501 @@
+/// Villagers with a job: who does what, what they buy and sell, and how trades go.
+namespace redback
+
+/// One offer, as it is written in `GOODS`: tier, price, what is sold, uses and experience.
+@derive(Copy) pub struct Good {
+    pub tier: i32,
+    /// The price: one or two kinds of items.
+    pub first: Stack,
+    pub second: Stack,
+    pub sold: Stack,
+    pub uses: i32,
+    pub most: i32,
+    pub points: i32,
+}
+
+/// The business of a villager.
+pub struct Shop {
+    /// Whether the creature trades at all.
+    pub open: bool = false,
+    /// Its job, counted as clients do. 0 has none, 14 never gets one and 15 is the wandering trader.
+    pub job: u8 = 0,
+    /// What it offers follows from this.
+    pub seed: u32 = 0,
+    pub points: i32 = 0,
+    pub goods: Vec<Good> = [],
+    /// When it fills its shelves again, and when it looks for a job.
+    pub restock_at: u64 = 0,
+    pub look_at: u64 = 0,
+}
+
+pub const NITWIT: u8 = 14
+pub const WANDERER: u8 = 15
+/// Half a day.
+priv const RESTOCK_TICKS: u64 = 12000
+/// The experience for each tier.
+priv const TIERS: [i32; 5] = [0, 10, 70, 150, 250]
+/// How far away a villager finds the block of its job.
+priv const JOB_REACH: i32 = 16
+/// The square of the distance from which players trade.
+priv const TRADE_REACH: f32 = 64.0
+
+priv const JOBS: [(str, u8); 13] = [
+    ("composter", 1), ("barrel", 2), ("loom", 3), ("fletching_table", 4), ("lectern", 5), ("cartography_table", 6), ("brewing_stand", 7), ("blast_furnace", 8), ("grindstone", 9), ("smithing_table", 10),
+    ("smoker", 11), ("cauldron", 12), ("stonecutter_block", 13),
+]
+priv const TITLES: [str; 16] = [
+    "Villager", "Farmer", "Fisherman", "Shepherd", "Fletcher", "Librarian", "Cartographer", "Cleric", "Armorer", "Weaponsmith", "Toolsmith", "Butcher", "Leatherworker", "Mason", "Nitwit", "Wandering Trader",
+]
+
+/// Two offers of each tier are chosen for a villager. `~` is for something enchanted, and `?` for a
+/// book with some enchantment, whose price depends on that.
+priv const GOODS: [str; 15] = [
+    // Farmer
+    """
+    1 wheat*20 emerald 16 2|1 potato*26 emerald 16 2|1 carrot*22 emerald 16 2|1 beetroot*15 emerald 16 2|1 emerald bread*6 16 1
+    2 pumpkin*6 emerald 12 10|2 emerald pumpkin_pie*4 12 5|2 emerald apple*4 16 5
+    3 melon_block*4 emerald 12 20|3 emerald*3 cookie*18 12 10
+    4 emerald cake 12 15|4 emerald suspicious_stew 12 15
+    5 emerald*3 golden_carrot*3 12 30|5 emerald*4 glistering_melon_slice*3 12 30
+    """,
+    // Fisherman
+    """
+    1 string*20 emerald 16 2|1 coal*10 emerald 16 2|1 emerald+cod*6 cooked_cod*6 16 1|1 emerald*3 cod_bucket 16 1
+    2 cod*15 emerald 16 10|2 emerald+salmon*6 cooked_salmon*6 16 5|2 emerald*2 campfire 12 5
+    3 salmon*13 emerald 16 20|3 emerald*8 ~fishing_rod 3 10
+    4 tropical_fish*6 emerald 12 30
+    5 pufferfish*4 emerald 12 30|5 oak_boat emerald 12 30
+    """,
+    // Shepherd
+    """
+    1 white_wool*18 emerald 16 2|1 brown_wool*18 emerald 16 2|1 black_wool*18 emerald 16 2|1 gray_wool*18 emerald 16 2|1 emerald*2 shears 12 1
+    2 white_dye*12 emerald 16 10|2 light_blue_dye*12 emerald 16 10|2 emerald white_wool 16 5|2 emerald blue_carpet*4 16 5
+    3 yellow_dye*12 emerald 16 20|3 red_dye*12 emerald 16 20|3 emerald*3 red_bed 12 10
+    4 brown_dye*12 emerald 16 30|4 purple_dye*12 emerald 16 30|4 emerald*3 white_banner 12 15
+    5 emerald*2 painting*3 12 30
+    """,
+    // Fletcher
+    """
+    1 stick*32 emerald 16 2|1 emerald arrow*16 12 1|1 emerald+gravel*10 flint*10 12 1
+    2 flint*26 emerald 12 10|2 emerald*2 bow 12 5
+    3 string*14 emerald 16 20|3 emerald*3 crossbow 12 10
+    4 feather*24 emerald 16 30|4 emerald*7 ~bow 3 15
+    5 tripwire_hook*8 emerald 12 30|5 emerald*8 ~crossbow 3 15
+    """,
+    // Librarian
+    """
+    1 paper*24 emerald 16 2|1 emerald+book ?enchanted_book 12 1|1 emerald*9 bookshelf 12 1
+    2 book*4 emerald 12 10|2 emerald+book ?enchanted_book 12 5|2 emerald lantern 12 5
+    3 ink_sac*5 emerald 12 20|3 emerald+book ?enchanted_book 12 10|3 emerald glass*4 12 10
+    4 writable_book emerald 12 30|4 emerald*5 clock 12 15|4 emerald*4 compass 12 15
+    5 emerald*20 name_tag 12 30
+    """,
+    // Cartographer
+    """
+    1 paper*24 emerald 16 2|1 emerald*7 empty_map 12 1
+    2 glass_pane*11 emerald 16 10|2 emerald*8 compass 12 5
+    3 compass emerald 12 20|3 emerald*4 clock 12 10
+    4 emerald*7 frame 12 15|4 emerald*3 white_banner 12 15
+    5 emerald*8 globe_banner_pattern 12 30
+    """,
+    // Cleric
+    """
+    1 rotten_flesh*32 emerald 16 2|1 emerald redstone*2 12 1
+    2 gold_ingot*3 emerald 12 10|2 emerald lapis_lazuli 12 5
+    3 rabbit_foot*2 emerald 12 20|3 emerald*4 glowstone 12 10
+    4 turtle_scute*4 emerald 12 30|4 glass_bottle*9 emerald 12 30|4 emerald*5 ender_pearl 12 15
+    5 nether_wart*22 emerald 12 30|5 emerald*3 experience_bottle 12 30
+    """,
+    // Armorer
+    """
+    1 coal*15 emerald 16 2|1 emerald*5 iron_helmet 12 1|1 emerald*9 iron_chestplate 12 1|1 emerald*7 iron_leggings 12 1|1 emerald*4 iron_boots 12 1
+    2 iron_ingot*4 emerald 12 10|2 emerald*36 bell 12 5|2 emerald*3 chainmail_leggings 12 5|2 emerald chainmail_boots 12 5
+    3 lava_bucket emerald 12 20|3 diamond emerald 12 20|3 emerald chainmail_helmet 12 10|3 emerald*4 chainmail_chestplate 12 10|3 emerald*5 shield 12 10
+    4 emerald*19 ~diamond_leggings 3 15|4 emerald*13 ~diamond_boots 3 15
+    5 emerald*13 ~diamond_helmet 3 30|5 emerald*21 ~diamond_chestplate 3 30
+    """,
+    // Weaponsmith
+    """
+    1 coal*15 emerald 16 2|1 emerald*3 iron_axe 12 1|1 emerald*7 ~iron_sword 3 1
+    2 iron_ingot*4 emerald 12 10|2 emerald*36 bell 12 5
+    3 flint*24 emerald 12 20
+    4 diamond emerald 12 30|4 emerald*17 ~diamond_axe 3 15
+    5 emerald*13 ~diamond_sword 3 30
+    """,
+    // Toolsmith
+    """
+    1 coal*15 emerald 16 2|1 emerald stone_axe 12 1|1 emerald stone_shovel 12 1|1 emerald stone_pickaxe 12 1|1 emerald stone_hoe 12 1
+    2 iron_ingot*4 emerald 12 10|2 emerald*36 bell 12 5
+    3 flint*30 emerald 12 20|3 emerald*6 ~iron_axe 3 10|3 emerald*7 ~iron_shovel 3 10|3 emerald*8 ~iron_pickaxe 3 10|3 emerald*4 diamond_hoe 3 10
+    4 diamond emerald 12 30|4 emerald*17 ~diamond_axe 3 15|4 emerald*10 ~diamond_shovel 3 15
+    5 emerald*18 ~diamond_pickaxe 3 30
+    """,
+    // Butcher
+    """
+    1 chicken*14 emerald 16 2|1 porkchop*7 emerald 16 2|1 rabbit*4 emerald 16 2|1 emerald rabbit_stew 12 1
+    2 coal*15 emerald 16 2|2 emerald cooked_porkchop*5 16 5|2 emerald cooked_chicken*8 16 5
+    3 mutton*7 emerald 16 20|3 beef*10 emerald 16 20
+    4 dried_kelp_block*10 emerald 12 30
+    5 sweet_berries*10 emerald 12 30
+    """,
+    // Leatherworker
+    """
+    1 leather*6 emerald 16 2|1 emerald*3 leather_leggings 12 1|1 emerald*7 leather_chestplate 12 1
+    2 flint*26 emerald 12 10|2 emerald*5 leather_helmet 12 5|2 emerald*4 leather_boots 12 5
+    3 rabbit_hide*9 emerald 12 20|3 emerald*7 ~leather_chestplate 12 10
+    4 turtle_scute*4 emerald 12 30|4 emerald*6 leather_horse_armor 12 15
+    5 emerald*6 saddle 12 30|5 emerald*5 ~leather_helmet 12 30
+    """,
+    // Mason
+    """
+    1 clay_ball*10 emerald 16 2|1 emerald brick*10 16 1
+    2 stone*20 emerald 16 10|2 emerald chiseled_stone_bricks*4 16 5
+    3 granite*16 emerald 16 20|3 andesite*16 emerald 16 20|3 diorite*16 emerald 16 20|3 emerald dripstone_block*4 16 10|3 emerald polished_andesite*4 16 10
+    4 quartz*12 emerald 12 30|4 emerald white_terracotta 12 15|4 emerald blue_glazed_terracotta 12 15
+    5 emerald quartz_pillar 12 30|5 emerald quartz_block 12 30
+    """,
+    // Nitwit
+    "",
+    // Wandering trader, who offers six things
+    """
+    1 emerald*2 sea_pickle 5 1|1 emerald*4 slime_ball 5 1|1 emerald*2 glowstone 5 1|1 emerald*5 nautilus_shell 5 1|1 emerald fern 12 1|1 emerald sugar_cane 8 1|1 emerald pumpkin 4 1
+    1 emerald*3 kelp 12 1|1 emerald*3 cactus 8 1|1 emerald dandelion 12 1|1 emerald poppy 12 1|1 emerald blue_orchid 8 1|1 emerald allium 12 1|1 emerald lily_of_the_valley 7 1
+    1 emerald wheat_seeds 12 1|1 emerald beetroot_seeds 12 1|1 emerald pumpkin_seeds 12 1|1 emerald melon_seeds 12 1|1 emerald*5 oak_sapling 8 1|1 emerald*5 cherry_sapling 8 1
+    1 emerald red_dye*3 12 1|1 emerald blue_dye*3 12 1|1 emerald*3 brain_coral_block 8 1|1 emerald vine 12 1|1 emerald brown_mushroom 12 1|1 emerald waterlily*2 5 1|1 emerald sand*8 8 1
+    1 emerald*5 tropical_fish_bucket 4 1|1 emerald*3 packed_ice 6 1|1 emerald*6 blue_ice 6 1|1 emerald gunpowder 8 1|1 emerald*3 podzol*3 6 1
+    """,
+]
+
+/// Reads something like `emerald*3`.
+priv fn Items.amount(t: Items, text: str) -> Stack {
+    let parts = text.split("*")
+    t.stack(t.find(parts[0]), if parts.len() > 1 { std.num.parse_u32(parts[1]) ?? 1 } else { 1 }, 0)
+}
+
+/// All offers for a job.
+priv fn Items.goods(t: Items, job: u8) -> Vec<(Good, u8)> {
+    let out: Vec<(Good, u8)> = []
+    for line in GOODS[job.to_u64() - 1].lines() {
+        for entry in line.split("|") {
+            let words = entry.trim().split(" ")
+            if words.len() != 5 { continue }
+            let price = words[1].split("+")
+            let how = if words[2].starts_with("~") { 1u8 } else if words[2].starts_with("?") { 2 } else { 0 }
+            let good = Good {
+                tier: std.num.parse_i32(words[0]) ?? 1, first: t.amount(price[0]), second: if price.len() > 1 { t.amount(price[1]) } else { Stack.default() },
+                sold: t.amount(if how > 0 { words[2][1..] } else { words[2] }), uses: 0, most: std.num.parse_i32(words[3]) ?? 1, points: std.num.parse_i32(words[4]) ?? 1,
+            }
+            // Nobody trades what this version does not have.
+            if good.first.count > 0 && good.sold.count > 0 && (price.len() == 1 || good.second.count > 0) { out.push((good, how)) }
+        }
+    }
+    out
+}
+
+/// Fills a shop. The same seed always gives the same offers.
+priv fn Shop.fill(mut s: Shop, charms: Charms, items: Items) {
+    s.goods = []
+    if s.job == 0 || s.job == NITWIT { return }
+    let r = Random.new(s.seed.to_u64() + 1)
+    let all = items.goods(s.job)
+    for tier in 1..6i32 {
+        for _ in 0..if s.job == WANDERER { 6u32 } else { 2u32 } {
+            let able: Vec<u64> = []
+            for k in 0..all.len() { if all[k].0.tier == tier { able.push(k) } }
+            if able.len() == 0 { break }
+            let at = able[r.below(able.len().to_i32()).to_u64()]
+            let (good, how) = all[at]
+            let _ = try all.swap_remove(at)
+            if how == 1 {
+                let worth = r.between(5, 19)
+                for (kind, level) in charms.pick_for(items.of(good.sold.item), mut r, worth) { let _ = good.sold.enchant(kind, level) }
+            } else if how == 2 {
+                good.sold = items.charm(charms, items.stack(items.book, 1, 0), mut r)
+                let level = good.sold.charms()[0].1
+                good.first.count = std.num.min(2 + r.below(5 + level * 10) + 3 * level, 64).to_u32()
+            }
+            s.goods.push(good)
+        }
+    }
+}
+
+/// The tier of a shop, from 1.
+pub fn Shop.tier(s: Shop) -> i32 {
+    if s.job == WANDERER { return 1 }
+    let tier: i32 = 1
+    for k in 1..5i32 { if s.points >= TIERS[k.to_u64()] { tier = k + 1 } }
+    tier
+}
+
+// Villagers.
+
+/// Which job a block stands for, by its item.
+pub fn make_jobs(items: Items) -> Map<u16, u8> {
+    let out: Map<u16, u8> = Map.new()
+    for (name, job) in JOBS { let _ = out.put(items.find(if name == "stonecutter_block" && items.find(name) == 0 { "stonecutter" } else { name }), job) }
+    let _ = out.remove(0)
+    out
+}
+
+/// Lets a new villager or trader set up shop.
+pub fn Game.open_shop(mut g: Game, m: u64) {
+    let name = g.kind_of(m).name
+    let trader = name == "wandering_trader"
+    if !trader && name != "villager_v2" { return }
+    let s = Shop { open: true, seed: g.random.below(2147483647).to_u32(), look_at: g.ticks + 40 + g.random.below(100).to_u64() }
+    if trader { s.job = WANDERER } else if g.random.one_in(20) { s.job = NITWIT }
+    g.mobs[m].shop = move s
+}
+/// Restores a shop that was saved.
+pub fn Game.reopen_shop(mut g: Game, m: u64, job: u8, points: u16, seed: u32) {
+    if !g.mobs[m].shop.open || seed == 0 { return }
+    g.mobs[m].shop = Shop { open: true, job: if job > WANDERER { 0 } else { job }, seed, points: points.to_i32(), look_at: g.ticks + 40 }
+}
+
+/// Lets a villager without a job look for the block of one.
+pub fn Game.seek_job(mut g: Game, m: u64) {
+    if g.mobs[m].shop.job != 0 || g.ticks < g.mobs[m].shop.look_at || g.mobs[m].young() { return }
+    let found: Vec<u8> = []
+    let (x, y, z) = (block_of(g.mobs[m].x), block_of(g.mobs[m].y), block_of(g.mobs[m].z))
+    for px in x - JOB_REACH..x + JOB_REACH + 1 {
+        for pz in z - JOB_REACH..z + JOB_REACH + 1 {
+            if g.world.loaded(realm.column(px, y), pz >> 4).is_none() { continue }
+            for py in y - 3..y + 5 {
+                if !realm.inside(py) { continue }
+                let block = g.world.peek(px, py, pz)
+                if block == AIR { continue }
+                if g.jobs.lookup(g.items.for_block(block)) is .Some(job) && !found.contains(job) { found.push(job) }
+            }
+        }
+    }
+    let job = if found.len() == 0 { 0u8 } else { found[g.random.below(found.len().to_i32()).to_u64()] }
+    g.mobs[m].shop.job = job
+    g.mobs[m].shop.look_at = g.ticks + 1200
+    if job != 0 {
+        g.dress(m)
+        g.cry(m, "haggle.yes")
+    }
+}
+
+/// Whether somebody trades with a creature, which then waits.
+pub fn Game.trading(g: Game, m: u64) -> Option<u64> {
+    let id = g.mobs[m].id
+    g.players.find_index { p => p.trader == id }
+}
+
+/// A player wants to trade. Returns whether the creature does.
+pub fn Game.open_trade(mut g: Game, i: u64, m: u64) -> bool {
+    if !g.mobs[m].shop.open || g.mobs[m].young() { return false }
+    if g.mobs[m].shop.job == 0 { g.mobs[m].shop.look_at = 0 }
+    g.seek_job(m)
+    if g.mobs[m].shop.goods.len() == 0 { g.mobs[m].shop.fill(g.charms, g.items) }
+    if g.ticks >= g.mobs[m].shop.restock_at {
+        for k in 0..g.mobs[m].shop.goods.len() { g.mobs[m].shop.goods[k].uses = 0 }
+        g.mobs[m].shop.restock_at = g.ticks + RESTOCK_TICKS
+    }
+    let busy: Option<u64> = if g.mobs[m].shop.goods.len() == 0 { .Some(i) } else { g.trading(m) }
+    if busy.is_some() {
+        g.cry(m, "haggle.no")
+        return true
+    }
+    g.close_window(i, true)
+    let number = g.players[i].windows % 99 + 1
+    g.players[i].windows = number
+    g.players[i].window = number
+    g.players[i].window_kind = TRADE_WINDOW
+    // It is not the window of any block.
+    g.players[i].window_x = block_of(g.mobs[m].x)
+    g.players[i].window_y = -30000
+    g.players[i].window_z = block_of(g.mobs[m].z)
+    g.players[i].items.open = .Trade
+    g.players[i].trader = g.mobs[m].id
+    g.mobs[m].path.clear()
+    g.show_deals(i, m)
+    true
+}
+priv const TRADE_WINDOW: u8 = 15
+
+/// Tells a player what a villager offers.
+priv fn Game.show_deals(mut g: Game, i: u64, m: u64) {
+    g.dress(m)
+    let tier = g.mobs[m].shop.tier()
+    g.players[i].items.deals = []
+    for k in 0..g.mobs[m].shop.goods.len() { if g.mobs[m].shop.goods[k].tier <= tier { g.players[i].items.deals.push(g.mobs[m].shop.goods[k]) } }
+    let b = Buf.new()
+    let job = g.mobs[m].shop.job
+    b.deals(g.players[i].items.deals, job != WANDERER && tier < 5, g.items)
+    g.players[i].out.update_trade(g.players[i].window, tier - 1, g.mobs[m].id, TITLES[job.to_u64()], b.bytes)
+}
+
+priv fn Buf.deal_item(mut b: Buf, name: str, s: Stack, items: Items) {
+    b.u8(10)
+    b.string(name)
+    if s.count > 0 {
+        b.u8(1)
+        b.string("Count")
+        b.u8(s.count.to_u8())
+        b.u8(2)
+        b.string("Damage")
+        b.u16(items.of(s.item).variant.to_u16())
+        b.u8(8)
+        b.string("Name")
+        b.string("minecraft:${items.of(s.item).name}")
+        if s.magic & ~BOOK != 0 {
+            b.u8(10)
+            b.string("tag")
+            b.u8(9)
+            b.string("ench")
+            b.u8(10)
+            b.vari32(s.charms().len().to_i32())
+            for (kind, level) in s.charms() {
+                b.u8(2)
+                b.string("id")
+                b.u16(kind.to_u16())
+                b.u8(2)
+                b.string("lvl")
+                b.u16(level.to_u16())
+                b.u8(0)
+            }
+            b.u8(0)
+        }
+    }
+    b.u8(0)
+}
+priv fn Buf.numbers(mut b: Buf, fields: [(str, i32)]) {
+    for (name, v) in fields {
+        b.u8(3)
+        b.string(name)
+        b.vari32(v)
+    }
+}
+/// The offers in the network form of NBT. `more` says that there are higher tiers.
+priv fn Buf.deals(mut b: Buf, deals: [Good], more: bool, items: Items) {
+    b.u8(10)
+    b.string("")
+    b.u8(9)
+    b.string("Recipes")
+    b.u8(10)
+    b.vari32(deals.len().to_i32() + if more { 1 } else { 0 })
+    for k in 0..deals.len() {
+        let d = deals[k]
+        b.numbers([
+            ("netId", k.to_i32() + 1), ("maxUses", d.most), ("traderExp", d.points), ("buyCountA", d.first.count.to_i32()), ("buyCountB", d.second.count.to_i32()), ("demand", 0), ("tier", d.tier - 1),
+            ("uses", d.uses),
+        ])
+        b.multipliers()
+        b.deal_item("buyA", d.first, items)
+        b.deal_item("buyB", d.second, items)
+        b.deal_item("sell", d.sold, items)
+        b.u8(1)
+        b.string("rewardExp")
+        b.u8(1)
+        b.u8(0)
+    }
+    if more {
+        // Without an offer that is out of reach, clients do not show how far the next tier is.
+        b.numbers([("maxUses", 0), ("traderExp", 0), ("buyCountA", 0), ("buyCountB", 0), ("demand", 0), ("tier", 5), ("uses", 0)])
+        b.multipliers()
+        b.u8(1)
+        b.string("rewardExp")
+        b.u8(0)
+        b.u8(0)
+    }
+    b.u8(9)
+    b.string("TierExpRequirements")
+    b.u8(10)
+    b.vari32(5)
+    for k in 0..5u64 {
+        b.numbers([("$k", TIERS[k])])
+        b.u8(0)
+    }
+    b.u8(0)
+}
+priv fn Buf.multipliers(mut b: Buf) {
+    for name in ["priceMultiplierA", "priceMultiplierB"] {
+        b.u8(5)
+        b.string(name)
+        b.f32(0.0)
+    }
+}
+
+/// Opens the window of a trader, or shows what has changed there.
+priv fn Buf.update_trade(mut out: Buf, window: u8, tier: i32, id: i64, title: str, offers: [u8]) {
+    out.packet(80) { mut b => {
+        b.u8(window)
+        b.u8(TRADE_WINDOW)
+        b.vari32(0)
+        b.vari32(tier)
+        b.vari64(id)
+        b.vari64(SELF)
+        b.string(title)
+        b.flag(true)
+        b.flag(true)
+        b.raw(offers)
+    } }
+}
+
+// Dealing.
+
+/// Takes the price of an offer and hands out what it is for. With `anywhere` the price also comes out
+/// of the inventory.
+pub fn Inventory.trade(mut v: Inventory, mut q: Request, id: u64, times: u32, anywhere: bool, items: Items) -> bool {
+    if id == 0 || id > v.deals.len() || times == 0 || q.crafting || v.bought.is_some() { return false }
+    let d = v.deals[id - 1]
+    if times.to_i32() > d.most - d.uses || d.sold.count * times > items.of(d.sold.item).max_stack { return false }
+    for price in [d.first, d.second] {
+        let needed = price.count * times
+        for k in 0..MAIN + 2 {
+            if needed == 0 { break }
+            let at = if k < 2 { TABLE_ITEM + k } else { k - 2 }
+            let s = v.at(at)
+            if s.count == 0 || s.item != price.item || s.damage != 0 || (k >= 2 && !anywhere) { continue }
+            let n = std.num.min(needed, s.count)
+            v.put(at, s.with(s.count - n))
+            touch(mut q, Touched { container: if k == 0 { 47 } else if k == 1 { 48 } else { 12 }, slot: if k < 2 { (k + 4).to_u8() } else { at.to_u8() }, at })
+            needed -= n
+        }
+        if needed > 0 { return false }
+    }
+    q.crafting = true
+    v.worked = true
+    v.bought = .Some((id - 1, times))
+    v.put(CREATED, items.part(d.sold, d.sold.count * times))
+    true
+}
+
+/// Lets the villager note what was bought.
+pub fn Game.settle_deal(mut g: Game, i: u64) {
+    let .Some((k, times)) = g.players[i].items.bought else { return }
+    g.players[i].items.bought = .None
+    let .Some(m) = g.mob_with(g.players[i].trader) else { return }
+    let before = g.mobs[m].shop.tier()
+    // Players do not see the offers of higher tiers, so those do not count.
+    let n: u64 = 0
+    for at in 0..g.mobs[m].shop.goods.len() {
+        if g.mobs[m].shop.goods[at].tier > before { continue }
+        if n == k {
+            g.mobs[m].shop.goods[at].uses += times.to_i32()
+            g.mobs[m].shop.points = std.num.min(g.mobs[m].shop.points + g.mobs[m].shop.goods[at].points * times.to_i32(), 65535)
+        }
+        n += 1
+    }
+    let risen = g.mobs[m].shop.tier() > before
+    g.players[i].items.deals[k].uses += times.to_i32()
+    g.cry(m, "haggle.yes")
+    g.reward((3 + g.random.below(4)) * times.to_i32(), g.mobs[m].x, g.mobs[m].y + 0.5, g.mobs[m].z)
+    if risen { g.show_deals(i, m) } else { g.dress(m) }
+}
+
+/// Ends trades whose villager is gone or too far away.
+pub fn Game.end_trades(mut g: Game) {
+    for i in 0..g.players.len() {
+        if g.players[i].trader == 0 { continue }
+        let near = g.players[i].items.open == .Trade
+        if near {
+            near = false
+            if g.mob_with(g.players[i].trader) is .Some(m) { near = g.mobs[m].health > 0.0 && g.mobs[m].far_from(g.players[i].x, g.players[i].y, g.players[i].z) < TRADE_REACH }
+            if !near { g.close_window(i, true) }
+        }
+        if !near { g.players[i].trader = 0 }
+    }
+}

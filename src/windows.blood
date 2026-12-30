@@ -1,0 +1,222 @@
+/// Chests, furnaces and crafting tables that players look into.
+namespace redback
+
+/// Opens the container or table at a place for a player.
+pub fn Game.open_window(mut g: Game, i: u64, x: i32, y: i32, z: i32, kind: Use) {
+    g.close_window(i, true)
+    // The first half of a double chest holds the upper slots.
+    let first = At { x, y, z }
+    let second: Option<At> = .None
+    if kind == .Chest && g.partner(x, y, z) is .Some((px, py, pz, after)) {
+        second = .Some(if after { At { x: px, y: py, z: pz } } else { first })
+        if !after { first = At { x: px, y: py, z: pz } }
+    }
+    let slots: Vec<Stack> = []
+    if kind == .EnderChest {
+        slots = g.players[i].items.ender.clone()
+        g.lid(x, y, z, kind, true)
+    } else if kind.holds_items() {
+        slots = g.look_into(first, kind)
+        if second is .Some(o) { slots.append_copy(g.look_into(o, kind)) }
+    }
+    let number = g.players[i].windows % 99 + 1
+    let (window_kind, screen): (u8, Screen) = match kind {
+        .CraftingTable => (1, .Table),
+        .Furnace => (2, .Furnace),
+        .Enchanting => (3, .Enchanting),
+        .Brewing => (4, .Brewing),
+        .Dispenser => (6, .Chest),
+        .Dropper => (7, .Chest),
+        .Hopper => (8, .Chest),
+        .EnderChest => (0, .Ender),
+        .Anvil => (5, .Anvil),
+        .Grindstone => (26, .Grindstone),
+        .Stonecutter => (29, .Stonecutter),
+        .Smithing => (33, .Smithing),
+        _ => (0, .Chest),
+    }
+    g.players[i].windows = number
+    g.players[i].window = number
+    g.players[i].window_x = first.x
+    g.players[i].window_y = first.y
+    g.players[i].window_z = first.z
+    g.players[i].window_other = second
+    g.players[i].window_kind = window_kind
+    g.players[i].items.open = screen
+    g.players[i].out.open_container(number, window_kind, x, y, z)
+    if slots.len() > 0 { g.players[i].out.inventory(number.to_u32(), slots, g.items) }
+    if kind == .Brewing { g.show_brewing(i) }
+}
+/// Counts one more who looks into a container. Returns what is in it.
+priv fn Game.look_into(mut g: Game, at: At, kind: Use) -> Vec<Stack> {
+    let c = g.container(at.x, at.y, at.z, kind)
+    g.containers.open[c].users += 1
+    if g.containers.open[c].users == 1 { g.lid(at.x, at.y, at.z, kind, true) }
+    g.containers.open[c].shown().to_vec()
+}
+
+/// The other half of a double chest, and whether it comes after this one.
+pub fn Game.partner(mut g: Game, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32, bool)> {
+    if g.world.kind(x, y, z).on_use != .Chest { return .None }
+    let .Some(v) = g.world.note(x, y, z, .Pair) else { return .None }
+    let (px, py, pz) = beside(x, y, z, (v & 7).to_u8())
+    if g.world.block(px, py, pz) == g.world.block(x, y, z) { .Some((px, py, pz, v & 8 == 0)) } else { .None }
+}
+
+/// The side to the right of one, seen from above.
+priv fn right_of(side: u8) -> u8 { match side { 2 => 5, 5 => 3, 3 => 4, _ => 2 } }
+/// Joins a chest that has just been placed with one beside it.
+pub fn Game.pair_chest(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let .Some(facing) = g.items.facing(block) else { return }
+    for side in [right_of(facing) ^ 1, right_of(facing)] {
+        let (px, py, pz) = beside(x, y, z, side)
+        if g.world.peek(px, py, pz) != block || g.world.note(px, py, pz, .Pair).is_some() { continue }
+        // Seen from the front, the one whose other half is to its right comes second.
+        let second = side == right_of(facing)
+        g.world.add_notes(x, y, z, .Pair, [side.to_u32() | if second { 8 } else { 0 }])
+        g.world.add_notes(px, py, pz, .Pair, [(side ^ 1).to_u32() | if second { 0 } else { 8 }])
+        g.show_entity(x, y, z, .None)
+        g.show_entity(px, py, pz, .None)
+        return
+    }
+}
+/// Makes the other half of a chest that goes a single one again.
+pub fn Game.part_chest(mut g: Game, x: i32, y: i32, z: i32) {
+    let .Some((px, py, pz, _)) = g.partner(x, y, z) else { return }
+    g.world.add_notes(px, py, pz, .Pair, [])
+    g.show_entity(px, py, pz, .None)
+}
+
+/// The slots that clients know about.
+pub fn Container.shown(o: Container) -> [Stack] from { o } { o.slots[..o.kind.slots()] }
+
+/// The container at a place. One that belongs to a building is filled when it is first needed.
+pub fn Game.container(mut g: Game, x: i32, y: i32, z: i32, kind: Use) -> u64 {
+    let c = g.containers.need(g.world, g.items, x, y, z, kind)
+    if !g.containers.open[c].fresh { return c }
+    g.containers.open[c].fresh = false
+    if kind == .Furnace || kind == .Hopper || kind == .Brewing { return c }
+    if g.world.note(x, y, z, .Loot) is .Some(table) {
+        let all = g.roll_chest(table, x, y, z)
+        if kind.slots() < CHEST_SLOTS {
+            // Small ones get what there is one after the other.
+            let n: u64 = 0
+            for k in 0..CHEST_SLOTS {
+                if all[k].count == 0 { continue }
+                let s = all[k]
+                all[k] = Stack.default()
+                if n < kind.slots() { all[n] = s }
+                n += 1
+            }
+        }
+        g.containers.open[c].slots = move all
+        g.containers.touch(c, g.ticks)
+    }
+    c
+}
+
+priv fn Game.lid(mut g: Game, x: i32, y: i32, z: i32, kind: Use, open: bool) {
+    if kind != .Chest && kind != .EnderChest { return }
+    let b = Buf.new()
+    b.chest_lid(x, y, z, open)
+    let name = if kind == .Chest { if open { "chest.open" } else { "chest.closed" } } else if open { "enderchest.open" } else { "enderchest.closed" }
+    b.sound(name, x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, .None)
+    g.show_at(x, y, z, .None, b)
+}
+
+/// The place of the container that a player looks into, and of its other half.
+priv fn Player.window_spots(p: Player) -> [Option<At>; 2] { [.Some(At { x: p.window_x, y: p.window_y, z: p.window_z }), p.window_other] }
+/// Whether a player looks into the container at a place.
+pub fn Player.looks_into(p: Player, x: i32, y: i32, z: i32) -> bool {
+    p.window != 0 && ((p.window_x == x && p.window_y == y && p.window_z == z) || p.window_other == .Some(At { x, y, z }))
+}
+
+/// Closes the window of a player. `tell` also closes it in the game of the player.
+pub fn Game.close_window(mut g: Game, i: u64, tell: bool) {
+    if g.players[i].window == 0 { return }
+    if tell { g.players[i].out.close_container(g.players[i].window, g.players[i].window_kind, true) }
+    g.players[i].items.put_away(mut g.players[i].out, g.items)
+    let spots = g.players[i].window_spots()
+    let screen = g.players[i].items.open
+    g.players[i].window = 0
+    g.players[i].window_other = .None
+    g.players[i].items.open = .Nothing
+    g.players[i].items.offers = []
+    g.players[i].items.deals = []
+    g.players[i].trader = 0
+    g.players[i].items.offered_for = 0
+    g.spill(i, false)
+    if screen == .Ender {
+        g.lid(g.players[i].window_x, g.players[i].window_y, g.players[i].window_z, .EnderChest, false)
+        return
+    }
+    if !screen.shared() { return }
+    for spot in spots {
+        let .Some(at) = spot else { continue }
+        let .Some(c) = g.containers.find(at.x, at.y, at.z) else { continue }
+        g.containers.open[c].users -= 1
+        if g.containers.open[c].users == 0 { g.lid(at.x, at.y, at.z, g.containers.open[c].kind, false) }
+    }
+}
+
+/// Lets an inventory work with the slots of the open container, until `return_window`.
+pub fn Game.lend_window(mut g: Game, i: u64) {
+    let screen = g.players[i].items.open
+    if g.players[i].window == 0 { return }
+    if screen == .Ender {
+        g.players[i].items.window = std.mem.take(mut g.players[i].items.ender)
+        return
+    }
+    if !screen.shared() { return }
+    for spot in g.players[i].window_spots() {
+        let .Some(at) = spot else { continue }
+        let .Some(c) = g.containers.find(at.x, at.y, at.z) else { continue }
+        if g.players[i].items.window.len() == 0 { g.players[i].items.window = std.mem.take(mut g.containers.open[c].slots) } else { g.players[i].items.window.append_copy(g.containers.open[c].slots) }
+    }
+}
+pub fn Game.return_window(mut g: Game, i: u64) {
+    if g.players[i].items.window.len() == 0 { return }
+    let slots = std.mem.take(mut g.players[i].items.window)
+    if g.players[i].items.open == .Ender {
+        g.players[i].items.ender = move slots
+        return
+    }
+    if g.players[i].window_other is .Some(at) && slots.len() > CHEST_SLOTS {
+        if g.containers.find(at.x, at.y, at.z) is .Some(c) { g.containers.open[c].slots = slots[CHEST_SLOTS..].to_vec() }
+        slots.truncate(CHEST_SLOTS)
+    }
+    if g.containers.find(g.players[i].window_x, g.players[i].window_y, g.players[i].window_z) is .Some(c) { g.containers.open[c].slots = move slots }
+}
+
+/// Shows the contents of a container to everybody who looks into it, but not to `except`.
+pub fn Game.refresh_window(mut g: Game, x: i32, y: i32, z: i32, except: Option<u64>) {
+    let .Some(c) = g.containers.find(x, y, z) else { return }
+    g.containers.touch(c, g.ticks)
+    g.spark(x, y, z, true)
+    for i in 0..g.players.len() {
+        if except == .Some(i) || !g.players[i].looks_into(x, y, z) || !g.players[i].items.open.shared() { continue }
+        let slots: Vec<Stack> = []
+        for spot in g.players[i].window_spots() { if spot is .Some(at) && g.containers.find(at.x, at.y, at.z) is .Some(o) { for s in g.containers.open[o].shown() { slots.push(s) } } }
+        g.players[i].out.inventory(g.players[i].window.to_u32(), slots, g.items)
+    }
+}
+/// Something has changed what is in a container.
+pub fn Game.contents_changed(mut g: Game, x: i32, y: i32, z: i32) { g.refresh_window(x, y, z, .None) }
+
+/// Tells a player how far a brewing stand is.
+priv fn Game.show_brewing(mut g: Game, i: u64) {
+    let .Some(c) = g.containers.find(g.players[i].window_x, g.players[i].window_y, g.players[i].window_z) else { return }
+    let window = g.players[i].window
+    g.players[i].out.container_data(window, 0, g.containers.open[c].cooked.to_i32())
+    g.players[i].out.container_data(window, 1, g.containers.open[c].burns.to_i32())
+    g.players[i].out.container_data(window, 2, 20)
+}
+/// Runs all brewing stands that are in memory.
+pub fn Game.brew_all(mut g: Game) {
+    for c in 0..g.containers.open.len() {
+        if g.containers.open[c].kind != .Brewing { continue }
+        g.brew(c)
+        if g.containers.open[c].users == 0 || g.ticks % 5 != 0 { continue }
+        for i in 0..g.players.len() { if g.players[i].looks_into(g.containers.open[c].x, g.containers.open[c].y, g.containers.open[c].z) { g.show_brewing(i) } }
+    }
+}

@@ -1,0 +1,163 @@
+/// How items and orbs move, meet and find their way to players.
+namespace redback
+
+/// Ticks until things that lie around vanish.
+priv const THING_TICKS: u64 = 6000
+/// The square of the distance from which orbs fly to players.
+priv const ORB_REACH: f32 = 64.0
+
+pub fn Game.move_things(mut g: Game) {
+    let t: u64 = 0
+    while t < g.things.len() { if g.move_thing(t) { t += 1 } }
+}
+
+/// Moves something that lies around. Returns false when it is gone, so that another one has taken its
+/// index.
+priv fn Game.move_thing(mut g: Game, t: u64) -> bool {
+    let kind = g.things[t].kind
+    let age = g.ticks - g.things[t].since
+    if kind == .Bolt {
+        if age < g.things[t].stack.count.to_u64() { return true }
+        g.remove_thing(t)
+        return false
+    }
+    if kind == .Orb && !g.attract(t) { return false }
+    if age > THING_TICKS || realm.lost(block_of(g.things[t].y)) {
+        g.remove_thing(t)
+        return false
+    }
+    if kind == .Item && (g.ticks + t) % 4 == 0 && g.ticks >= g.things[t].free_at && !g.offer_thing(t) { return false }
+    let (x, y, z) = (block_of(g.things[t].x), block_of(g.things[t].y), block_of(g.things[t].z))
+    if g.things[t].resting && (g.ticks + t) % 16 != 0 { return true }
+    if g.world.loaded(realm.column(x, y), z >> 4).is_none() { return true }
+    let here = g.world.peek(x, y, z)
+    if kind == .Item && is_portal(here) && g.carry_thing(t) { return false }
+    if g.world.blocks.of(here).lava {
+        g.remove_thing(t)
+        return false
+    }
+    if kind == .Item && g.gadgets.kind(here) == .Plate { g.tread(x, y, z) }
+    if g.things[t].resting {
+        let below = g.world.peek(x, block_of(g.things[t].y - 0.0625), z)
+        if !g.world.blocks.of(below).solid && !g.world.blocks.of(here).solid { g.things[t].resting = false }
+        return true
+    }
+    g.fall(t, x, y, z, g.world.blocks.of(here).water)
+    let (nx, ny, nz) = (block_of(g.things[t].x), block_of(g.things[t].y), block_of(g.things[t].z))
+    if nx >> 4 != x >> 4 || nz >> 4 != z >> 4 { g.thing_crossed(t, realm.column(x, y), z >> 4) }
+    let b = Buf.new()
+    b.move_actor(g.things[t].id, g.things[t].x, g.things[t].y + 0.125, g.things[t].z, g.things[t].resting)
+    g.show_at(nx, ny, nz, .None, b)
+    !(kind == .Item && g.things[t].resting && g.merge_thing(t))
+}
+
+/// Moves a thing for one tick, until it comes to rest.
+priv fn Game.fall(mut g: Game, t: u64, x: i32, y: i32, z: i32, water: bool) {
+    let vy = g.things[t].vy
+    vy = std.num.max(if !water { vy - 0.0390625 } else if vy < 0.0625 { vy + 0.015625 } else { 0.0625 }, -0.9375)
+    if g.world.blocks.of(g.world.peek(block_of(g.things[t].x + g.things[t].vx), y, z)).solid { g.things[t].vx = 0.0 }
+    if g.world.blocks.of(g.world.peek(x, y, block_of(g.things[t].z + g.things[t].vz))).solid { g.things[t].vz = 0.0 }
+    g.things[t].x += g.things[t].vx
+    g.things[t].z += g.things[t].vz
+    let to = block_of(g.things[t].y + vy)
+    if g.world.blocks.of(g.world.peek(block_of(g.things[t].x), to, block_of(g.things[t].z))).solid {
+        if vy < 0.0 {
+            g.things[t].y = (to + 1).to_f32()
+            g.things[t].resting = true
+            g.things[t].vx = 0.0
+            g.things[t].vz = 0.0
+        }
+        vy = 0.0
+    } else { g.things[t].y += vy }
+    g.things[t].vy = vy
+    g.things[t].vx *= 0.96875
+    g.things[t].vz *= 0.96875
+}
+
+/// Whether a player can take things.
+pub fn Player.takes(p: Player) -> bool { p.stage == .Playing && !p.dead && p.mode != .Spectator }
+
+/// Shows that a player takes a thing.
+pub fn Game.show_taken(mut g: Game, i: u64, id: i64) {
+    g.players[i].out.take_item(id, SELF)
+    let b = Buf.new()
+    b.take_item(id, entity_of(i))
+    g.show(i, b)
+}
+
+/// Lets experience fly to the nearest player and be taken. Returns false when it is gone.
+priv fn Game.attract(mut g: Game, t: u64) -> bool {
+    let (x, y, z) = (g.things[t].x, g.things[t].y, g.things[t].z)
+    let best: Option<u64> = .None
+    let least = ORB_REACH
+    for i in 0..g.players.len() {
+        let p = g.players[i]
+        if !p.takes() { continue }
+        let d = square(p.x - x, p.y - 0.75 - y, p.z - z)
+        if d < least {
+            least = d
+            best = .Some(i)
+        }
+    }
+    let .Some(i) = best else { return true }
+    if g.ticks < g.things[t].free_at { return true }
+    if least >= 1.5 {
+        let far = least.sqrt()
+        let pull = (1.0 - far / 8.0) * (1.0 - far / 8.0) * 0.1 / far
+        g.things[t].resting = false
+        g.things[t].vx += (g.players[i].x - x) * pull
+        g.things[t].vy += (g.players[i].y - 0.75 - y) * pull + 0.0234375
+        g.things[t].vz += (g.players[i].z - z) * pull
+        return true
+    }
+    // One orb at a time, as fast as they can be heard.
+    if g.ticks - g.players[i].learned < 2 { return true }
+    let before = g.players[i].level()
+    g.players[i].learned = g.ticks
+    let points = g.players[i].items.mend(g.things[t].stack.count.to_i32(), mut g.players[i].out, g.items)
+    g.players[i].learn(points)
+    g.show_taken(i, g.things[t].id)
+    g.players[i].out.level_event(ORB_TAKEN, x, y, z, 0)
+    if g.players[i].level() / 5 > before / 5 { g.sound("levelup", x, y, z, .None, .None) }
+    g.remove_thing(t)
+    false
+}
+
+/// Puts an item that has come to rest onto an equal one next to it. Returns whether it did.
+priv fn Game.merge_thing(mut g: Game, t: u64) -> bool {
+    let d = g.things[t].stack
+    for o in 0..g.things.len() {
+        let e = g.things[o]
+        if o == t || e.kind != .Item || !e.stack.like(d) || !e.resting { continue }
+        let count = e.stack.count + d.count
+        if square(e.x - g.things[t].x, e.y - g.things[t].y, e.z - g.things[t].z) > 1.0 || count > g.items.of(d.item).max_stack { continue }
+        // Clients only learn a new count from a new entity.
+        let (x, y, z) = (e.x, e.y, e.z)
+        g.remove_thing(std.num.max(o, t))
+        g.remove_thing(std.num.min(o, t))
+        g.cast(d.with(count), x, y, z, 0.0, 0.0, 0.0, 10)
+        g.things[g.things.len() - 1].resting = true
+        return true
+    }
+    false
+}
+
+/// Gives a thing to a player who is close enough. Returns false when it is gone.
+priv fn Game.offer_thing(mut g: Game, t: u64) -> bool {
+    let (x, y, z) = (g.things[t].x, g.things[t].y, g.things[t].z)
+    let d = g.things[t].stack
+    for i in 0..g.players.len() {
+        let p = g.players[i]
+        let dy = y - p.feet()
+        if !p.takes() || square(p.x - x, 0.0, p.z - z) > 2.0 || dy < -0.75 || dy > 2.25 { continue }
+        let held = p.items.held_stack().item
+        let left = g.players[i].items.add(d, mut g.players[i].out, g.items)
+        if left == d.count { continue }
+        g.show_taken(i, g.things[t].id)
+        if g.players[i].items.held_stack().item != held { g.show_held(i) }
+        g.remove_thing(t)
+        if left > 0 { g.cast(d.with(left), x, y, z, 0.0, 0.0, 0.0, 20) }
+        return false
+    }
+    true
+}

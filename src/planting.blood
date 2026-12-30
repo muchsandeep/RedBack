@@ -1,0 +1,96 @@
+/// Trees that grow from saplings, and huge mushrooms.
+namespace redback
+
+/// What growing trees needs from the generator of the land.
+pub linear struct Nursery { traits: std.sync.Shared<Traits>, kit: std.sync.Shared<Kit> }
+
+pub fn Terrain.nursery(t: Terrain) -> Nursery { Nursery { traits: t.traits.share(), kit: t.kit.share() } }
+pub fn Nursery.free(move n: Nursery) {
+    let Nursery { traits, kit } = move n
+    std.sync.Shared.release(move traits)
+    std.sync.Shared.release(move kit)
+}
+
+/// Makes a sapling older, or a tree of an old one.
+pub fn Game.ripen(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let nature = g.world.life.of(block)
+    if nature.param & 1 == 0 {
+        g.change_block(x, y, z, nature.next)
+        return
+    }
+    let species = nature.param >> 1
+    let square = g.square(x, y, z, species)
+    let kind: Tree = match (species, square.is_some()) {
+        (1, _) => if g.random.one_in(10) { .BigOak } else { .Oak },
+        (2, true) => if g.random.one_in(2) { .HugeSpruce } else { .HugePine },
+        (2, false) => .Spruce,
+        (3, _) => .Birch,
+        (4, true) => .HugeJungle,
+        (4, false) => .Jungle,
+        (5, _) => .Acacia,
+        (6, true) => .DarkOak,
+        (7, _) => .Cherry,
+        (8, true) => .PaleOak,
+        _ => { return },
+    }
+    let (cx, cz) = square ?? (x, z)
+    let _ = g.plant(kind, cx, y, cz, square.is_some())
+}
+
+/// Four saplings of a kind in a square become a big tree. Returns the corner of a square with the
+/// one at a place.
+priv fn Game.square(mut g: Game, x: i32, y: i32, z: i32, species: u8) -> Option<(i32, i32)> {
+    for corner in 0i32..4 {
+        let (cx, cz) = (x - (corner >> 1), z - (corner & 1))
+        let all = true
+        for i in 0i32..4 {
+            let n = g.world.life.of(g.world.peek(cx + (i & 1), y, cz + (i >> 1)))
+            if n.growth != .Sapling || n.param >> 1 != species { all = false }
+        }
+        if all { return .Some((cx, cz)) }
+    }
+    .None
+}
+
+pub fn Game.grow_mushroom(mut g: Game, x: i32, y: i32, z: i32, red: bool) {
+    let _ = g.plant(if red { .RedMushroom } else { .BrownMushroom }, x, y, z, false)
+}
+
+/// Sections that a tree can reach into, from below the roots to above the highest crown.
+priv const TALL: i32 = 4
+
+/// Grows a tree if there is room for it. The shapes are those of the land, which are made for one
+/// chunk at a time, so a copy of each chunk around it is grown and compared.
+pub fn Game.plant(mut g: Game, kind: Tree, x: i32, y: i32, z: i32, wide: bool) -> bool {
+    let width: i32 = if wide { 2 } else { 1 }
+    if !realm.inside(y + 24) || !is_soil(g.world.peek(x, y - 1, z)) { return false }
+    // Nothing solid may be where the lower part of the trunk goes.
+    for h in 1i32..6 { for i in 0..width * width {
+        let b = g.world.peek(x + i % width, y + h, z + i / width)
+        if g.world.blocks.of(b).solid && g.world.life.of(b).growth != .Leaves { return false }
+    } }
+    for i in 0..width * width { g.world.set(x + i % width, y, z + i / width, AIR) }
+    let base = realm.base(realm.of(y))
+    let seed = g.random.next()
+    let low = y - base - BOTTOM - 8 >> 4
+    let (first, end) = (std.num.max(low, 0), std.num.min(low + TALL, SECTIONS.to_i32()))
+    for n in 0i32..9 {
+        let (cx, cz) = ((x >> 4) + n / 3 - 1, (z >> 4) + n % 3 - 1)
+        if g.world.loaded(realm.column(cx * 16, y), cz).is_none() { continue }
+        let before = Vec.filled((256 * HEIGHT).to_u64(), AIR)
+        for s in first..end { for k in 0i32..4096 {
+            let (bx, by, bz) = (cx * 16 + (k >> 8), BOTTOM + s * 16 + (k & 15), cz * 16 + (k >> 4 & 15))
+            before[land_index(bx, by, bz)] = g.world.block(bx, base + by, bz)
+        } }
+        let p = Plot.copied(seed, cx, cz, before.clone(), g.nursery.traits.share(), g.nursery.kit.share())
+        let r = Random.new(seed)
+        p.tree(mut r, kind, x, y - base, z)
+        let after = p.grown()
+        for s in first..end { for k in 0i32..4096 {
+            let (bx, by, bz) = (cx * 16 + (k >> 8), BOTTOM + s * 16 + (k & 15), cz * 16 + (k >> 4 & 15))
+            let now = after[land_index(bx, by, bz)]
+            if now != before[land_index(bx, by, bz)] { g.change_block(bx, base + by, bz, now) }
+        } }
+    }
+    true
+}

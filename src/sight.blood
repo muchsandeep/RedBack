@@ -1,0 +1,278 @@
+/// Who sees what: players, chunks and everything in them.
+namespace redback
+
+/// Chunks sent to a player per tick, as long as less than this many bytes are on their way.
+priv const CHUNKS_PER_TICK: u64 = 8
+priv const CHUNK_BACKLOG: u64 = 131072
+/// Sections a client may request per chunk it got, and per tick on top. A chunk has 24.
+priv const REQUESTS_PER_CHUNK: i32 = 48
+priv const REQUESTS_PER_TICK: i32 = 24
+priv const MAX_REQUESTS: i32 = 65536
+/// Chunks looked at per tick for one player, to order those ahead that are not ready.
+priv const LOOKAHEAD: u64 = 64
+/// The largest view.
+priv const FARTHEST: i32 = 16
+
+/// Whether a chunk at this offset is in view. Distances are rounded, as in Dragonfly. Chunks of other
+/// realms are far away, too far for the squares.
+pub fn in_view(dx: i32, dz: i32, radius: i32) -> bool { dx < 64 && dx > -64 && dz < 64 && dz > -64 && dx * dx + dz * dz <= radius * radius + radius }
+/// The x of the chunk around a position, see `realm`.
+pub fn column_of(x: f32, y: f32) -> i32 { realm.column(block_of(x), block_of(y)) }
+
+/// The offsets of all chunks in the largest view from the nearest to the farthest, and how many of
+/// them are within each radius.
+priv fn make_spiral() -> (Vec<(i32, i32)>, Vec<u64>) {
+    let spiral: Vec<(i32, i32)> = []
+    let ends: Vec<u64> = []
+    let radius: i32 = 0
+    for d in 0..FARTHEST * FARTHEST + FARTHEST + 1 {
+        for x in -FARTHEST..FARTHEST + 1 { for z in -FARTHEST..FARTHEST + 1 { if x * x + z * z == d { spiral.push((x, z)) } } }
+        if d == radius * radius + radius {
+            ends.push(spiral.len())
+            radius += 1
+        }
+    }
+    (move spiral, move ends)
+}
+
+// Players.
+
+priv fn Player.look(p: Player, id: i64) -> Look {
+    Look { id, uuid: p.uuid, name: p.name.clone(), x: p.x, y: p.y, z: p.z, pitch: p.pitch, yaw: p.yaw, head: p.head, item: p.items.held_stack(), mode: p.mode, flags: p.flags, seat: p.seat }
+}
+
+/// Shows or hides player `j` for player `i` depending on their distance.
+priv fn Game.update_pair(mut g: Game, i: u64, j: u64) {
+    let near = in_view(g.players[i].chunk_x - g.players[j].chunk_x, g.players[i].chunk_z - g.players[j].chunk_z, g.players[i].radius)
+    if near == g.players[i].seen[j] { return }
+    g.players[i].seen[j] = near
+    if !near {
+        g.players[i].out.remove_actor(entity_of(j))
+        return
+    }
+    let look = g.players[j].look(entity_of(j))
+    g.players[i].out.add_player(look, g.items)
+    g.show_seat(i, j)
+    if g.players[j].items.defence(g.items) > 0 {
+        let worn = g.players[j].items.armour().to_vec()
+        g.players[i].out.armour(entity_of(j), worn, g.items)
+    }
+}
+
+pub fn Game.update_visibility(mut g: Game, i: u64) {
+    for j in 0..g.players.len() {
+        if j == i || g.players[j].stage != .Playing { continue }
+        g.update_pair(i, j)
+        g.update_pair(j, i)
+    }
+}
+
+/// Sends packets to every player who sees player `i`, but not to `i`.
+pub fn Game.show(mut g: Game, i: u64, packets: Buf) {
+    for j in 0..g.players.len() { if j != i && g.players[j].stage == .Playing && g.players[j].seen[i] { g.players[j].out.raw(packets.bytes) } }
+}
+/// Shows other players what player `i` holds.
+pub fn Game.show_held(mut g: Game, i: u64) {
+    let b = Buf.new()
+    b.held_item(entity_of(i), g.players[i].items.held_stack(), g.players[i].items.held.to_u8(), g.items)
+    g.show(i, b)
+}
+/// Shows other players what player `i` wears.
+pub fn Game.show_armour(mut g: Game, i: u64) {
+    let b = Buf.new()
+    b.armour(entity_of(i), g.players[i].items.armour(), g.items)
+    g.show(i, b)
+}
+/// Shows other players how player `i` stands.
+pub fn Game.show_flags(mut g: Game, i: u64) {
+    let b = Buf.new()
+    b.player_seat(entity_of(i), g.players[i].flags, FULL_AIR, g.players[i].seat)
+    g.show(i, b)
+}
+
+// Places.
+
+/// Whether player `i` has the chunk in view.
+pub fn Game.sees(g: Game, i: u64, x: i32, z: i32) -> bool {
+    let p = g.players[i]
+    (p.stage == .Loading || p.stage == .Playing) && p.radius > 0 && in_view(x - p.chunk_x, z - p.chunk_z, p.radius)
+}
+/// Whether player `i` may have the chunk, with some room for requests that crossed a move.
+pub fn Game.may_see(g: Game, i: u64, x: i32, z: i32) -> bool { in_view(x - g.players[i].chunk_x, z - g.players[i].chunk_z, g.players[i].radius + 2) }
+
+/// Shows packets about a block to everybody who sees it, but not to `except`.
+pub fn Game.show_at(mut g: Game, x: i32, y: i32, z: i32, except: Option<u64>, packets: Buf) { g.show_chunk(realm.column(x, y), z >> 4, except, packets) }
+
+/// Plays a sound for everybody near but `except`. `block` is the block it comes from.
+pub fn Game.sound(mut g: Game, name: str, x: f32, y: f32, z: f32, block: Option<u16>, except: Option<u64>) {
+    let b = Buf.new()
+    b.sound(name, x, y, z, block)
+    g.show_at(block_of(x), block_of(y), block_of(z), except, b)
+}
+/// Plays a sound in the middle of a block for everybody near.
+pub fn Game.sound_at(mut g: Game, name: str, x: i32, y: i32, z: i32) { g.sound(name, x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, .None, .None) }
+
+// Things and creatures.
+
+pub fn Game.show_thing(mut g: Game, i: u64, t: u64) { g.things[t].write(mut g.players[i].out, g.items) }
+priv fn Game.show_mob(mut g: Game, i: u64, m: u64) {
+    g.players[i].out.add_actor(g.mobs[m].actor(g.world.life.creatures[g.mobs[m].kind.to_u64()].name, g.items))
+    if g.mobs[m].item.item != 0 { g.players[i].out.held_item(g.mobs[m].id, g.mobs[m].item, 0, g.items) }
+}
+
+/// Shows a player everything that is in view.
+pub fn Game.show_surroundings(mut g: Game, i: u64) {
+    for t in 0..g.things.len() { if g.sees(i, column_of(g.things[t].x, g.things[t].y), block_of(g.things[t].z) >> 4) { g.show_thing(i, t) } }
+    for m in 0..g.mobs.len() { if g.sees(i, g.mobs[m].chunk_x, g.mobs[m].chunk_z) { g.show_mob(i, m) } }
+    for r in 0..g.rides.len() { if g.sees(i, g.rides[r].chunk_x, g.rides[r].chunk_z) { g.show_ride(i, r) } }
+}
+
+/// Shows or hides thing `t` after it moved from another chunk.
+pub fn Game.thing_crossed(mut g: Game, t: u64, old_x: i32, old_z: i32) {
+    let x = column_of(g.things[t].x, g.things[t].y)
+    let z = block_of(g.things[t].z) >> 4
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing { continue }
+        let before = g.sees(i, old_x, old_z)
+        let now = g.sees(i, x, z)
+        if now && !before { g.show_thing(i, t) }
+        if before && !now { g.players[i].out.remove_actor(g.things[t].id) }
+    }
+}
+
+/// Sends packets to every player who sees a creature.
+pub fn Game.show_from_mob(mut g: Game, m: u64, packets: Buf) { g.show_chunk(g.mobs[m].chunk_x, g.mobs[m].chunk_z, .None, packets) }
+
+/// Adds a creature and shows it to everybody near.
+pub fn Game.add_mob(mut g: Game, move mob: Mob) -> u64 {
+    mob.chunk_x = column_of(mob.x, mob.y)
+    mob.chunk_z = block_of(mob.z) >> 4
+    g.mobs.push(move mob)
+    let m = g.mobs.len() - 1
+    for i in 0..g.players.len() { if g.players[i].stage == .Playing && g.sees(i, g.mobs[m].chunk_x, g.mobs[m].chunk_z) { g.show_mob(i, m) } }
+    m
+}
+/// Removes a creature. The last one takes its index.
+pub fn Game.remove_mob(mut g: Game, m: u64) {
+    let b = Buf.new()
+    b.remove_actor(g.mobs[m].id)
+    g.show_from_mob(m, b)
+    let _ = try g.mobs.swap_remove(m)
+}
+/// Shows or hides a creature after it may have come to another chunk.
+pub fn Game.follow_mob(mut g: Game, m: u64) {
+    let x = column_of(g.mobs[m].x, g.mobs[m].y)
+    let z = block_of(g.mobs[m].z) >> 4
+    let old_x = g.mobs[m].chunk_x
+    let old_z = g.mobs[m].chunk_z
+    if x == old_x && z == old_z { return }
+    g.mobs[m].chunk_x = x
+    g.mobs[m].chunk_z = z
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing { continue }
+        let before = g.sees(i, old_x, old_z)
+        let now = g.sees(i, x, z)
+        if now && !before { g.show_mob(i, m) }
+        if before && !now { g.players[i].out.remove_actor(g.mobs[m].id) }
+    }
+}
+pub fn Game.mob_with(g: Game, id: i64) -> Option<u64> { g.mobs.find_index { m => m.id == id } }
+
+// Moving around.
+
+/// Moves a player on the server and the client. Coordinates are those of the eyes.
+pub fn Game.teleport(mut g: Game, i: u64, x: f32, y: f32, z: f32) {
+    let to = realm.of(block_of(y))
+    let other = to != g.players[i].realm()
+    g.get_off(i)
+    g.catch_up(i)
+    if other { g.close_window(i, true) }
+    g.players[i].x = x
+    g.players[i].y = y
+    g.players[i].z = z
+    if other {
+        g.players[i].screen += 1
+        g.players[i].arrival = g.ticks
+        g.players[i].inventory_open = false
+        g.players[i].out.change_realm(to, x, y, z, g.players[i].screen)
+        if g.world.level.rain { g.players[i].out.weather(false, true) }
+        if g.world.level.thunder { g.players[i].out.weather(true, true) }
+    }
+    g.players[i].teleporting = true
+    g.players[i].moved = true
+    g.players[i].jumped = true
+    g.players[i].fall_from = y
+    g.players[i].send_place(g.ticks)
+    g.recenter(i, false)
+}
+/// Tells a client where its player is.
+pub fn Player.send_place(mut p: Player, now: u64) {
+    p.teleported = now
+    p.out.move_player(SELF, p.x, p.y, p.z, p.pitch, p.yaw, p.head, true, false)
+}
+
+/// Follows a player into another chunk. `always` also applies when the chunk is the same.
+pub fn Game.recenter(mut g: Game, i: u64, always: bool) {
+    let x = column_of(g.players[i].x, g.players[i].y)
+    let z = block_of(g.players[i].z) >> 4
+    let old_x = g.players[i].chunk_x
+    let old_z = g.players[i].chunk_z
+    if !always && x == old_x && z == old_z { return }
+    g.catch_up(i)
+    g.players[i].chunk_x = x
+    g.players[i].chunk_z = z
+    g.players[i].cursor = 0
+    let r = g.players[i].radius
+    g.players[i].out.chunk_publisher(block_of(g.players[i].x), block_of(g.players[i].y), block_of(g.players[i].z), r)
+    // The client drops what is out of range, so forget those chunks as well.
+    g.players[i].forget_chunks()
+    if g.players[i].stage != .Playing { return }
+    g.update_visibility(i)
+    for t in 0..g.things.len() {
+        let tx = column_of(g.things[t].x, g.things[t].y)
+        let tz = block_of(g.things[t].z) >> 4
+        let before = in_view(tx - old_x, tz - old_z, r)
+        let now = in_view(tx - x, tz - z, r)
+        if now && !before { g.show_thing(i, t) }
+        if before && !now { g.players[i].out.remove_actor(g.things[t].id) }
+    }
+    for m in 0..g.mobs.len() {
+        let before = in_view(g.mobs[m].chunk_x - old_x, g.mobs[m].chunk_z - old_z, r)
+        let now = in_view(g.mobs[m].chunk_x - x, g.mobs[m].chunk_z - z, r)
+        if now && !before { g.show_mob(i, m) }
+        if before && !now { g.players[i].out.remove_actor(g.mobs[m].id) }
+    }
+    for n in 0..g.rides.len() {
+        let before = in_view(g.rides[n].chunk_x - old_x, g.rides[n].chunk_z - old_z, r)
+        let now = in_view(g.rides[n].chunk_x - x, g.rides[n].chunk_z - z, r)
+        if now && !before { g.show_ride(i, n) }
+        if before && !now { g.players[i].out.remove_actor(g.rides[n].id) }
+    }
+}
+
+/// Sends the nearest chunks the player does not have yet and orders those that are not ready.
+pub fn Game.stream(mut g: Game, i: u64) {
+    if g.players[i].requests < MAX_REQUESTS { g.players[i].requests += REQUESTS_PER_TICK }
+    // Until the client says how far it can see, nobody knows which chunks are around it.
+    if g.players[i].radius == 0 || g.net.peers[i].assoc.backlog > CHUNK_BACKLOG { return }
+    let end = g.spiral_ends[g.players[i].radius.to_u64()]
+    let sent: u64 = 0
+    let looked: u64 = 0
+    let k = g.players[i].cursor
+    while k < end && sent < CHUNKS_PER_TICK && looked < LOOKAHEAD {
+        let x = g.players[i].chunk_x + g.spiral[k].0
+        let z = g.players[i].chunk_z + g.spiral[k].1
+        if !g.players[i].has_chunk(x, z) {
+            looked += 1
+            if g.world.loaded(x, z).is_some() {
+                let c = g.world.packed(x, z)
+                g.players[i].out.level_chunk(x, z, c.filled(realm.first_section(realm.of_chunk(x))), c.biomes)
+                g.players[i].note_chunk(x, z)
+                g.players[i].requests += REQUESTS_PER_CHUNK
+                sent += 1
+            } else if !g.world.want(x, z) { return }
+        }
+        if k == g.players[i].cursor && g.players[i].has_chunk(x, z) { g.players[i].cursor += 1 }
+        k += 1
+    }
+}

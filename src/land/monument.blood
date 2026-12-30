@@ -1,0 +1,446 @@
+/// Ocean monuments: a temple of prismarine on the sea floor, full of water, with a maze of rooms
+/// around a core of gold.
+namespace redback
+
+@derive(Copy, std.Eq) pub enum Sea { House, Cell, Core, Wing, Penthouse }
+
+/// The height of its floor, and of the sea above that.
+priv const SEA_FLOOR: i32 = 39
+priv const SEA_ABOVE: i32 = 25
+
+// The rooms: 5 across, 4 deep, two floors, and six on a third floor.
+priv const ACROSS: i32 = 5
+priv const DEEP: i32 = 4
+// Ways out of a room, which are bits.
+priv const WAY_UP: i32 = 1
+priv const WAY_DOWN: i32 = 2
+priv const WAY_FRONT: i32 = 4
+priv const WAY_BACK: i32 = 8
+priv const WAY_LEFT: i32 = 16
+priv const WAY_RIGHT: i32 = 32
+priv const WAYS: [i32; 6] = [WAY_UP, WAY_DOWN, WAY_FRONT, WAY_BACK, WAY_LEFT, WAY_RIGHT]
+
+priv fn cell_number(x: i32, y: i32, z: i32) -> Option<u64> {
+    let there = x >= 0 && x < ACROSS && z >= 0 && if y == 2 { z <= 1 && x >= 1 && x <= 3 } else { y >= 0 && y < 2 && z < DEEP }
+    if there { .Some(((y * DEEP + z) * ACROSS + x).to_u64()) } else { .None }
+}
+priv fn cell_place(i: u64) -> (i32, i32, i32) {
+    let n = i.to_i32()
+    (n % ACROSS, n / ACROSS / DEEP, n / ACROSS % DEEP)
+}
+
+/// The number of the room on a side of another.
+priv fn cell_beyond(i: u64, way: i32) -> Option<u64> {
+    let (x, y, z) = cell_place(i)
+    match way {
+        WAY_UP => cell_number(x, y + 1, z),
+        WAY_DOWN => cell_number(x, y - 1, z),
+        WAY_FRONT => cell_number(x, y, z - 1),
+        WAY_BACK => cell_number(x, y, z + 1),
+        WAY_LEFT => cell_number(x - 1, y, z),
+        _ => cell_number(x + 1, y, z),
+    }
+}
+priv fn way_back(way: i32) -> i32 { if way == WAY_UP || way == WAY_FRONT || way == WAY_LEFT { way * 2 } else { way / 2 } }
+
+/// Whether the core takes a room. It takes two in every direction.
+priv fn in_core(i: u64) -> bool {
+    let (x, y, z) = cell_place(i)
+    y < 2 && (x == 2 || x == 3) && (z == 1 || z == 2)
+}
+
+/// Whether every room can be reached from the entrance.
+priv fn all_connected(ways: [i32]) -> bool {
+    let seen: [bool; 60] = [false; 60]
+    let list: Vec<u64> = [2]
+    seen[2] = true
+    let at = 0u64
+    while at < list.len() {
+        let i = list[at]
+        at += 1
+        for way in WAYS {
+            if ways[i] & way != 0 && cell_beyond(i, way) is .Some(j) && !seen[j] {
+                seen[j] = true
+                list.push(j)
+            }
+        }
+    }
+    list.len() == 46
+}
+
+/// Adds a piece whose place is given in the coordinates of the whole monument.
+priv fn Plan.chamber(mut out: Plan, kind: Sea, x: i32, y: i32, z: i32, size: (i32, i32, i32), more: i32, value: u32) {
+    let house = out.pieces[0]
+    let (w, h, l) = size
+    let (ax, bx) = (house.x_of(x, z), house.x_of(x + w - 1, z + l - 1))
+    let (az, bz) = (house.z_of(x, z), house.z_of(x + w - 1, z + l - 1))
+    out.pieces.push(Piece {
+        part: .Sea(kind), front: house.front, more, value,
+        at: Extent {
+            x0: std.num.min(ax, bx), y0: house.at.y0 + y, z0: std.num.min(az, bz), x1: std.num.max(ax, bx), y1: house.at.y0 + y + h - 1, z1: std.num.max(az, bz),
+        },
+    })
+}
+
+pub fn monument(mut r: Java, cx: i32, cz: i32) -> Plan {
+    let out = Plan {}
+    let (x, z) = (cx * 16, cz * 16)
+    out.pieces.push(Piece {
+        part: .Sea(.House), front: r.side(), at: Extent { x0: x - 29, y0: SEA_FLOOR, z0: z - 29, x1: x + 28, y1: 61, z1: z + 28 },
+    })
+    // All rooms are open to all sides at first. Walls go up as long as every room can be reached.
+    let ways: [i32; 60] = [0; 60]
+    let order: Vec<u64> = []
+    for i in 0..60u64 {
+        let (cell_x, y, cell_z) = cell_place(i)
+        if cell_number(cell_x, y, cell_z) is .None { continue }
+        order.push(i)
+        for way in WAYS { if cell_beyond(i, way) is .Some(_) { ways[i] += way } }
+    }
+    let k = order.len() - 1
+    while k > 0 {
+        order.swap(k, r.below(k.to_i32() + 1).to_u64())
+        k -= 1
+    }
+    for i in order {
+        let closed = 0i32
+        for _ in 0..5 {
+            if closed >= 2 { break }
+            let way = WAYS[r.below(6).to_u64()]
+            if ways[i] & way == 0 { continue }
+            let .Some(j) = cell_beyond(i, way) else { continue }
+            if in_core(i) && in_core(j) { continue }
+            ways[i] -= way
+            ways[j] -= way_back(way)
+            if all_connected(ways[..]) {
+                closed += 1
+                continue
+            }
+            ways[i] += way
+            ways[j] += way_back(way)
+        }
+    }
+    for n in 0..order.len() {
+        let i = order[n]
+        if in_core(i) { continue }
+        let (cell_x, y, cell_z) = cell_place(i)
+        // One room has sponges on its ceiling, the others are of three kinds.
+        let what = if n == 0 || n == 1 && in_core(order[0]) { 3 } else { r.below(3).to_u32() }
+        out.chamber(.Cell, 9 + cell_x * 8, y * 4, 22 + cell_z * 8, (8, 5, 8), ways[i], what)
+        // The room behind the entrance.
+        if i == 2 { out.pieces[out.pieces.len() - 1].flags = 1 }
+    }
+    // The doors of the core lead to the rooms around it.
+    let open = 0i32
+    let doors = [(7u64, WAY_FRONT), (8, WAY_FRONT), (12, WAY_BACK), (13, WAY_BACK), (7, WAY_LEFT), (12, WAY_LEFT), (8, WAY_RIGHT), (13, WAY_RIGHT)]
+    let bit = 1i32
+    for (i, way) in doors {
+        if ways[i] & way != 0 { open += bit }
+        bit = bit * 2
+    }
+    out.chamber(.Core, 25, 0, 30, (16, 9, 16), open, 0)
+    out.chamber(.Wing, 1, 1, 1, (23, 8, 21), 0, 0)
+    out.chamber(.Wing, 34, 1, 1, (23, 8, 21), 0, 1)
+    out.chamber(.Penthouse, 22, 13, 22, (14, 5, 14), 0, 0)
+    out
+}
+
+priv fn Plot.sea_wing(mut p: Plot, q: Piece, right: bool) {
+    let x: i32 = if right { 33 } else { 0 }
+    p.box(q, x, 0, 0, x + 24, 0, 20, parts.PRISMARINE)
+    for j in 0i32..4 {
+        p.box(q, x + j, j + 1, j, x + j, j + 1, 20, parts.PRISMARINE_BRICKS)
+        p.box(q, x + j + 7, j + 5, j + 7, x + j + 7, j + 5, 20, parts.PRISMARINE_BRICKS)
+        p.box(q, x + 17 - j, j + 5, j + 7, x + 17 - j, j + 5, 20, parts.PRISMARINE_BRICKS)
+        p.box(q, x + 24 - j, j + 1, j, x + 24 - j, j + 1, 20, parts.PRISMARINE_BRICKS)
+        p.box(q, x + j + 1, j + 1, j, x + 23 - j, j + 1, j, parts.PRISMARINE_BRICKS)
+        p.box(q, x + j + 8, j + 5, j + 7, x + 16 - j, j + 5, j + 7, parts.PRISMARINE_BRICKS)
+    }
+    p.box(q, x + 4, 4, 4, x + 6, 4, 20, parts.PRISMARINE)
+    p.box(q, x + 7, 4, 4, x + 17, 4, 6, parts.PRISMARINE)
+    p.box(q, x + 18, 4, 4, x + 20, 4, 20, parts.PRISMARINE)
+    p.box(q, x + 11, 8, 11, x + 13, 8, 20, parts.PRISMARINE)
+    for i in 0i32..3 { p.set(q, parts.PRISMARINE_BRICKS, x + 12, 9, 12 + i * 3) }
+    let outer = x + (if right { 19 } else { 5 })
+    let inner = x + (if right { 5 } else { 19 })
+    for i in 0i32..6 { p.set(q, parts.PRISMARINE_BRICKS, outer, 5, 20 - i * 3) }
+    for i in 0i32..5 { p.set(q, parts.PRISMARINE_BRICKS, inner, 5, 19 - i * 3) }
+    for i in 0i32..4 {
+        p.set(q, parts.PRISMARINE_BRICKS, if right { x + 7 + i * 3 } else { x + 17 - i * 3 }, 5, 5)
+    }
+    p.set(q, parts.PRISMARINE_BRICKS, inner, 5, 5)
+    p.box(q, x + 11, 1, 12, x + 13, 7, 12, parts.PRISMARINE)
+    p.box(q, x + 12, 1, 11, x + 12, 7, 13, parts.PRISMARINE)
+}
+
+priv fn Plot.sea_entrance(mut p: Plot, q: Piece) {
+    for i in 0i32..4 {
+        let z = 5 + i * 4
+        p.box(q, 24, 2, z, 24, 4, z, parts.PRISMARINE_BRICKS)
+        p.box(q, 22, 4, z, 23, 4, z, parts.PRISMARINE_BRICKS)
+        p.set(q, parts.PRISMARINE_BRICKS, 25, 5, z)
+        p.set(q, parts.PRISMARINE_BRICKS, 26, 6, z)
+        p.set(q, parts.SEA_LANTERN, 26, 5, z)
+        p.box(q, 33, 2, z, 33, 4, z, parts.PRISMARINE_BRICKS)
+        p.box(q, 34, 4, z, 35, 4, z, parts.PRISMARINE_BRICKS)
+        p.set(q, parts.PRISMARINE_BRICKS, 32, 5, z)
+        p.set(q, parts.PRISMARINE_BRICKS, 31, 6, z)
+        p.set(q, parts.SEA_LANTERN, 31, 5, z)
+        p.box(q, 27, 6, z, 30, 6, z, parts.PRISMARINE)
+    }
+    // The front of the house, row by row.
+    let rows: [i32; 24] = [15, 0, 42, 23, 2, 25, 32, 2, 34, 22, 3, 26, 31, 3, 35, 21, 4, 36, 17, 5, 40, 16, 6, 41]
+    for i in 0..8u64 { p.box(q, rows[i * 3], rows[i * 3 + 1], 21, rows[i * 3 + 2], rows[i * 3 + 1], 21, parts.PRISMARINE) }
+    p.box(q, 15, 7, 21, 42, 9, 21, parts.PRISMARINE)
+    p.box(q, 16, 10, 21, 41, 10, 21, parts.PRISMARINE)
+    p.box(q, 17, 11, 21, 40, 11, 21, parts.PRISMARINE)
+    p.box(q, 21, 12, 21, 36, 12, 21, parts.PRISMARINE)
+    p.box(q, 26, 1, 21, 31, 3, 21, parts.WATER)
+    p.box(q, 28, 4, 20, 29, 4, 21, parts.PRISMARINE_BRICKS)
+    for i in 0i32..3 {
+        p.set(q, parts.PRISMARINE_BRICKS, 27 - i, 3 - i, 21)
+        p.set(q, parts.PRISMARINE_BRICKS, 30 + i, 3 - i, 21)
+    }
+    for i in 0i32..7 {
+        p.set(q, parts.DARK_PRISMARINE, 28 - i, 6 + i, 21)
+        p.set(q, parts.DARK_PRISMARINE, 29 + i, 6 + i, 21)
+    }
+    for i in 0i32..4 {
+        p.set(q, parts.DARK_PRISMARINE, 28 - i, 9 + i, 21)
+        p.set(q, parts.DARK_PRISMARINE, 29 + i, 9 + i, 21)
+    }
+    for i in 0i32..3 {
+        p.box(q, 22 - i * 2, 8, 21, 22 - i * 2, 9, 21, parts.DARK_PRISMARINE)
+        p.box(q, 35 + i * 2, 8, 21, 35 + i * 2, 9, 21, parts.DARK_PRISMARINE)
+    }
+}
+
+priv fn Plot.sea_roof(mut p: Plot, q: Piece) {
+    p.box(q, 21, 0, 22, 36, 0, 36, parts.PRISMARINE)
+    for i in 0i32..4 {
+        p.box(q, 21 + i, 13 + i, 21 + i, 36 - i, 13 + i, 21 + i, parts.PRISMARINE_BRICKS)
+        p.box(q, 21 + i, 13 + i, 36 - i, 36 - i, 13 + i, 36 - i, parts.PRISMARINE_BRICKS)
+        p.box(q, 21 + i, 13 + i, 22 + i, 21 + i, 13 + i, 35 - i, parts.PRISMARINE_BRICKS)
+        p.box(q, 36 - i, 13 + i, 22 + i, 36 - i, 13 + i, 35 - i, parts.PRISMARINE_BRICKS)
+        // The pillars of the crown.
+        let x: i32 = if i & 1 == 0 { 25 } else { 32 }
+        let z: i32 = if i < 2 { 25 } else { 32 }
+        let dx: i32 = if i & 1 == 0 { 1 } else { -1 }
+        let dz: i32 = if i < 2 { 1 } else { -1 }
+        p.box(q, x, 17, z, x, 19, z, parts.PRISMARINE_BRICKS)
+        p.set(q, parts.PRISMARINE_BRICKS, x + dx, 20, z + dz)
+        p.set(q, parts.PRISMARINE_BRICKS, x + dx * 2, 21, z + dz * 2)
+        p.set(q, parts.SEA_LANTERN, x + dx * 2, 20, z + dz * 2)
+    }
+    p.box(q, 25, 16, 25, 32, 16, 32, parts.PRISMARINE)
+    p.box(q, 28, 21, 27, 29, 21, 27, parts.PRISMARINE)
+    p.box(q, 27, 21, 28, 27, 21, 29, parts.PRISMARINE)
+    p.box(q, 28, 21, 30, 29, 21, 30, parts.PRISMARINE)
+    p.box(q, 30, 21, 28, 30, 21, 29, parts.PRISMARINE)
+}
+
+/// The three steps of the walls around the house. Both sides are mirror images.
+priv fn Plot.sea_walls(mut p: Plot, q: Piece) {
+    for k in 0i32..2 {
+        let far = k * 57
+        let s = 1 - k * 2
+        // The lowest one.
+        p.across(q, far, far + s * 6, 0, 21, 0, 57, parts.PRISMARINE)
+        p.across(q, far + s * 4, far + s * 6, 4, 21, 4, 53, parts.PRISMARINE)
+        for i in 0i32..4 { p.box(q, far + s * i, i + 1, 21, far + s * i, i + 1, 57 - i, parts.PRISMARINE_BRICKS) }
+        for i in 0i32..10 { p.set(q, parts.PRISMARINE_BRICKS, far + s * 5, 5, 23 + i * 3) }
+        p.set(q, parts.PRISMARINE_BRICKS, far + s * 5, 5, 52)
+        p.across(q, far + s * 4, far + s * 6, 1, 52, 3, 52, parts.PRISMARINE)
+        p.box(q, far + s * 5, 1, 51, far + s * 5, 3, 53, parts.PRISMARINE)
+        // The middle one.
+        p.across(q, far + s * 7, far + s * 13, 0, 21, 0, 50, parts.PRISMARINE)
+        p.across(q, far + s * 11, far + s * 13, 8, 21, 8, 53, parts.PRISMARINE)
+        for i in 0i32..4 { p.box(q, far + s * (i + 7), i + 5, 21, far + s * (i + 7), i + 5, 54, parts.PRISMARINE_BRICKS) }
+        for i in 0i32..9 { p.set(q, parts.PRISMARINE_BRICKS, far + s * 12, 9, 21 + i * 3) }
+        // The highest one.
+        p.across(q, far + s * 14, far + s * 20, 0, 21, 0, 43, parts.PRISMARINE)
+        p.across(q, far + s * 18, far + s * 20, 12, 22, 12, 39, parts.PRISMARINE)
+        p.across(q, far + s * 18, far + s * 20, 12, 21, 12, 21, parts.PRISMARINE_BRICKS)
+        for i in 0i32..4 { p.box(q, far + s * (i + 14), i + 9, 21, far + s * (i + 14), i + 9, 43 - i, parts.PRISMARINE_BRICKS) }
+        for i in 0i32..6 { p.set(q, parts.PRISMARINE_BRICKS, far + s * 19, 13, 23 + i * 3) }
+    }
+    p.box(q, 7, 0, 51, 50, 0, 57, parts.PRISMARINE)
+    p.box(q, 7, 4, 51, 50, 4, 53, parts.PRISMARINE)
+    p.box(q, 14, 0, 44, 43, 0, 50, parts.PRISMARINE)
+    p.box(q, 21, 0, 37, 36, 0, 43, parts.PRISMARINE)
+    p.box(q, 21, 12, 37, 36, 12, 39, parts.PRISMARINE)
+    for i in 0i32..4 {
+        p.box(q, i + 1, i + 1, 57 - i, 56 - i, i + 1, 57 - i, parts.PRISMARINE_BRICKS)
+        p.box(q, 15 + i, i + 9, 43 - i, 42 - i, i + 9, 43 - i, parts.PRISMARINE_BRICKS)
+        if i < 3 { p.box(q, 8 + i, 5 + i, 54, 49 - i, 5 + i, 54, parts.PRISMARINE) }
+    }
+    for i in 0i32..14 { p.set(q, parts.PRISMARINE_BRICKS, 8 + i * 3, 5, 52) }
+    p.box(q, 11, 8, 54, 46, 8, 54, parts.PRISMARINE_BRICKS)
+    p.box(q, 14, 8, 44, 43, 8, 53, parts.PRISMARINE)
+    for i in 0i32..12 {
+        let x = 12 + i * 3
+        p.set(q, parts.PRISMARINE_BRICKS, x, 9, 45)
+        p.set(q, parts.PRISMARINE_BRICKS, x, 9, 52)
+        if x != 12 && x != 18 && x != 24 && x != 33 && x != 39 && x != 45 { continue }
+        // Arches over the back.
+        for k in 0i32..2 {
+            let z: i32 = if k == 0 { 45 } else { 52 }
+            let s = 1 - k * 2
+            p.set(q, parts.PRISMARINE_BRICKS, x, 9, z + s * 2)
+            p.box(q, x, 10, if k == 0 { 45 } else { 51 }, x, 10, if k == 0 { 46 } else { 52 }, parts.PRISMARINE_BRICKS)
+            p.set(q, parts.PRISMARINE_BRICKS, x, 11, z + s * 2)
+            p.set(q, parts.PRISMARINE_BRICKS, x, 12, z + s * 3)
+        }
+    }
+    for i in 0i32..6 { p.set(q, parts.PRISMARINE_BRICKS, 21 + i * 3, 13, 38) }
+}
+/// Fills between two columns of blocks, whichever comes first.
+priv fn Plot.across(mut p: Plot, q: Piece, a: i32, b: i32, y0: i32, z0: i32, y1: i32, z1: i32, s: u16) {
+    if a < b { p.box(q, a, y0, z0, b, y1, z1, s) } else { p.box(q, b, y0, z0, a, y1, z1, s) }
+}
+
+priv fn Plot.sea_house(mut p: Plot, q: Piece) {
+    // Water first. It reaches a little further out at the top, so the monument is not in a pit.
+    for z in -5i32..63 { for x in -5i32..63 {
+        let bx = q.x_of(x, z)
+        let bz = q.z_of(x, z)
+        if !p.inside(bx, bz) { continue }
+        let out: i32 = 0
+        let edge: [i32; 4] = [-x, x - 57, -z, z - 57]
+        for far in edge { out = std.num.max(out, far) }
+        let low: i32 = if out == 0 { 0 } else { out * 2 - 2 }
+        for y in low..SEA_ABOVE {
+            if !p.water(p.get(bx, SEA_FLOOR + y, bz)) && p.get(bx, SEA_FLOOR + y, bz) != BLOCK_ICE { p.put(bx, SEA_FLOOR + y, bz, BLOCK_WATER) }
+        }
+    } }
+    p.sea_wing(q, false)
+    p.sea_wing(q, true)
+    p.sea_entrance(q)
+    p.sea_roof(q)
+    p.sea_walls(q)
+    // Feet that reach down to the ground.
+    for i in 0i32..7 { for k in 0i32..7 {
+        if i != 0 && i != 6 && k != 0 && k != 6 || (k == 0 && i == 3) { continue }
+        p.box(q, i * 9, 0, k * 9, i * 9 + 3, 0, k * 9 + 3, parts.PRISMARINE_BRICKS)
+        for a in 0i32..4 {
+            for b in 0i32..4 { p.stand(q, parts.PRISMARINE_BRICKS, i * 9 + a, -1, k * 9 + b) }
+        }
+    } }
+}
+
+priv fn Plot.elder(mut p: Plot, q: Piece, x: i32, y: i32, z: i32) {
+    p.note(q.x_of(x, z), q.y_of(y), q.z_of(x, z), .Lives, parts.MOB_ELDER_GUARDIAN)
+}
+
+priv fn Plot.sea_room(mut p: Plot, q: Piece) {
+    let ways = q.more
+    let what = q.value.to_i32()
+    for x in 0i32..8 { for z in 0i32..8 {
+        let a = x == 0 || x == 7 || z == 0 || z == 7
+        p.set(q, if a || (x + z) % 7 < 2 { parts.PRISMARINE_BRICKS } else { parts.PRISMARINE }, x, 0, z)
+    } }
+    if ways & WAY_DOWN != 0 { p.box(q, 3, 0, 3, 4, 0, 4, parts.WATER) }
+    if ways & WAY_UP == 0 { p.box(q, 0, 4, 0, 7, 4, 7, parts.PRISMARINE) }
+    for y in 1i32..4 {
+        let s: u16 = if y == 2 { parts.PRISMARINE } else { parts.PRISMARINE_BRICKS }
+        p.box(q, 0, y, 0, 7, y, 0, s)
+        p.box(q, 0, y, 7, 7, y, 7, s)
+        p.box(q, 0, y, 0, 0, y, 7, s)
+        p.box(q, 7, y, 0, 7, y, 7, s)
+    }
+    if ways & WAY_FRONT != 0 || (q.at.y0 == SEA_FLOOR && q.flags != 0) { p.box(q, 3, 1, 0, 4, 2, 0, parts.WATER) }
+    if ways & WAY_BACK != 0 { p.box(q, 3, 1, 7, 4, 2, 7, parts.WATER) }
+    if ways & WAY_LEFT != 0 { p.box(q, 0, 1, 3, 0, 2, 4, parts.WATER) }
+    if ways & WAY_RIGHT != 0 { p.box(q, 7, 1, 3, 7, 2, 4, parts.WATER) }
+    for i in 0i32..4 {
+        let x: i32 = if i & 1 == 0 { 2 } else { 5 }
+        let z: i32 = if i < 2 { 2 } else { 5 }
+        let ox: i32 = if i & 1 == 0 { 1 } else { 6 }
+        let oz: i32 = if i < 2 { 1 } else { 6 }
+        if what == 0 {
+            p.box(q, x, 1, z, x, 3, z, parts.PRISMARINE_BRICKS)
+            p.set(q, parts.SEA_LANTERN, x, 2, z)
+        } else if what == 1 {
+            p.box(q, ox, 1, oz, ox, 3, oz, parts.DARK_PRISMARINE)
+            p.set(q, parts.SEA_LANTERN, ox, 2, oz)
+        } else if what == 2 {
+            p.box(q, ox, 3, oz, ox, 3, oz, parts.SEA_LANTERN)
+            p.set(q, parts.PRISMARINE_BRICKS, ox, 1, oz)
+        }
+    }
+    if what != 3 { return }
+    // Sponges below the ceiling.
+    for x in 1i32..7 { for z in 1i32..7 {
+        let r = p.chance(q, x, 3, z, 16)
+        if r.below(3) != 0 { p.set(q, parts.WET_SPONGE, x, 3, z) }
+    } }
+}
+
+priv fn Plot.sea_heart(mut p: Plot, q: Piece) {
+    let open = q.more
+    p.box(q, 0, 0, 0, 15, 0, 15, parts.PRISMARINE)
+    p.box(q, 0, 8, 0, 15, 8, 15, parts.PRISMARINE)
+    for y in 1i32..8 {
+        let s: u16 = if y == 2 || y == 6 { parts.PRISMARINE } else { parts.PRISMARINE_BRICKS }
+        p.box(q, 0, y, 0, 15, y, 0, s)
+        p.box(q, 0, y, 15, 15, y, 15, s)
+        p.box(q, 0, y, 0, 0, y, 15, s)
+        p.box(q, 15, y, 0, 15, y, 15, s)
+    }
+    for k in 0i32..2 {
+        let a = 3 + k * 8
+        if open & (1 + k) != 0 { p.box(q, a, 1, 0, a + 1, 2, 0, parts.WATER) }
+        if open & (4 + k * 4) != 0 { p.box(q, a, 1, 15, a + 1, 2, 15, parts.WATER) }
+        if open & (16 + k * 16) != 0 { p.box(q, 0, 1, a, 0, 2, a + 1, parts.WATER) }
+        if open & (64 + k * 64) != 0 { p.box(q, 15, 1, a, 15, 2, a + 1, parts.WATER) }
+    }
+    // Eight blocks of gold in a shell of dark prismarine, held by four pillars.
+    p.box(q, 6, 3, 6, 9, 6, 9, parts.DARK_PRISMARINE)
+    p.box(q, 7, 4, 7, 8, 5, 8, parts.GOLD_BLOCK)
+    for i in 0i32..4 {
+        let x: i32 = if i & 1 == 0 { 5 } else { 10 }
+        let z: i32 = if i < 2 { 5 } else { 10 }
+        p.box(q, x, 1, z, x, 7, z, parts.PRISMARINE_BRICKS)
+        p.set(q, parts.SEA_LANTERN, x, 3, z)
+        p.set(q, parts.SEA_LANTERN, x, 6, z)
+        let ox: i32 = if i & 1 == 0 { 2 } else { 13 }
+        let oz: i32 = if i < 2 { 2 } else { 13 }
+        p.box(q, ox, 1, oz, ox, 7, oz, parts.PRISMARINE_BRICKS)
+        p.set(q, parts.SEA_LANTERN, ox, 4, oz)
+    }
+}
+
+pub fn Plot.sea(mut p: Plot, kind: Sea, q: Piece) {
+    match kind {
+        .House => p.sea_house(q),
+        .Cell => p.sea_room(q),
+        .Core => p.sea_heart(q),
+        .Wing => {
+            // A hall for one of the three elder guardians.
+            for i in 0i32..4 {
+                let x: i32 = if i & 1 == 0 { 7 } else { 15 }
+                let z: i32 = if i < 2 { 11 } else { 17 }
+                p.box(q, x, 0, z, x, 3, z, parts.PRISMARINE_BRICKS)
+                p.set(q, parts.SEA_LANTERN, x, 2, z)
+            }
+            p.box(q, 9, 0, 20, 13, 2, 20, parts.WATER)
+            p.elder(q, 11, 2, 16)
+        },
+        .Penthouse => {
+            p.box(q, 2, -1, 2, 11, -1, 11, parts.PRISMARINE_BRICKS)
+            p.box(q, 0, -1, 0, 1, -1, 13, parts.PRISMARINE)
+            p.box(q, 12, -1, 0, 13, -1, 13, parts.PRISMARINE)
+            p.box(q, 2, -1, 0, 11, -1, 1, parts.PRISMARINE)
+            p.box(q, 2, -1, 12, 11, -1, 13, parts.PRISMARINE)
+            for i in 0i32..4 {
+                let x: i32 = if i & 1 == 0 { 3 } else { 10 }
+                let z: i32 = if i < 2 { 3 } else { 10 }
+                p.box(q, x, 0, z, x, 2, z, parts.PRISMARINE_BRICKS)
+                p.set(q, parts.SEA_LANTERN, x, 1, z)
+            }
+            // The way in from below.
+            p.box(q, 6, -1, 3, 7, -1, 4, parts.WATER)
+            p.elder(q, 6, 1, 6)
+        },
+    }
+}

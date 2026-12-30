@@ -1,0 +1,362 @@
+/// The state of the game and the operations everything else is built from: batching packets, joining
+/// and leaving, and what happens in a tick to connections.
+///
+/// Packets go out once per tick. What concerns one player is collected in that player's `out`; what
+/// concerns everybody is collected once in `shared`, then encoded and compressed once and sent to all
+/// players as the same message.
+namespace redback
+
+pub const TICK_MS: u64 = 50
+/// Batches below this size are sent uncompressed.
+pub const THRESHOLD: u16 = 512
+/// How hard packets are compressed. Time matters more than size here.
+priv const NET_LEVEL: u8 = 1
+/// Players are saved this often.
+priv const PLAYER_SAVE_TICKS: u64 = 3600
+/// Ticks a client has to get from connecting to playing.
+priv const LOGIN_TICKS: u64 = 1200
+/// The number of the first entity that is not a player.
+pub const FIRST_THING: i64 = 1048576
+
+// Reasons for the screen that a client shows when it has to go.
+pub const KICKED: i32 = 55
+pub const FULL: i32 = 25
+pub const ELSEWHERE: i32 = 43
+
+/// A player who will be sent away at the end of the tick, when nothing works with it any more.
+pub struct Leaving { pub player: u64, pub since: u64, pub reason: str }
+
+/// Messages that every joining player gets, made once.
+pub struct Prepared { pub pack_stack: redback.net.Handle, pub before_start: redback.net.Handle, pub after_start: redback.net.Handle }
+
+pub linear struct Game {
+    pub net: redback.net.Peers,
+    pub world: World,
+    pub items: Items,
+    pub config: Config,
+    pub log: Log,
+    pub players: Vec<Player>,
+    pub things: Vec<Thing>,
+    pub mobs: Vec<Mob>,
+    pub shots: Vec<Shot>,
+    pub rides: Vec<Ride>,
+    /// The places of portals.
+    pub portals: Vec<Place>,
+    /// By the kinds of creatures.
+    pub habits: Vec<Habits>,
+    pub charms: Charms,
+    /// The jobs that the items of blocks stand for.
+    pub jobs: Map<u16, u8>,
+    /// By the players.
+    pub crowds: Vec<Crowd>,
+    pub ways: Ways,
+    next_entity: i64,
+    pub containers: Containers,
+    pub updates: Updates,
+    pub gadgets: Gadgets,
+    pub signals: Signals,
+    pub random: Random,
+    pub lists: Lists,
+    pub keys: redback.auth.Keys,
+    pub leaving: Vec<Leaving>,
+    pub online: u64,
+    pub shared: Buf,
+    pub scene: Scene,
+    /// The clock in milliseconds, the time in seconds and the ticks so far.
+    pub now: u64,
+    pub time: i64,
+    pub ticks: u64,
+    pub stopping: bool,
+    /// The server list entry must be written again.
+    pub status_changed: bool,
+    /// A moving average of the time a tick takes and of ticks per second, for /tps.
+    pub tick_nanos: u64,
+    pub tps: f64,
+
+    squeeze: std.compress.deflate.CompressScratch,
+    pub stretch: std.compress.deflate.InflateScratch,
+    batch: Vec<u8>,
+    pub replies: Replies,
+    /// Chunk offsets ordered by distance, and how many each radius needs.
+    pub spiral: Vec<(i32, i32)>,
+    pub spiral_ends: Vec<u64>,
+    /// The chunks around a player in which things grow, by their turn.
+    pub growing: Vec<Vec<(i32, i32)>>,
+    pub prepared: Prepared,
+    pub definitions: Vec<u8>,
+    /// What notes about buildings refer to.
+    pub words: Words,
+    pub hoard: Hoard,
+    pub nursery: Nursery,
+}
+
+pub fn Game.new(move net: redback.net.Peers, move world: World, move items: Items, move config: Config, move log: Log, move lists: Lists, move keys: redback.auth.Keys, seed: u64, move data: Welcome, buildings: [u8], move nursery: Nursery, move gadgets: Gadgets) -> Game {
+    let squeeze = std.compress.deflate.CompressScratch.new()
+    let batch: Vec<u8> = []
+    let prepared = Prepared {
+        pack_stack: prepare(mut net, mut squeeze, mut batch, data.pack_stack),
+        before_start: prepare(mut net, mut squeeze, mut batch, data.before_start),
+        after_start: prepare(mut net, mut squeeze, mut batch, data.after_start),
+    }
+    let words = Words.parse(buildings)
+    let hoard = Hoard.parse(buildings, words, items)
+    let players: Vec<Player> = []
+    for _ in 0..net.peers.len() { players.push(Player.new()) }
+    let (spiral, spiral_ends) = make_spiral()
+    let growing = growing_places(spiral[..spiral_ends[GROWTH_REACH]])
+    world.level.rules.follow(RULE_DAYLIGHT, config.daylight)
+    world.level.rules.follow(RULE_SPAWNING, config.mobs)
+    world.level.rules.follow(RULE_PVP, config.pvp)
+    world.level.rules.follow(RULE_KEEP_INVENTORY, config.keep_inventory)
+    let habits: Vec<Habits> = []
+    for c in world.life.creatures { habits.push(c.habits(items)) }
+    items.appoint(world.life)
+    let jobs = make_jobs(items)
+    let crowds = Vec.filled(players.len(), Crowd.none())
+    Game {
+        net: move net, world: move world, items: move items, config: move config, log: move log, players: move players, things: [], mobs: [], shots: [], rides: [], portals: [], habits: move habits, charms: Charms.new(), jobs: move jobs, crowds: move crowds, ways: Ways.new(), next_entity: FIRST_THING,
+        containers: Containers.new(), updates: Updates.new(), gadgets: move gadgets, signals: Signals.new(), random: Random.new(seed), lists: move lists, keys: move keys, leaving: [], online: 0, shared: Buf.new(), scene: Scene.new(),
+        now: 0, time: 0, ticks: 0, stopping: false, status_changed: true, tick_nanos: 0, tps: 20.0, squeeze: move squeeze, stretch: std.compress.deflate.InflateScratch.new(),
+        batch: move batch, replies: Replies.new(), spiral: move spiral, spiral_ends: move spiral_ends, growing: move growing, prepared: move prepared, definitions: move data.definitions, words: move words, hoard: move hoard, nursery: move nursery,
+    }
+}
+
+/// Ends the game. What is still to be logged is left.
+pub fn Game.free(move g: Game) -> Log needs { redback.crypto.OpenSsl, std.sys.Net } {
+    let Game { net, world, keys, log, nursery, .. } = move g
+    nursery.free()
+    net.free()
+    world.release()
+    keys.free()
+    log
+}
+
+/// A number for a new entity.
+pub fn Game.number(mut g: Game) -> i64 {
+    g.next_entity += 1
+    g.next_entity - 1
+}
+
+// Batches.
+
+/// Makes a batch, which is compressed when that is worthwhile.
+priv fn batch_of(mut squeeze: std.compress.deflate.CompressScratch, mut batch: Vec<u8>, packets: [u8]) {
+    batch.clear()
+    if packets.len() < THRESHOLD.to_u64() {
+        batch.push(255)
+        batch.push_bytes(packets)
+    } else {
+        batch.push(0)
+        let _ = std.compress.deflate.deflate_level_with_scratch_into(packets, NET_LEVEL, mut squeeze, mut batch)
+    }
+}
+priv fn prepare(mut net: redback.net.Peers, mut squeeze: std.compress.deflate.CompressScratch, mut batch: Vec<u8>, packets: [u8]) -> redback.net.Handle {
+    batch_of(mut squeeze, mut batch, packets)
+    net.pool.add_game(batch)
+}
+
+/// Turns packets into a message, compressed when that is agreed.
+pub fn Game.pack(mut g: Game, packets: [u8], compressed: bool) -> redback.net.Handle {
+    if !compressed { return g.net.pool.add_game(packets) }
+    batch_of(mut g.squeeze, mut g.batch, packets)
+    g.net.pool.add_game(g.batch)
+}
+
+/// Sends what has been collected for one player.
+pub fn Game.flush(mut g: Game, i: u64) {
+    if g.players[i].out.len() == 0 { return }
+    let out = std.mem.take(mut g.players[i].out)
+    let m = g.pack(out.bytes, g.players[i].compressed)
+    g.net.send(i, m)
+    g.net.pool.release(m)
+    // A burst such as the first chunks should not occupy memory forever.
+    if out.bytes.cap() <= 262144 {
+        out.clear()
+        g.players[i].out = move out
+    }
+}
+
+/// Sends a prepared message, after everything collected before it.
+pub fn Game.send_prepared(mut g: Game, i: u64, m: redback.net.Handle) {
+    g.flush(i)
+    g.net.send(i, m)
+}
+
+/// Sends all collected packets: first each player's own, then those about places and those for all.
+pub fn Game.publish(mut g: Game) {
+    for i in 0..g.players.len() { if g.players[i].stage != .Nobody { g.flush(i) } }
+    g.publish_scene()
+    if g.shared.len() == 0 { return }
+    let shared = std.mem.take(mut g.shared)
+    let m = g.pack(shared.bytes, true)
+    for i in 0..g.players.len() { if g.players[i].stage == .Playing { g.net.send(i, m) } }
+    g.net.pool.release(m)
+    shared.clear()
+    g.shared = move shared
+}
+
+/// Shows a line in everybody's chat and in the console.
+pub fn Game.announce(mut g: Game, line: str) {
+    g.shared.message(line)
+    g.log.chat(line)
+}
+/// Announces a name and what happened to it, in yellow.
+priv fn Game.announce_event(mut g: Game, i: u64, event: str) {
+    g.shared.message("§e${g.players[i].name}$event")
+    g.log.info("${g.players[i].name}$event")
+}
+/// Shows a line in one player's chat.
+pub fn Game.tell(mut g: Game, i: u64, line: str) { g.players[i].out.message(line) }
+
+// Joining and leaving.
+
+/// Starts a session for a peer whose data channel has opened.
+pub fn Game.connect(mut g: Game, i: u64) { g.players[i] = Player { stage: .Connected, since: g.ticks, ..Player.new() } }
+
+/// Takes over the identity from a login.
+pub fn Game.enter(mut g: Game, i: u64, move who: redback.auth.Login) {
+    let b = Buf.new()
+    b.list_add(entity_of(i), who.uuid, who.name, who.xuid, who.skin)
+    let listing = g.pack(b.bytes, true)
+    b.clear()
+    b.list_add(SELF, who.uuid, who.name, who.xuid, who.skin)
+    let own_listing = g.pack(b.bytes, true)
+    let saved = g.world.read(Key.player(who.uuid))
+    let operator = g.config.is_operator(who.name) || g.lists.operators.has(who.name)
+    let redback.auth.Login { name, xuid, uuid, .. } = move who
+    let p = Player {
+        stage: g.players[i].stage, compressed: true, since: g.players[i].since, known: true, name: move name, xuid: move xuid, uuid, listing: .Some(listing), own_listing: .Some(own_listing),
+        mode: g.config.mode, operator, grid: Vec.filled((GRID_SIDE * GRID_SIDE).to_u64(), 0), seen: Vec.filled(g.players.len(), false), ..Player.new()
+    }
+    p.start_at(g.world.level)
+    if saved is .Some(data) && p.restore(data, g.items) && p.health <= 0.0 {
+        // Died and left: come back at the start.
+        p.heal()
+        p.start_at(g.world.level)
+    }
+    p.fall_from = p.y
+    g.players[i] = move p
+    g.online += 1
+    g.status_changed = true
+}
+priv fn Player.start_at(mut p: Player, level: Level) {
+    p.x = level.spawn_x.to_f32() + 0.5
+    p.y = level.spawn_y.to_f32() + EYES
+    p.z = level.spawn_z.to_f32() + 0.5
+}
+
+/// Makes a player part of the game once the client has finished loading.
+pub fn Game.start_playing(mut g: Game, i: u64) {
+    // Whatever is still collected belongs to the time before this player.
+    g.publish()
+    g.players[i].stage = .Playing
+    g.show_effects(i)
+    for j in 0..g.players.len() {
+        if g.players[j].stage != .Playing { continue }
+        if (if j == i { g.players[i].own_listing } else { g.players[j].listing }) is .Some(m) { g.net.send(i, m) }
+        if j != i && g.players[i].listing is .Some(m) { g.net.send(j, m) }
+    }
+    g.update_visibility(i)
+    g.show_surroundings(i)
+    if g.world.level.rain { g.players[i].out.weather(false, true) }
+    if g.world.level.thunder { g.players[i].out.weather(true, true) }
+    g.announce_event(i, " joined the game")
+}
+
+/// Ends a session. The connection is closed separately.
+pub fn Game.remove(mut g: Game, i: u64) {
+    if g.players[i].stage == .Nobody { return }
+    g.publish_scene()
+    if g.players[i].stage == .Playing {
+        g.players[i].stage = .Connected
+        g.get_off(i)
+        g.players[i].stage = .Playing
+        g.close_window(i, false)
+        g.players[i].items.put_away(mut g.players[i].out, g.items)
+        g.spill(i, false)
+        g.save_player(i)
+        g.players[i].stage = .Connected
+        for j in 0..g.players.len() { if g.players[j].stage == .Playing { g.players[j].seen[i] = false } }
+        g.shared.remove_actor(entity_of(i))
+        g.shared.list_remove(g.players[i].uuid)
+        g.announce_event(i, " left the game")
+        // The next player at this index must not be hit by the removal above.
+        g.publish()
+    } else if g.players[i].known { g.log.info("${g.players[i].name} left while joining") }
+    if g.players[i].known {
+        g.online -= 1
+        g.status_changed = true
+        if g.players[i].listing is .Some(m) { g.net.pool.release(m) }
+        if g.players[i].own_listing is .Some(m) { g.net.pool.release(m) }
+    }
+    g.players[i] = Player.new()
+}
+
+pub fn Game.save_player(mut g: Game, i: u64) { g.world.write(Key.player(g.players[i].uuid), g.players[i].bytes()) }
+
+/// Tells a client why it has to go, then hangs up.
+pub fn Game.kick(mut g: Game, i: u64, reason: i32, message: str) {
+    g.players[i].out.disconnect(reason, message)
+    g.hang_up(i)
+}
+/// Delivers what is left for a client and ends its session.
+pub fn Game.hang_up(mut g: Game, i: u64) {
+    g.flush(i)
+    g.remove(i)
+    g.net.leave(i)
+}
+
+/// The player with a name. Case does not matter.
+pub fn Game.player_named(g: Game, name: str) -> Option<u64> { g.players.find_index { p => p.stage == .Playing && std.text.eq_ignore_ascii_case(p.name, name) } }
+
+// The tick.
+
+/// The part of a tick that concerns connections: who left, who gets chunks and who moved.
+pub fn Game.tick(mut g: Game) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    g.ticks += 1
+    g.world.tick(mut g.log)
+    for i in 0..g.players.len() {
+        g.net.tend(i)
+        if g.players[i].stage == .Nobody { continue }
+        if g.net.gone(i) {
+            g.remove(i)
+            g.net.close(i)
+            continue
+        }
+        if g.players[i].stage == .Loading || g.players[i].stage == .Playing { g.stream(i) }
+        if g.players[i].stage != .Playing {
+            if g.ticks - g.players[i].since > LOGIN_TICKS { g.kick(i, KICKED, "Joining took too long.") }
+            continue
+        }
+        if g.ticks % 20 == 0 && g.players[i].chat_budget < 5 { g.players[i].chat_budget += 1 }
+        // Players are saved one after the other.
+        if (g.ticks + i) % PLAYER_SAVE_TICKS == 0 { g.save_player(i) }
+        if g.players[i].moved {
+            let p = g.players[i]
+            g.shared.move_player(entity_of(i), p.x, p.y, p.z, p.pitch, p.yaw, p.head, p.jumped, p.on_ground)
+            g.players[i].moved = false
+            g.players[i].jumped = false
+        }
+    }
+    if g.ticks % 200 == 0 && g.world.level.rules.on(RULE_DAYLIGHT) { g.shared.set_time(g.world.level.time) }
+    g.containers.tend(mut g.world, g.ticks)
+    g.replies.sweep(mut g.net.pool, g.ticks)
+}
+
+/// Sends everything that a tick has brought about.
+pub fn Game.finish_tick(mut g: Game) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    for l in std.mem.take(mut g.leaving) {
+        // Somebody else may have this index by now.
+        if g.players[l.player].stage != .Playing || g.players[l.player].since != l.since { continue }
+        g.kick(l.player, KICKED, if l.reason.len() > 0 { "An operator has removed you from the server: ${l.reason}" } else { "An operator has removed you from the server." })
+    }
+    g.publish()
+    for i in 0..g.players.len() { if g.players[i].stage != .Nobody { g.net.pump(i) } }
+}
+
+/// Saves everything. Returns whether it is on the disk.
+pub fn Game.save_all(mut g: Game) -> bool {
+    for i in 0..g.players.len() { if g.players[i].stage == .Playing { g.save_player(i) } }
+    g.containers.save_all(mut g.world)
+    g.world.save_all()
+}

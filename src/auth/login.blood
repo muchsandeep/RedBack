@@ -1,0 +1,181 @@
+/// Reads a client's login: who the player is and what they look like.
+///
+/// In online mode a login has to prove three things: Microsoft issued the token with the name, the
+/// player it was issued to signed the rest, and the same player opened this very connection. Without
+/// the last one, a server could pass on the logins of its players to another. In offline mode
+/// nothing is checked, so a name or XUID proves nothing.
+namespace redback.auth
+
+priv const MAX_NAME: u64 = 32
+priv const MAX_ANIMATIONS: u64 = 16
+
+pub struct Login {
+    pub name: str,
+    pub xuid: str,
+    /// In wire order.
+    pub uuid: [u8; 16],
+    /// The appearance, encoded for player lists.
+    pub skin: Vec<u8>,
+}
+
+/// What to tell a player who cannot be let in.
+pub struct Refusal { pub message: str }
+priv const UNREADABLE: str = "The server could not read your login."
+
+@derive(std.Json) priv struct Request { Token: str = "", Certificate: str = "", chain: Vec<str> = [] }
+@derive(std.Json) priv struct Certificate { chain: Vec<str> }
+
+priv struct Identity { name: str, xuid: str, uuid: str }
+
+/// Reads the connection request of a Login packet. `peer` is the key that opened the connection,
+/// `time` the time in seconds and `now` the server's clock.
+pub fn Login.parse(request: [u8], mut keys: Keys, peer: Option<redback.crypto.Key>, time: i64, now: u64) -> Login needs { redback.crypto.OpenSsl } fails { Refusal } {
+    let r = redback.Reader.new(request)
+    let auth = r.take(r.u32().to_u64()).to_vec()
+    let data = r.take(r.u32().to_u64()).to_vec()
+    if !r.ok { fail Refusal { message: UNREADABLE } }
+    if keys.on { verified(auth, data, mut keys, peer, time, now)? } else { claimed(auth, data)? }
+}
+
+priv fn verified(auth: [u8], data: [u8], mut keys: Keys, peer: Option<redback.crypto.Key>, time: i64, now: u64) -> Login needs { redback.crypto.OpenSsl } fails { Refusal } {
+    let token = Token.parse(text_of(auth, "Token")) catch { _ => { fail Refusal { message: "Sign in to a Microsoft account to join this server." } } }
+    keys.check(token, time, now) catch {
+        BadToken.Foreign => { fail Refusal { message: "Sign in to a Microsoft account to join this server." } },
+        BadToken.Expired => { fail Refusal { message: "Your login has expired. Restart the game and try again." } },
+        BadToken.Unknown => { fail Refusal { message: "The server cannot check your login right now. Try again in a minute." } },
+    }
+    let look = Token.parse(std.text.from_utf8_lossy(data)) catch { _ => { fail Refusal { message: UNREADABLE } } }
+    if !belongs(token, look, peer) { fail Refusal { message: "Your login does not belong to this connection." } }
+    let name = text_of(token.claims, "xname")
+    let xuid = text_of(token.claims, "xid")
+    if !xuid_ok(xuid) || !name_ok(name) { fail Refusal { message: UNREADABLE } }
+    Login { uuid: derive_uuid(xuid, name), name: move name, xuid: move xuid, skin: skin_of(look.claims) catch { _ => { fail Refusal { message: UNREADABLE } } } }
+}
+
+/// Whether the player that a token was issued to opened the connection and signed the rest.
+priv fn belongs(token: Token, look: Token, peer: Option<redback.crypto.Key>) -> bool needs { redback.crypto.OpenSsl } {
+    let .Some(theirs) = peer else { return false }
+    let .Some(key) = redback.crypto.Key.p384(text_of(token.claims, "cpk")) else { return false }
+    let ok = key.same(theirs) && look.signed_by(key)
+    key.free()
+    ok
+}
+
+/// Believes everything.
+priv fn claimed(auth: [u8], data: [u8]) -> Login needs { redback.crypto.OpenSsl } fails { Refusal } {
+    let who = claimed_identity(auth) catch { _ => { fail Refusal { message: UNREADABLE } } }
+    let skin = skin_of(claims_of(std.text.from_utf8_lossy(data)) ?? []) catch { _ => { fail Refusal { message: UNREADABLE } } }
+    if !name_ok(who.name) || who.xuid.len() > 20 { fail Refusal { message: UNREADABLE } }
+    Login { name: who.name.clone(), xuid: who.xuid.clone(), uuid: parse_uuid(who.uuid) ?? derive_uuid(who.xuid, who.name), skin: move skin }
+}
+
+priv fn claimed_identity(auth: [u8]) -> Identity fails { std.json.Bad, std.Malformed } {
+    let request = std.json.decode<Request>(std.text.from_utf8_lossy(auth))?
+    if request.Token.len() > 0 {
+        let c = claims_of(request.Token)?
+        return Identity { name: text_of(c, "xname"), xuid: text_of(c, "xid"), uuid: text_of(c, "leguuid") }
+    }
+    // Older logins carry a certificate chain, whose last token names the player.
+    let chain = if request.Certificate.len() > 0 { std.json.decode<Certificate>(request.Certificate)?.chain } else { request.chain }
+    if chain.len() == 0 { return Identity { name: "", xuid: "", uuid: "" } }
+    let c = claims_of(chain[chain.len() - 1])?
+    let extra = std.json.Cursor.new(c).field("extraData")?.raw()?
+    Identity { name: text_of(extra, "displayName"), xuid: text_of(extra, "XUID"), uuid: text_of(extra, "identity") }
+}
+
+/// The claims of a token that nobody checks.
+priv fn claims_of(token: str) -> Vec<u8> fails { std.Malformed } {
+    let parts = token.split(".")
+    if parts.len() < 2 { return [] }
+    unbase64(parts[1])?
+}
+
+priv fn name_ok(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME || name.trim().len() != name.len() { return false }
+    // Control characters, and the section sign that starts formatting codes.
+    for b in std.bytes.of_str(name) { if b < 32 || b == 127 { return false } }
+    !name.contains("§")
+}
+priv fn xuid_ok(xuid: str) -> bool {
+    for b in std.bytes.of_str(xuid) { if b < '0' || b > '9' { return false } }
+    xuid.len() > 0 && xuid.len() <= 20
+}
+
+/// A UUID in wire order, which reverses each half.
+priv fn parse_uuid(text: str) -> Option<[u8; 16]> {
+    let digits = text.replace("-", "")
+    if text.len() != 36 || digits.len() != 32 { return .None }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        let .Some(high) = std.enc.hex_nibble(digits.byte(i * 2)) else { return .None }
+        let .Some(low) = std.enc.hex_nibble(digits.byte(i * 2 + 1)) else { return .None }
+        out[i ^ 7] = high << 4 | low
+    }
+    .Some(out)
+}
+
+/// Derives the UUID the way the game does for an XUID, or from the name without one.
+pub fn derive_uuid(xuid: str, name: str) -> [u8; 16] needs { redback.crypto.OpenSsl } {
+    let h = redback.crypto.md5(if xuid.len() > 0 { "pocket-auth-1-xuid:$xuid" } else { "OfflinePlayer:$name" })
+    h[6] = h[6] & 15 | 0x30
+    h[8] = h[8] & 63 | 0x80
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i ^ 7] = h[i] }
+    out
+}
+
+// The skin.
+
+@derive(std.Json) priv struct Animation { ImageWidth: u32 = 0, ImageHeight: u32 = 0, Image: str = "", Type: u32 = 0, Frames: f64 = 0.0, AnimationExpression: u32 = 0 }
+@derive(std.Json) priv struct Look {
+    SkinId: str = "", SkinResourcePatch: str = "", SkinImageWidth: u32 = 0, SkinImageHeight: u32 = 0, SkinData: str = "",
+    AnimatedImageData: Vec<Animation> = [], CapeImageWidth: u32 = 0, CapeImageHeight: u32 = 0, CapeData: str = "",
+    SkinGeometryData: str = "", SkinAnimationData: str = "", CapeId: str = "", ArmSize: str = "", PremiumSkin: bool = false, PersonaSkin: bool = false,
+    CapeOnClassicSkin: bool = false, ProfileHash: str = "",
+}
+
+/// Writes an RGBA image after its size. Clients refuse one whose data does not match its size.
+priv fn image(mut out: redback.Buf, width: u32, height: u32, data: str) fails { std.Malformed } {
+    let pixels = unbase64(data)?
+    if width > 1024 || height > 1024 || pixels.len() != (width * height * 4).to_u64() { fail std.Malformed { at: 0 } }
+    out.u32(width)
+    out.u32(height)
+    out.blob(pixels)
+}
+
+/// Encodes the skin that the client data describes. Persona skins are sent as the finished image
+/// the client provides, without the list of pieces it was made from.
+priv fn skin_of(json: [u8]) -> Vec<u8> fails { std.Malformed, std.json.Bad } {
+    let look = std.json.decode<Look>(std.text.from_utf8_lossy(json))?
+    let out = redback.Buf.new()
+    out.string(look.SkinId)
+    out.blob(unbase64(look.SkinResourcePatch)?)
+    image(mut out, look.SkinImageWidth, look.SkinImageHeight, look.SkinData)?
+    if look.AnimatedImageData.len() > MAX_ANIMATIONS { fail std.Malformed { at: 0 } }
+    out.varu64(look.AnimatedImageData.len())
+    for a in look.AnimatedImageData {
+        image(mut out, a.ImageWidth, a.ImageHeight, a.Image)?
+        out.varu32(a.Type)
+        out.f32(a.Frames.to_f32())
+        out.varu32(a.AnimationExpression)
+    }
+    image(mut out, look.CapeImageWidth, look.CapeImageHeight, look.CapeData)?
+    let model = unbase64(look.SkinGeometryData)?
+    out.blob(if model.len() > 0 { model[..] } else { "{}" })
+    out.string(redback.GAME_VERSION)
+    out.blob(unbase64(look.SkinAnimationData)?)
+    out.string(look.CapeId)
+    out.string(look.SkinId)
+    out.flag(look.ArmSize != "slim")
+    out.u32(0xFF00_0000) // Skin colour, only used with persona pieces.
+    out.varu32(0)
+    out.varu32(0)
+    out.flag(look.PremiumSkin)
+    out.flag(look.PersonaSkin)
+    out.flag(look.CapeOnClassicSkin)
+    out.flag(true)
+    out.flag(true)
+    out.string("True")
+    out.string(look.ProfileHash)
+    out.bytes
+}

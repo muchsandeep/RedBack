@@ -1,0 +1,69 @@
+/// What happens at places during a tick. Everybody who sees a place gets the packets about it, and
+/// players in the same chunk see the same places, so they share one compressed message.
+namespace redback
+
+@derive(Copy) priv struct Event { x: i32, z: i32, except: Option<u64>, first: u64, end: u64 }
+
+pub struct Scene {
+    events: Vec<Event>,
+    packets: Buf,
+    /// Players who already have a message, while messages are made.
+    served: Vec<bool>,
+}
+
+pub fn Scene.new() -> Scene { Scene { events: [], packets: Buf.new(), served: [] } }
+
+/// Shows packets to every player who sees a chunk, but not to `except`.
+pub fn Game.show_chunk(mut g: Game, x: i32, z: i32, except: Option<u64>, packets: Buf) {
+    let first = g.scene.packets.len()
+    g.scene.packets.raw(packets.bytes)
+    g.scene.events.push(Event { x, z, except, first, end: g.scene.packets.len() })
+}
+
+/// Collects what a player sees of the events that it does not have yet.
+priv fn Game.watch(g: Game, i: u64) -> Buf {
+    let b = Buf.new()
+    for k in g.players[i].scene_from..g.scene.events.len() {
+        let e = g.scene.events[k]
+        if e.except != .Some(i) && g.sees(i, e.x, e.z) { b.raw(g.scene.packets.bytes[e.first..e.end]) }
+    }
+    b
+}
+
+/// Passes on what a player has seen before going on to another place.
+pub fn Game.catch_up(mut g: Game, i: u64) {
+    if g.players[i].scene_from == g.scene.events.len() { return }
+    let b = g.watch(i)
+    g.players[i].out.raw(b.bytes)
+    g.players[i].scene_from = g.scene.events.len()
+}
+
+/// Whether two players see the same events of this tick.
+priv fn Game.watch_alike(g: Game, i: u64, j: u64) -> bool {
+    let p = g.players[i]
+    let q = g.players[j]
+    q.compressed && p.chunk_x == q.chunk_x && p.chunk_z == q.chunk_z && p.radius == q.radius && p.scene_from == q.scene_from
+        && (q.stage == .Loading || q.stage == .Playing) && !(g.scene.events.any { e => e.except == .Some(j) })
+}
+
+/// Sends the events of this tick, which then are over.
+pub fn Game.publish_scene(mut g: Game) {
+    if g.scene.events.len() == 0 { return }
+    g.scene.served.clear()
+    for _ in 0..g.players.len() { g.scene.served.push(false) }
+    for i in 0..g.players.len() {
+        if g.scene.served[i] || (g.players[i].stage != .Loading && g.players[i].stage != .Playing) { continue }
+        let b = g.watch(i)
+        let m = g.pack(b.bytes, g.players[i].compressed)
+        let shared = !(g.scene.events.any { e => e.except == .Some(i) })
+        for j in i..g.players.len() {
+            if j != i && (!shared || g.scene.served[j] || !g.watch_alike(i, j)) { continue }
+            g.scene.served[j] = true
+            if b.len() > 0 { g.send_prepared(j, m) }
+        }
+        g.net.pool.release(m)
+    }
+    for i in 0..g.players.len() { g.players[i].scene_from = 0 }
+    g.scene.events.clear()
+    g.scene.packets.clear()
+}

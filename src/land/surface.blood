@@ -1,0 +1,448 @@
+/// What the ground is made of: grass on dirt, sand, the bands of the badlands, snow and so on.
+namespace redback
+
+/// The height of water above a place without any.
+pub const NO_WATER: i32 = -2147483647
+/// The coloured layers of the badlands repeat after this many blocks.
+priv const BANDS: i32 = 192
+/// A biome that is not known yet.
+priv const UNKNOWN: u8 = 255
+priv const MIXED: u8 = 254
+
+/// The place of a block among all of a chunk, which are in the order section, x, z, y.
+@inline pub fn land_index(x: i32, y: i32, z: i32) -> u64 { ((y + 64 >> 4) << 12 | (x & 15) << 8 | (z & 15) << 4 | (y & 15)).to_u64() }
+
+pub fn is_cold_ocean(b: u8) -> bool { b == FROZEN_OCEAN || b == DEEP_FROZEN_OCEAN }
+
+/// The temperature of a biome before height and noise count.
+pub fn warmth_of(b: u8) -> f64 {
+    match b {
+        0 | 7 | 24 | 40 | 41 | 42 | 43 | 44 | 45 | 47 | 186 | 187 | 192 => 0.5,
+        46 | 11 | 12 | 140 => 0.0,
+        2 | 35 | 36 | 37 | 38 | 163 | 165 => 2.0,
+        3 | 34 | 131 | 25 => 0.2,
+        4 | 29 | 132 | 193 => 0.7,
+        5 | 160 => 0.25,
+        14 => 0.9,
+        21 | 23 | 48 => 0.95,
+        26 => 0.05,
+        27 | 155 => 0.6,
+        30 => -0.5,
+        32 => 0.3,
+        182 | 183 => -0.7,
+        184 => -0.3,
+        185 => -0.2,
+        189 => 1.0,
+        _ => 0.8,
+    }
+}
+
+/// The land of a chunk while it is made.
+pub struct Surface {
+    pub blocks: Vec<u16>,
+    /// The highest block of each column that is not air.
+    pub tops: Vec<i32>,
+    /// The biomes a chunk can touch: 6 x 6 columns of 96.
+    biomes: Vec<u8>,
+    /// For the 5 x 5 columns of places between eight of these cubes, the biome if they agree, or
+    /// `MIXED`.
+    calm: Vec<u8>,
+    bands: Vec<u16>,
+    floor: Family,
+    slate: Family,
+    weather: Warmth,
+    /// Shifts the borders between biomes.
+    wobble: u64,
+    pub cx: i32 = 0,
+    pub cz: i32 = 0,
+    /// Whether the chunk belongs to the Nether.
+    pub deep: bool = false,
+    // The place that is worked on.
+    x: i32 = 0,
+    z: i32 = 0,
+    /// About how many blocks of soil there are, and how many more of sandstone.
+    soil: i32 = 0,
+    more: f64 = 0.0,
+    /// The lowest place that counts as the surface.
+    low: i32 = 0,
+    /// The noise most rules use.
+    patch: f64 = 0.0,
+}
+
+pub fn Surface.new(g: Ground, data: [u8], wobble: u64) -> Surface {
+    let a = g.n.root.named(source_name(data, .BedrockFloor))
+    let b = g.n.root.named(source_name(data, .Deepslate))
+    let c = g.n.root.named(source_name(data, .Bands))
+    Surface {
+        blocks: [], tops: Vec.filled(256, 0), biomes: Vec.filled(3456, UNKNOWN), calm: Vec.filled(2425, UNKNOWN), bands: make_bands(mut c),
+        floor: a.family(), slate: b.family(), weather: Warmth.new(), wobble,
+    }
+}
+
+priv fn paint_bands(mut bands: Vec<u16>, mut r: Xoro, thick: i32, block: u16) {
+    for _ in 0..r.between(6, 15) {
+        let tall = thick + r.below(3)
+        let from = r.below(BANDS)
+        for k in from..std.num.min(from + tall, BANDS) { bands[k.to_u64()] = block }
+    }
+}
+
+priv fn make_bands(mut r: Xoro) -> Vec<u16> {
+    let bands: Vec<u16> = Vec.filled(BANDS.to_u64(), BLOCK_HARDENED_CLAY)
+    let i = 0i32
+    while i < BANDS {
+        i += r.below(5) + 1
+        if i < BANDS { bands[i.to_u64()] = BLOCK_ORANGE_TERRACOTTA }
+        i += 1
+    }
+    paint_bands(mut bands, mut r, 1, BLOCK_YELLOW_TERRACOTTA)
+    paint_bands(mut bands, mut r, 2, BLOCK_BROWN_TERRACOTTA)
+    paint_bands(mut bands, mut r, 1, BLOCK_RED_TERRACOTTA)
+    let count = r.between(9, 15)
+    let at = 0i32
+    for _ in 0..count {
+        if at >= BANDS { break }
+        bands[at.to_u64()] = BLOCK_WHITE_TERRACOTTA
+        if at > 1 && r.coin() { bands[at.to_u64() - 1] = BLOCK_LIGHT_GRAY_TERRACOTTA }
+        if at < BANDS - 1 && r.coin() { bands[at.to_u64() + 1] = BLOCK_LIGHT_GRAY_TERRACOTTA }
+        at += r.below(16) + 4
+    }
+    move bands
+}
+
+/// Takes the blocks of a chunk that is still all air.
+pub fn Surface.start(mut s: Surface, move blocks: Vec<u16>, cx: i32, cz: i32, deep: bool) {
+    s.blocks = move blocks
+    s.cx = cx
+    s.cz = cz
+    s.deep = deep
+    for i in 0..s.biomes.len() { s.biomes[i] = UNKNOWN }
+    for i in 0..s.calm.len() { s.calm[i] = UNKNOWN }
+}
+
+@inline pub fn Surface.get(s: Surface, x: i32, y: i32, z: i32) -> u16 { if y < BOTTOM || y >= BOTTOM + HEIGHT { AIR } else { s.blocks[land_index(x, y, z)] } }
+@inline pub fn Surface.put(mut s: Surface, x: i32, y: i32, z: i32, block: u16) { s.blocks[land_index(x, y, z)] = block }
+
+/// The biome of the cube of four blocks at `qx`, `qy`, `qz`, which count in cubes.
+pub fn Surface.cube(mut s: Surface, g: Ground, mut m: Memory, qx: i32, qy: i32, qz: i32) -> u8 {
+    let k = std.num.clamp(qy + 16, 0, 95)
+    let i = (((qx - s.cx * 4 + 1) * 6 + qz - s.cz * 4 + 1) * 96 + k).to_u64()
+    if s.biomes[i] != UNKNOWN { return s.biomes[i] }
+    let b = if s.deep { g.deep_biome(qx, qz) } else { g.biome(mut m, qx * 4, (k - 16) * 4, qz * 4) }
+    s.biomes[i] = b
+    b
+}
+
+/// One step of the numbers behind the borders of biomes.
+@inline @overflow(wrap) priv fn stir(v: u64, by: u64) -> u64 { v * (v * 6364136223846793005 + 1442695040888963407) + by }
+@inline priv fn nudge(v: u64) -> f64 { (((v >> 24) & 1023).to_f64() / 1024.0 - 0.5) * 0.9 }
+
+/// The biome of a block. The borders between the cubes are ragged.
+pub fn Surface.biome(mut s: Surface, g: Ground, mut m: Memory, x: i32, y: i32, z: i32) -> u8 {
+    let (qx, qy, qz) = (x - 2 >> 2, y - 2 >> 2, z - 2 >> 2)
+    // Only at borders it matters which cube is closest.
+    let i = (((qx - s.cx * 4 + 1) * 5 + qz - s.cz * 4 + 1) * 97 + std.num.clamp(qy + 17, 0, 96)).to_u64()
+    if s.calm[i] == UNKNOWN {
+        let one = s.cube(g, mut m, qx, qy, qz)
+        let same = true
+        for k in 1i32..8 { if s.cube(g, mut m, qx + (k >> 2), qy + (k >> 1 & 1), qz + (k & 1)) != one { same = false } }
+        s.calm[i] = if same { one } else { MIXED }
+    }
+    if s.calm[i] != MIXED { return s.calm[i] }
+    let fx = (x - 2 & 3).to_f64() / 4.0
+    let fy = (y - 2 & 3).to_f64() / 4.0
+    let fz = (z - 2 & 3).to_f64() / 4.0
+    let (bx, by, bz) = (0i32, 0i32, 0i32)
+    let near = 1.0e300f64
+    for i in 0i32..8 {
+        let (a, b, c) = (i >> 2 & 1, i >> 1 & 1, i & 1)
+        let nx = (qx + a).to_u64()
+        let ny = (qy + b).to_u64()
+        let nz = (qz + c).to_u64()
+        let v = stir(stir(stir(stir(stir(stir(s.wobble, nx), ny), nz), nx), ny), nz)
+        let dx = fx - a.to_f64() + nudge(v)
+        v = stir(v, s.wobble)
+        let dy = fy - b.to_f64() + nudge(v)
+        v = stir(v, s.wobble)
+        let dz = fz - c.to_f64() + nudge(v)
+        let d = dz * dz + dy * dy + dx * dx
+        if near > d {
+            near = d
+            bx = a
+            by = b
+            bz = c
+        }
+    }
+    s.cube(g, mut m, qx + bx, qy + by, qz + bz)
+}
+
+pub fn Surface.top(s: Surface, x: i32, z: i32) -> i32 { s.tops[column_index(x, z)] }
+
+/// Prepares for a column.
+priv fn Surface.column(mut s: Surface, g: Ground, mut m: Memory, x: i32, z: i32) {
+    s.x = x
+    s.z = z
+    let (px, pz) = (x.to_f64(), z.to_f64())
+    let r = g.n.root.at(x, 0, z)
+    s.patch = g.n.at(.Surface, px, 0.0, pz)
+    s.soil = (s.patch * 2.75 + 3.0 + r.unit() * 0.25).to_i32()
+    s.more = g.n.at(.SurfaceSecondary, px, 0.0, pz)
+    let (bx, bz) = (x >> 4 << 4, z >> 4 << 4)
+    let (u, v) = ((x & 15).to_f64() / 16.0, (z & 15).to_f64() / 16.0)
+    let a = g.level(mut m, bx, bz).to_f64()
+    let b = g.level(mut m, bx + 16, bz).to_f64()
+    let c = g.level(mut m, bx, bz + 16).to_f64()
+    let d = g.level(mut m, bx + 16, bz + 16).to_f64()
+    s.low = blend(blend(a, b, u), blend(c, d, u), v).floor().to_i32().wrapping_add(s.soil - 8)
+}
+
+priv fn Surface.steep(s: Surface) -> bool {
+    let (x, z) = (s.x & 15, s.z & 15)
+    s.top(x, std.num.min(z + 1, 15)) >= s.top(x, std.num.max(z - 1, 0)) + 4 || s.top(std.num.max(x - 1, 0), z) >= s.top(std.num.min(x + 1, 15), z) + 4
+}
+
+priv fn Surface.noisy(s: Surface, g: Ground, noise: Noise, low: f64, high: f64) -> bool {
+    let v = g.n.at(noise, s.x.to_f64(), 0.0, s.z.to_f64())
+    v >= low && v <= high
+}
+priv fn Surface.striped(s: Surface) -> bool {
+    s.patch >= -0.909 && s.patch <= -0.5454 || s.patch >= -0.1818 && s.patch <= 0.1818 || s.patch >= 0.5454 && s.patch <= 0.909
+}
+
+priv fn Surface.band(s: Surface, g: Ground, y: i32) -> u16 {
+    let shift = (g.n.at(.ClayBands, s.x.to_f64(), 0.0, s.z.to_f64()) * 4.0 + 0.5).floor().to_i32()
+    s.bands[((y + shift + BANDS) % BANDS).to_u64()]
+}
+
+/// Makes the surface of a chunk whose ground is all stone.
+pub fn Surface.build(mut s: Surface, g: Ground, mut m: Memory) {
+    for i in 0..256i32 {
+        let (x, z) = (s.cx * 16 + (i >> 4), s.cz * 16 + (i & 15))
+        let first = s.top(x, z) + 1
+        let b = s.biome(g, mut m, x, first, z)
+        s.column(g, mut m, x, z)
+        if b == ERODED_BADLANDS { s.spires(g, first) }
+        let above = 0i32
+        let water = NO_WATER
+        // The lowest block of the ground here.
+        let under = 2147483647i32
+        let y = s.top(x, z) + 1
+        // Further down only the kind of stone changes.
+        let last = std.num.max(s.low, BOTTOM)
+        while y >= last {
+            let here = s.get(x, y, z)
+            if here == AIR {
+                above = 0
+                water = NO_WATER
+            } else if here == BLOCK_WATER || here == BLOCK_LAVA {
+                if water == NO_WATER { water = y + 1 }
+            } else {
+                if under >= y {
+                    under = y - 1
+                    while under >= BOTTOM && !is_open(s.get(x, under, z)) { under -= 1 }
+                    under += 1
+                }
+                above += 1
+                if here == BLOCK_STONE && s.rule(g, mut m, y, above, y - under + 1, water) is .Some(block) { s.put(x, y, z, block) }
+            }
+            y -= 1
+        }
+        y = std.num.min(y, 8)
+        while y >= BOTTOM {
+            if s.get(x, y, z) == BLOCK_STONE && s.stone(y) is .Some(block) { s.put(x, y, z, block) }
+            y -= 1
+        }
+        if is_cold_ocean(b) { s.iceberg(g, b, first) }
+    }
+}
+
+/// The block that belongs on top at a place that a cave has opened.
+pub fn Surface.cover(mut s: Surface, g: Ground, mut m: Memory, x: i32, y: i32, z: i32, water: i32) -> Option<u16> {
+    s.column(g, mut m, x, z)
+    s.rule(g, mut m, y, 1, 1, water)
+}
+
+/// Whether a chance that falls from 1 at `sure` to 0 at `never` is met.
+priv fn Surface.fades(s: Surface, f: Family, y: i32, sure: i32, never: i32) -> bool {
+    if y <= sure { return true }
+    if y >= never { return false }
+    let r = f.at(s.x, y, s.z)
+    r.short() < 1.0 - (y - sure).to_f64() / (never - sure).to_f64()
+}
+
+/// The block for stone at `y`, or nothing to keep it. `above` counts the blocks of ground from there
+/// to the next opening above, `below` to the one below, and `water` is the height of the water above.
+priv fn Surface.rule(mut s: Surface, g: Ground, mut m: Memory, y: i32, above: i32, below: i32, water: i32) -> Option<u16> {
+    if y < -59 && s.fades(s.floor, y, -64, -59) { return .Some(BLOCK_BEDROCK) }
+    if y >= s.low && s.skin(g, mut m, y, above, below, water) is .Some(block) { return .Some(block) }
+    s.stone(y)
+}
+/// The same below the surface.
+priv fn Surface.stone(s: Surface, y: i32) -> Option<u16> {
+    if y < -59 && s.fades(s.floor, y, -64, -59) { return .Some(BLOCK_BEDROCK) }
+    if s.fades(s.slate, y, 0, 8) { .Some(BLOCK_DEEPSLATE) } else { .None }
+}
+
+priv fn Surface.skin(mut s: Surface, g: Ground, mut m: Memory, y: i32, above: i32, below: i32, water: i32) -> Option<u16> {
+    let top = above <= 1
+    let soil = s.soil
+    let b = s.biome(g, mut m, s.x, y, s.z)
+    let dry = water == NO_WATER || y >= water
+    let shallow = water == NO_WATER || y >= water - 1
+    let reached = water == NO_WATER || y + above >= water - 6 - soil
+    let hanging = below <= 1
+    if top {
+        if b == WOODED_BADLANDS && y >= 97 + soil * 2 { return .Some(if s.striped() { BLOCK_COARSE_DIRT } else if dry { BLOCK_GRASS_BLOCK } else { BLOCK_DIRT }) }
+        if (b == SWAMP && y == 62 || b == MANGROVE_SWAMP && y >= 60 && y < 63) && s.noisy(g, .Swamp, 0.0, 1.0e300) { return .Some(BLOCK_WATER) }
+    }
+    if b == BADLANDS || b == ERODED_BADLANDS || b == WOODED_BADLANDS {
+        if top {
+            return .Some(if y >= 256 { BLOCK_ORANGE_TERRACOTTA }
+                else if y + above >= 74 + soil { if s.striped() { BLOCK_HARDENED_CLAY } else { s.band(g, y) } }
+                else if shallow { if hanging { BLOCK_RED_SANDSTONE } else { BLOCK_RED_SAND } }
+                else if soil > 0 { BLOCK_ORANGE_TERRACOTTA }
+                else if reached { BLOCK_WHITE_TERRACOTTA }
+                else if hanging { BLOCK_STONE } else { BLOCK_GRAVEL })
+        }
+        if y + above >= 63 - soil { return .Some(if y >= 63 && y + above < 74 + soil { BLOCK_ORANGE_TERRACOTTA } else { s.band(g, y) }) }
+        if above <= 1 + soil && reached { return .Some(BLOCK_WHITE_TERRACOTTA) }
+    }
+    if top && shallow {
+        if is_cold_ocean(b) && soil <= 0 {
+            if dry { return .Some(AIR) }
+            return .Some(if s.weather.at(warmth_of(b), true, s.x, y, s.z) < 0.15 { BLOCK_ICE } else { BLOCK_WATER })
+        }
+        return .Some(s.lawn(g, b, dry, hanging))
+    }
+    if reached {
+        if top && is_cold_ocean(b) && soil <= 0 { return .Some(BLOCK_WATER) }
+        if above <= 1 + soil { return .Some(s.earth(g, b, dry, hanging)) }
+        let extra = (s.more + 1.0) / 2.0
+        if (b == WARM_OCEAN || b == BEACH || b == SNOWY_BEACH) && above <= 1 + soil + (extra * 6.0).to_i32() { return .Some(BLOCK_SANDSTONE) }
+        if b == DESERT && above <= 1 + soil + (extra * 30.0).to_i32() { return .Some(BLOCK_SANDSTONE) }
+    }
+    if !top { return .None }
+    if b == FROZEN_PEAKS || b == JAGGED_PEAKS { return .Some(BLOCK_STONE) }
+    if b == WARM_OCEAN || b == LUKEWARM_OCEAN || b == DEEP_LUKEWARM_OCEAN { return .Some(if hanging { BLOCK_SANDSTONE } else { BLOCK_SAND }) }
+    .Some(if hanging { BLOCK_STONE } else { BLOCK_GRAVEL })
+}
+
+/// The highest block of the ground.
+priv fn Surface.lawn(s: Surface, g: Ground, b: u8, dry: bool, hanging: bool) -> u16 {
+    if b == FROZEN_PEAKS {
+        if s.steep() || s.noisy(g, .PackedIce, 0.0, 0.2) { return BLOCK_PACKED_ICE }
+        if s.noisy(g, .Ice, 0.0, 0.025) { return BLOCK_ICE }
+        if dry { return BLOCK_SNOW }
+    }
+    if b == SNOWY_SLOPES || b == JAGGED_PEAKS {
+        if s.steep() { return BLOCK_STONE }
+        if b == SNOWY_SLOPES && dry && s.noisy(g, .PowderSnow, 0.35, 0.6) { return BLOCK_POWDER_SNOW }
+        if dry { return BLOCK_SNOW }
+    }
+    if b == GROVE && dry { return if s.noisy(g, .PowderSnow, 0.35, 0.6) { BLOCK_POWDER_SNOW } else { BLOCK_SNOW } }
+    if s.bare(g, b, hanging) is .Some(block) { return block }
+    if b == WINDSWEPT_SAVANNA {
+        if s.patch >= 0.21212121212121213 { return BLOCK_STONE }
+        if s.patch >= -0.06060606060606061 { return BLOCK_COARSE_DIRT }
+    }
+    if b == WINDSWEPT_GRAVEL && s.gravelly(hanging) is .Some(rock) { return rock }
+    if b == PINE_TAIGA || b == SPRUCE_TAIGA {
+        if s.patch >= 0.21212121212121213 { return BLOCK_COARSE_DIRT }
+        if s.patch >= -0.11515151515151514 { return BLOCK_PODZOL }
+    }
+    if b == ICE_SPIKES && dry { return BLOCK_SNOW }
+    if b == MANGROVE_SWAMP { return BLOCK_MUD }
+    if b == MUSHROOM_FIELDS { return BLOCK_MYCELIUM }
+    if dry { BLOCK_GRASS_BLOCK } else { BLOCK_DIRT }
+}
+
+/// The soil below it.
+priv fn Surface.earth(s: Surface, g: Ground, b: u8, dry: bool, hanging: bool) -> u16 {
+    if b == FROZEN_PEAKS {
+        if s.steep() || s.noisy(g, .PackedIce, -0.5, 0.2) { return BLOCK_PACKED_ICE }
+        if s.noisy(g, .Ice, -0.0625, 0.025) { return BLOCK_ICE }
+        if dry { return BLOCK_SNOW }
+    }
+    if b == SNOWY_SLOPES {
+        if s.steep() { return BLOCK_STONE }
+        if dry { return if s.noisy(g, .PowderSnow, 0.45, 0.58) { BLOCK_POWDER_SNOW } else { BLOCK_SNOW } }
+    }
+    if b == JAGGED_PEAKS { return BLOCK_STONE }
+    if b == GROVE { return if dry && s.noisy(g, .PowderSnow, 0.45, 0.58) { BLOCK_POWDER_SNOW } else { BLOCK_DIRT } }
+    if s.bare(g, b, hanging) is .Some(block) { return block }
+    if b == WINDSWEPT_SAVANNA && s.patch >= 0.21212121212121213 { return BLOCK_STONE }
+    if b == WINDSWEPT_GRAVEL { return s.gravelly(hanging) ?? BLOCK_DIRT }
+    if b == MANGROVE_SWAMP { BLOCK_MUD } else { BLOCK_DIRT }
+}
+
+/// Rock, gravel and sand of biomes that have the same at all depths.
+priv fn Surface.bare(s: Surface, g: Ground, b: u8, hanging: bool) -> Option<u16> {
+    match b {
+        STONY_PEAKS => .Some(if s.noisy(g, .Calcite, -0.0125, 0.0125) { BLOCK_CALCITE } else { BLOCK_STONE }),
+        STONY_SHORE => .Some(if !hanging && s.noisy(g, .Gravel, -0.05, 0.05) { BLOCK_GRAVEL } else { BLOCK_STONE }),
+        WINDSWEPT_HILLS => if s.patch >= 0.12121212121212122 { .Some(BLOCK_STONE) } else { .None },
+        WARM_OCEAN | BEACH | SNOWY_BEACH | DESERT => .Some(if hanging { BLOCK_SANDSTONE } else { BLOCK_SAND }),
+        DRIPSTONE_CAVES => .Some(BLOCK_STONE),
+        _ => .None,
+    }
+}
+
+/// The rock of gravelly hills, or nothing where grass grows.
+priv fn Surface.gravelly(s: Surface, hanging: bool) -> Option<u16> {
+    if s.patch >= 0.12121212121212122 && s.patch < 0.24242424242424243 { return .Some(BLOCK_STONE) }
+    if s.patch >= -0.12121212121212122 && s.patch < 0.12121212121212122 { return .None }
+    .Some(if hanging { BLOCK_STONE } else { BLOCK_GRAVEL })
+}
+
+priv fn Surface.raise(mut s: Surface, y: i32) {
+    let i = column_index(s.x, s.z)
+    s.tops[i] = std.num.max(s.tops[i], y)
+}
+
+/// The tall spires of the eroded badlands.
+priv fn Surface.spires(mut s: Surface, g: Ground, first: i32) {
+    let (x, z) = (s.x.to_f64(), s.z.to_f64())
+    let d = std.f64.min((g.n.at(.BadlandsSurface, x, 0.0, z) * 8.25).abs(), g.n.at(.BadlandsPillar, x * 0.2, 0.0, z * 0.2) * 15.0)
+    if d <= 0.0 { return }
+    let roof = (g.n.at(.BadlandsPillarRoof, x * 0.75, 0.0, z * 0.75) * 1.5).abs()
+    let high = (64.0 + std.f64.min(d * d * 2.5, (roof * 50.0).ceil() + 24.0)).floor().to_i32()
+    if first > high { return }
+    let y = high
+    while y >= BOTTOM && s.get(s.x, y, s.z) != BLOCK_STONE {
+        if s.get(s.x, y, s.z) == BLOCK_WATER { return }
+        y -= 1
+    }
+    y = high
+    while y >= BOTTOM && s.get(s.x, y, s.z) == AIR {
+        s.put(s.x, y, s.z, BLOCK_STONE)
+        y -= 1
+    }
+    s.raise(high)
+}
+
+priv fn Surface.iceberg(mut s: Surface, g: Ground, b: u8, first: i32) {
+    let (x, z) = (s.x.to_f64(), s.z.to_f64())
+    let d = std.f64.min((g.n.at(.IcebergSurface, x, 0.0, z) * 8.25).abs(), g.n.at(.IcebergPillar, x * 1.28, 0.0, z * 1.28) * 15.0)
+    if d <= 1.8 { return }
+    let roof = (g.n.at(.IcebergPillarRoof, x * 1.17, 0.0, z * 1.17) * 1.5).abs()
+    let tall = std.f64.min(d * d * 1.2, (roof * 40.0).ceil() + 14.0)
+    if s.weather.at(warmth_of(b), true, s.x, 63, s.z) > 0.10000000149011612 { tall -= 2.0 }
+    let high = if tall > 2.0 { (tall + 63.0).to_i32() } else { 0 }
+    let deep = if tall > 2.0 { 63.0 - tall - 7.0 } else { 0.0 }
+    let r = g.n.root.at(s.x, 0, s.z)
+    let snow = 2 + r.below(4)
+    let white = 63 + 18 + r.below(10)
+    let done = 0i32
+    let y = std.num.max(first, high + 1)
+    while y >= s.low && y >= BOTTOM {
+        let here = s.get(s.x, y, s.z)
+        if y < BOTTOM + HEIGHT && (here == AIR && y < high && r.unit() > 0.01
+            || here == BLOCK_WATER && y > deep.to_i32() && y < 63 && deep != 0.0 && r.unit() > 0.15) {
+            let snowy = done <= snow && y > white
+            if snowy { done += 1 }
+            s.put(s.x, y, s.z, if snowy { BLOCK_SNOW } else { BLOCK_PACKED_ICE })
+            s.raise(y)
+        }
+        y -= 1
+    }
+}

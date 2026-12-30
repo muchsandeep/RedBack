@@ -1,0 +1,16 @@
+/// RedBack - Minecraft Bedrock server software in Blood.
+Package {
+    name: "redback"
+    version: "0.2.0"
+    entry: "redback.main"
+    src: "src"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: [
+            "ASN1_INTEGER_set", "BIO_*", "DTLS_client_method", "ERR_clear_error", "EVP_*", "HMAC",
+            "PEM_read_bio_PrivateKey", "PEM_write_bio_PrivateKey", "RAND_bytes", "SSL_*", "TLS_client_method", "X509_*",
+            "d2i_PUBKEY_bio", "i2d_PUBKEY_bio",
+        ]
+        linux: Link { libs: ["ssl", "crypto"] }
+    }
+}

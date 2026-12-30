@@ -1,0 +1,896 @@
+/// The packets the server sends. Every function adds one of them to a batch, with its fields in the
+/// order of the protocol. The first number in each is that of the packet.
+namespace redback
+
+/// Players see themselves as this entity. Everyone else is `2 + player index`, so movement can be
+/// broadcast to all players in one shared batch: a client ignores its own, unknown entity.
+pub const SELF: i64 = 1
+pub fn entity_of(player: u64) -> i64 { player.to_i64() + 2 }
+
+/// The height of the eyes, which is where the protocol places players.
+pub const EYES: f32 = 1.62
+
+/// Writes the place of a block as clients know it, see `redback.realm`.
+priv fn Buf.block_at(mut b: Buf, x: i32, y: i32, z: i32) {
+    b.vari32(x)
+    b.vari32(redback.realm.local(y))
+    b.vari32(z)
+}
+/// The same for any position.
+priv fn Buf.place(mut b: Buf, x: f32, y: f32, z: f32) { b.vec3(x, y - redback.realm.base(realm.of(block_of(y))).to_f32(), z) }
+
+/// The block that a position is in.
+pub fn block_of(v: f32) -> i32 { v.floor().to_i32() }
+
+pub fn Buf.play_status(mut out: Buf, status: u32) { out.packet(2) { mut b => b.bytes.push_u32_be(status) } }
+
+pub fn Buf.disconnect(mut out: Buf, reason: i32, message: str) {
+    out.packet(5) { mut b => {
+        b.vari32(reason)
+        b.varu32(0)
+        b.string(message)
+        b.string("")
+    } }
+}
+
+pub fn Buf.network_settings(mut out: Buf, threshold: u16) {
+    out.packet(143) { mut b => {
+        b.u16(threshold)
+        b.u16(0) // DEFLATE
+        b.flag(false)
+        b.u8(0)
+        b.f32(0.0)
+        b.u8(1) // Recover quickly from lost packets.
+    } }
+}
+
+/// Four flags, a UUID, an empty version and no packs.
+pub fn Buf.resource_packs_info(mut out: Buf) { out.packet(6) { mut b => b.zeros(22) } }
+
+/// All rules that are switches. One more tells the client what this server does not do.
+priv fn Buf.rule_list(mut b: Buf, r: Rules) {
+    b.varu64(RULE_NAMES.len() + 1)
+    for i in 0..RULE_NAMES.len() { b.rule(std.text.ascii_lower_str(RULE_NAMES[i]), r.on(1u32 << i.to_u32())) }
+    b.rule("locatorbar", false)
+}
+priv fn Buf.rule(mut b: Buf, name: str, on: bool) {
+    b.string(name)
+    b.flag(false)
+    b.varu32(1)
+    b.flag(on)
+}
+pub fn Buf.game_rules(mut out: Buf, r: Rules) { out.packet(72) { mut b => b.rule_list(r) } }
+
+/// How a world starts for a player.
+pub struct Start {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub mode: Mode,
+    pub world_mode: Mode,
+    pub spawn: (i32, i32, i32),
+    pub time: i64,
+    pub rules: Rules,
+}
+
+/// `definitions` holds data/block_definitions.bin: the vanilla blocks that the client does not know
+/// by itself. It numbers the states over all blocks, so every number depends on this list.
+pub fn Buf.start_game(mut out: Buf, s: Start, world: str, definitions: [u8]) {
+    out.packet(11) { mut b => {
+        b.vari64(SELF)
+        b.varu64(SELF.to_u64())
+        b.vari32(s.mode.number())
+        b.place(s.x, s.y, s.z)
+        b.zeros(8) // Pitch and yaw
+        b.u64(0) // Seed
+        b.u16(0) // Default spawn biome
+        b.string("")
+        b.vari32(redback.realm.of(block_of(s.y)))
+        b.vari32(1) // Infinite generator
+        b.vari32(s.world_mode.number())
+        b.flag(false) // Hardcore
+        b.vari32(2) // Normal
+        b.block_at(s.spawn.0, s.spawn.1, s.spawn.2)
+        b.flag(true) // Achievements disabled
+        b.vari32(0) // Not an editor world
+        b.zeros(3)
+        b.vari32(0) // The day is not locked at a time.
+        b.varu32(0) // Education features
+        b.flag(true)
+        b.string("")
+        b.zeros(8) // Rain, lightning
+        b.flag(false)
+        b.flag(true) // Multiplayer, visible on the local network
+        b.flag(true)
+        b.vari32(0) // Not announced on Xbox Live or the platform
+        b.vari32(0)
+        b.flag(true) // Commands
+        b.flag(false) // Resource packs required
+        b.rule_list(s.rules)
+        b.u32(0) // Experiments
+        b.flag(false)
+        b.flag(false) // Bonus chest, starting map
+        b.flag(false)
+        b.u8(1) // Member
+        b.u32(0) // Chunk tick radius
+        b.zeros(10) // Pack locks, template and skin restrictions
+        b.string(GAME_VERSION)
+        b.zeros(8) // Limited world size
+        b.flag(false) // New nether
+        b.string("") // Education resource link
+        b.string("")
+        b.flag(false) // Experimental gameplay: not forced
+        b.zeros(2) // No chat or interaction restrictions
+        b.vari32(0)
+        b.flag(false)
+        b.string("")
+        b.string(world)
+        b.string("")
+        b.flag(false) // Trial
+        b.vari32(0) // No rewind; the server decides about block breaking.
+        b.flag(true)
+        b.u64(s.time.to_u64())
+        b.vari32(0) // Enchantment seed
+        b.raw(definitions)
+        b.string("6f2a1c58-3d0e-4b7a-9c41-52d7e8b06f13") // Correlates reports; must look like a UUID.
+        b.flag(true) // The server decides about inventories.
+        b.string(GAME_VERSION)
+        b.raw([10, 0, 0]) // An empty NBT compound
+        b.u64(0) // Block state checksum: not checked
+        b.zeros(16)
+        b.zeros(4) // The last one: no join information
+        b.zeros(4) // Four empty texts
+    } }
+}
+
+pub fn Buf.chunk_radius(mut out: Buf, radius: i32) { out.packet(70) { mut b => b.vari32(radius) } }
+
+/// Moves the area in which the client keeps chunks. It is a little larger than the view, so that
+/// the client never drops a chunk the server believes it has.
+pub fn Buf.chunk_publisher(mut out: Buf, x: i32, y: i32, z: i32, radius: i32) {
+    out.packet(121) { mut b => {
+        b.block_at(x, y, z)
+        b.varu32(((radius + 2) * 16).to_u32())
+        b.u32(0)
+    } }
+}
+
+/// Announces a chunk with its biomes. The client then requests the lowest `sections` sections.
+pub fn Buf.level_chunk(mut out: Buf, x: i32, z: i32, sections: u64, biomes: [u8]) {
+    out.packet(58) { mut b => {
+        b.vari32(redback.realm.plain(x))
+        b.vari32(z)
+        b.vari32(redback.realm.of_chunk(x))
+        b.varu32(0)
+        b.flag(true)
+        b.vari32(sections.to_i32())
+        b.flag(false)
+        b.varu32(0)
+        b.blob(biomes)
+        b.flag(false)
+    } }
+}
+
+/// Answers a request for sections around section `x`, `y`, `z`. `answers` holds `count` of them.
+pub fn Buf.sub_chunks(mut out: Buf, x: i32, y: i32, z: i32, count: u64, answers: [u8]) {
+    out.packet(174) { mut b => {
+        b.flag(false)
+        b.vari32(redback.realm.of_chunk(x))
+        b.u32(redback.realm.plain(x).to_u32())
+        b.u32(y.to_u32())
+        b.u32(z.to_u32())
+        b.varu64(count)
+        b.raw(answers)
+    } }
+}
+
+pub fn Buf.update_block(mut out: Buf, x: i32, y: i32, z: i32, block: u16) { out.set_layer(x, y, z, block, 0) }
+/// Takes the water away that shared its place with a block.
+pub fn Buf.clear_water(mut out: Buf, x: i32, y: i32, z: i32) { out.set_layer(x, y, z, AIR, 1) }
+priv fn Buf.set_layer(mut out: Buf, x: i32, y: i32, z: i32, block: u16, layer: u32) {
+    out.packet(21) { mut b => {
+        b.block_at(x, y, z)
+        b.varu32(block.to_u32())
+        b.varu32(3) // Update neighbours and tell clients.
+        b.varu32(layer)
+    } }
+}
+
+pub fn Buf.level_event(mut out: Buf, event: i32, x: f32, y: f32, z: f32, data: i32) {
+    out.packet(25) { mut b => {
+        b.vari32(event)
+        b.place(x, y, z)
+        b.vari32(data)
+    } }
+}
+/// The particles and sound of a block that breaks.
+pub fn Buf.break_effect(mut out: Buf, x: i32, y: i32, z: i32, block: u16) {
+    out.level_event(2001, x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, block.to_i32())
+}
+/// Shows cracks on a block that takes `ticks` to break, or none for 0.
+pub fn Buf.crack(mut out: Buf, x: i32, y: i32, z: i32, ticks: i32) {
+    out.level_event(if ticks > 0 { 3600 } else { 3601 }, x.to_f32(), y.to_f32(), z.to_f32(), if ticks > 0 { 65535 / ticks } else { 0 })
+}
+/// Starts or stops rain, or a thunderstorm.
+pub fn Buf.weather(mut out: Buf, thunder: bool, on: bool) {
+    let event = if thunder { if on { 3002 } else { 3004 } } else if on { 3001 } else { 3003 }
+    out.level_event(event, 0.0, 0.0, 0.0, if on { 65535 } else { 0 })
+}
+/// The green sparks of a plant that got bone meal, and the cloud of an explosion.
+pub fn Buf.growth(mut out: Buf, x: i32, y: i32, z: i32) { out.level_event(2005, x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, 0) }
+pub fn Buf.explosion(mut out: Buf, x: f32, y: f32, z: f32) { out.level_event(2025, x, y, z, 0) }
+
+/// Plays a sound. `block` is what it comes from.
+pub fn Buf.sound(mut out: Buf, name: str, x: f32, y: f32, z: f32, block: Option<u16>) {
+    let data: i32 = if block is .Some(b) { b.to_i32() } else { -1 }
+    out.noise(name, x, y, z, data, "", false)
+}
+/// A sound that a kind of creature makes.
+pub fn Buf.voice(mut out: Buf, name: str, kind: str, x: f32, y: f32, z: f32, baby: bool) { out.noise(name, x, y, z, -1, "minecraft:$kind", baby) }
+priv fn Buf.noise(mut out: Buf, name: str, x: f32, y: f32, z: f32, data: i32, kind: str, baby: bool) {
+    out.packet(123) { mut b => {
+        b.string(name)
+        b.place(x, y, z)
+        b.vari32(data)
+        b.string(kind)
+        b.flag(baby)
+        b.flag(false)
+        b.u64(0xFFFF_FFFF_FFFF_FFFF)
+        b.flag(false)
+    } }
+}
+
+/// Opens or closes the lid of a chest.
+pub fn Buf.chest_lid(mut out: Buf, x: i32, y: i32, z: i32, open: bool) {
+    out.packet(26) { mut b => {
+        b.block_at(x, y, z)
+        b.vari32(1)
+        b.vari32(if open { 1 } else { 0 })
+    } }
+}
+
+/// Plays a note, 0 to 24, with one of the instruments.
+pub fn Buf.tone(mut out: Buf, x: i32, y: i32, z: i32, instrument: i32, note: i32) {
+    out.packet(26) { mut b => {
+        b.block_at(x, y, z)
+        b.vari32(instrument)
+        b.vari32(note)
+    } }
+    out.noise("note", x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, instrument << 8 | note, "", false)
+}
+/// Lets the player write on a sign.
+pub fn Buf.open_sign(mut out: Buf, x: i32, y: i32, z: i32, front: bool) {
+    out.packet(303) { mut b => {
+        b.block_at(x, y, z)
+        b.flag(front)
+    } }
+}
+/// The offers of an enchanting table, by the places at which they are.
+pub fn Buf.charm_offers(mut out: Buf, offers: [Offer]) {
+    out.packet(146) { mut b => {
+        b.varu32(offers.len().to_u32())
+        for k in 0..offers.len() {
+            b.u8(offers[k].cost.to_u8())
+            b.u32(k.to_u32())
+            b.varu32(0)
+            b.varu32(offers[k].charms.len().to_u32())
+            for (kind, level) in offers[k].charms { b.raw([kind, level.to_u8()]) }
+            b.varu32(0)
+            b.string(["mystic", "ancient", "arcane"][k])
+            b.varu32(k.to_u32())
+        }
+    } }
+}
+/// Shows a line in large letters.
+pub fn Buf.title(mut out: Buf, text: str) {
+    out.packet(88) { mut b => {
+        b.vari32(2)
+        b.string(text)
+        for v in [10i32, 70, 20] { b.vari32(v) }
+        b.zeros(4)
+    } }
+}
+/// Tells how many sleep and how many would have to.
+pub fn Buf.sleeping(mut out: Buf, asleep: i32, all: i32) {
+    out.packet(124) { mut b => {
+        b.vari32(9801)
+        let data = Buf.new()
+        for (name, v) in [("ableToSleep", 1i32), ("overworldPlayerCount", std.num.max(all, 1)), ("sleepingPlayerCount", asleep)] {
+            data.u8(3)
+            data.string(name)
+            data.vari32(v)
+        }
+        b.blob(data.bytes)
+    } }
+}
+/// Lays a player into a bed, or lets it stand.
+pub fn Buf.rest(mut out: Buf, id: i64, bed: Option<(i32, i32, i32)>) {
+    out.packet(39) { mut b => {
+        b.varu64(id.to_u64())
+        b.varu32(2)
+        b.meta_u8(26, if bed.is_some() { 2 } else { 0 })
+        b.varu32(28)
+        b.raw([6, 6])
+        let (x, y, z) = bed ?? (0, 0, 0)
+        b.block_at(x, y, z)
+        b.zeros(3)
+    } }
+}
+pub fn Buf.get_up(mut out: Buf, id: i64) { out.animate(id, 3) }
+
+/// Tells about the block entity that comes with a block.
+pub fn Buf.block_entity(mut out: Buf, x: i32, y: i32, z: i32, entity: u8) { out.block_entity_with(x, y, z, entity, []) }
+pub fn Buf.block_entity_with(mut out: Buf, x: i32, y: i32, z: i32, entity: u8, more: [u8]) {
+    out.packet(56) { mut b => {
+        b.block_at(x, y, z)
+        b.block_entity_fields(entity, x, redback.realm.local(y), z, more)
+    } }
+}
+
+pub fn Buf.set_time(mut out: Buf, time: i64) { out.packet(10) { mut b => b.vari32(time.to_i32()) } }
+
+/// Shows a line in the chat.
+pub fn Buf.message(mut out: Buf, line: str) {
+    if line.len() == 0 { return } // Clients reject an empty message.
+    out.packet(9) { mut b => {
+        b.zeros(3)
+        b.string(line)
+        b.string("")
+        b.string("")
+        b.flag(false)
+    } }
+}
+
+/// Moves a player. With `jump` it appears there at once.
+pub fn Buf.move_player(mut out: Buf, id: i64, x: f32, y: f32, z: f32, pitch: f32, yaw: f32, head: f32, jump: bool, ground: bool) {
+    out.packet(19) { mut b => {
+        b.varu64(id.to_u64())
+        b.place(x, y, z)
+        b.vec3(pitch, yaw, head)
+        b.u8(if jump { 2 } else { 0 })
+        b.flag(ground)
+        b.varu64(0)
+        b.flag(jump)
+        if jump { b.zeros(8) }
+        b.varu64(0)
+    } }
+}
+
+// Entity metadata: a key, the type twice and the value.
+
+priv fn Buf.meta_i64(mut b: Buf, key: u32, v: u64) {
+    b.varu32(key)
+    b.raw([7, 7])
+    b.vari64(v.to_i64())
+}
+priv fn Buf.meta_i32(mut b: Buf, key: u32, v: i32) {
+    b.varu32(key)
+    b.raw([2, 2])
+    b.vari32(v)
+}
+priv fn Buf.meta_i16(mut b: Buf, key: u32, v: i32) {
+    b.varu32(key)
+    b.raw([1, 1])
+    b.u16(v.to_u16())
+}
+priv fn Buf.meta_u8(mut b: Buf, key: u32, v: u8) {
+    b.varu32(key)
+    b.raw([0, 0, v])
+}
+priv fn Buf.meta_f32(mut b: Buf, key: u32, v: f32) {
+    b.varu32(key)
+    b.raw([3, 3])
+    b.f32(v)
+}
+
+priv fn Buf.meta_text(mut b: Buf, key: u32, v: str) {
+    b.varu32(key)
+    b.raw([4, 4])
+    b.string(v)
+}
+
+// Bits of the flags of entities.
+pub const RIDING: u64 = 0x4
+/// Others can stand on it.
+pub const STACKABLE: u64 = 0x20_0000_0000
+/// It shows its name, also from afar.
+priv const NAMED: u64 = 0xC000
+pub const ON_FIRE: u64 = 0x1
+pub const SNEAKING: u64 = 0x2
+pub const SPRINTING: u64 = 0x8
+pub const INVISIBLE: u64 = 0x20
+/// Eating, for instance.
+pub const USING: u64 = 0x10
+pub const IN_LOVE: u64 = 0x80
+pub const IGNITED: u64 = 0x400
+pub const BABY: u64 = 0x800
+pub const CLIMBING: u64 = 0x4_0000
+pub const ANGRY: u64 = 0x200_0000
+pub const SHEARED: u64 = 0x8000_0000
+priv const BREATHING: u64 = 0x8_0000_0000
+/// Collision and gravity.
+priv const SOLID_BODY: u64 = 0x3_0000_0000_0000
+pub const SWIMMING: u64 = 0x200_0000_0000_0000
+/// Climbing, breathing, collision and gravity, which every player has, and a visible name.
+priv const PLAYER_FLAGS: u64 = 0x3_0008_0008_C000
+
+/// The most ticks of air there are.
+pub const FULL_AIR: i32 = 300
+
+/// `seat` is where the player sits on something.
+priv fn Buf.player_metadata(mut b: Buf, flags: u64, air: i32, seat: Option<(f32, f32, f32)>) {
+    b.varu32(if seat.is_some() { 7 } else { 6 })
+    // Without the breathing flag, clients show how much air is left.
+    b.meta_i64(0, flags | if air < FULL_AIR { PLAYER_FLAGS & ~BREATHING } else { PLAYER_FLAGS })
+    b.meta_i16(7, std.num.max(air, 0))
+    b.meta_f32(38, 1.0)
+    b.meta_i16(42, FULL_AIR)
+    b.meta_f32(53, 0.6)
+    b.meta_f32(54, 1.8)
+    if seat is .Some((x, y, z)) {
+        b.varu32(56)
+        b.raw([8, 8])
+        b.vec3(x, y, z)
+    }
+}
+
+pub fn Buf.player_data(mut out: Buf, id: i64, flags: u64, air: i32) { out.player_seat(id, flags, air, .None) }
+pub fn Buf.player_seat(mut out: Buf, id: i64, flags: u64, air: i32, seat: Option<(f32, f32, f32)>) {
+    out.packet(39) { mut b => {
+        b.varu64(id.to_u64())
+        b.player_metadata(flags, air, seat)
+        b.zeros(3)
+    } }
+}
+
+/// Puts an entity onto another one: 1 in front, 2 behind, 0 off again.
+pub fn Buf.link(mut out: Buf, ride: i64, rider: i64, how: u8) {
+    out.packet(41) { mut b => {
+        b.vari64(ride)
+        b.vari64(rider)
+        b.u8(how)
+        b.flag(true)
+        b.flag(true)
+        b.f32(0.0)
+    } }
+}
+
+pub fn Buf.remove_actor(mut out: Buf, id: i64) { out.packet(14) { mut b => b.vari64(id) } }
+
+// Game modes and abilities.
+
+@derive(Copy, std.Eq) pub enum Mode { Survival, Creative, Adventure, Spectator }
+
+pub fn Mode.number(m: Mode) -> i32 { match m { .Survival => 0, .Creative => 1, .Adventure => 2, .Spectator => 6 } }
+pub fn Mode.of(n: i32) -> Mode { match n { 1 => .Creative, 2 => .Adventure, 6 => .Spectator, _ => .Survival } }
+pub fn Mode.name(m: Mode) -> str { match m { .Survival => "Survival", .Creative => "Creative", .Adventure => "Adventure", .Spectator => "Spectator" } }
+/// The mode with a name, an initial or a number.
+pub fn Mode.parse(s: str) -> Option<Mode> {
+    match s {
+        "survival" | "s" | "0" => .Some(.Survival),
+        "creative" | "c" | "1" => .Some(.Creative),
+        "adventure" | "a" | "2" => .Some(.Adventure),
+        "spectator" | "sp" | "6" => .Some(.Spectator),
+        _ => .None,
+    }
+}
+/// Whether players in this mode can get hurt and hungry.
+pub fn Mode.mortal(m: Mode) -> bool { m == .Survival || m == .Adventure }
+
+priv const BUILD: u32 = 0x3
+/// Doors, containers, attacks.
+priv const INTERACT: u32 = 0x3C
+priv const INVULNERABLE: u32 = 0x100
+priv const FLYING: u32 = 0x200
+priv const MAY_FLY: u32 = 0x400
+priv const INSTANT_BUILD: u32 = 0x800
+priv const NO_CLIP: u32 = 0x2_0000
+
+/// Writes the abilities of a game mode.
+priv fn Buf.abilities(mut b: Buf, id: i64, mode: Mode, flying: bool) {
+    let on = match mode {
+        .Survival | .Spectator => BUILD | INTERACT,
+        .Creative => BUILD | INTERACT | INVULNERABLE | MAY_FLY | INSTANT_BUILD,
+        .Adventure => INTERACT,
+    } | if flying { FLYING } else { 0 }
+    b.u64(id.to_u64())
+    b.u8(1)
+    b.u8(0)
+    b.varu32(if mode == .Spectator { 2 } else { 1 })
+    // A layer on top keeps spectators flying through blocks without touching anything.
+    if mode == .Spectator { b.ability_layer(2, BUILD | INTERACT | INVULNERABLE | FLYING | MAY_FLY | INSTANT_BUILD | NO_CLIP, INVULNERABLE | FLYING | NO_CLIP) }
+    b.ability_layer(1, 0xF_FFFF, on)
+}
+priv fn Buf.ability_layer(mut b: Buf, kind: u16, set: u32, on: u32) {
+    b.u16(kind)
+    b.u32(set)
+    b.u32(on)
+    b.vec3(0.05, 1.0, 0.1)
+}
+
+pub fn Buf.update_abilities(mut out: Buf, mode: Mode, flying: bool) { out.packet(187) { mut b => b.abilities(SELF, mode, flying) } }
+pub fn Buf.set_gamemode(mut out: Buf, mode: Mode) { out.packet(62) { mut b => b.vari32(mode.number()) } }
+/// Tells others about the game mode of a player.
+pub fn Buf.update_gamemode(mut out: Buf, id: i64, mode: Mode) {
+    out.packet(151) { mut b => {
+        b.vari32(mode.number())
+        b.vari64(id)
+        b.varu64(0)
+    } }
+}
+
+// Players.
+
+/// What other players need to show a player.
+pub struct Look { pub id: i64, pub uuid: [u8; 16], pub name: str, pub x: f32, pub y: f32, pub z: f32, pub pitch: f32, pub yaw: f32, pub head: f32, pub item: Stack, pub mode: Mode, pub flags: u64, pub seat: Option<(f32, f32, f32)> }
+
+pub fn Buf.add_player(mut out: Buf, p: Look, items: Items) {
+    out.packet(12) { mut b => {
+        b.raw(p.uuid)
+        b.string(p.name)
+        b.varu64(p.id.to_u64())
+        b.string("")
+        b.place(p.x, p.y - EYES, p.z)
+        b.vec3(0.0, 0.0, 0.0)
+        b.vec3(p.pitch, p.yaw, p.head)
+        b.stack(shown(p.item), items)
+        b.vari32(p.mode.number())
+        b.player_metadata(p.flags, FULL_AIR, p.seat)
+        b.zeros(2)
+        b.abilities(p.id, p.mode, false)
+        b.varu32(0)
+        b.flag(false)
+        b.string("")
+        b.u32(0)
+    } }
+}
+/// What others see of a stack.
+priv fn shown(s: Stack) -> Stack { if s.item == 0 { s } else { Stack { count: 1, damage: 0, net: 1, ..s } } }
+
+pub fn Buf.list_add(mut out: Buf, id: i64, uuid: [u8; 16], name: str, xuid: str, skin: [u8]) {
+    out.packet(63) { mut b => {
+        b.varu32(1)
+        b.varu32(1)
+        b.u8(0)
+        b.raw(uuid)
+        b.vari64(id)
+        b.string(name)
+        b.string(xuid)
+        b.string("")
+        b.string("")
+        b.u32(0xFFFF_FFFF) // Unknown platform
+        b.raw(skin)
+        b.zeros(3)
+        b.u32(0xFFFF_FFFF)
+    } }
+}
+pub fn Buf.list_remove(mut out: Buf, uuid: [u8; 16]) {
+    out.packet(63) { mut b => {
+        b.varu32(1)
+        b.varu32(0)
+        b.u8(1)
+        b.raw(uuid)
+    } }
+}
+
+/// Shows a player swinging an arm, or the stars of a hit from above.
+pub fn Buf.swing(mut out: Buf, id: i64) { out.animate(id, 1) }
+pub fn Buf.critical(mut out: Buf, id: i64) { out.animate(id, 4) }
+priv fn Buf.animate(mut out: Buf, id: i64, what: u8) {
+    out.packet(44) { mut b => {
+        b.u8(what)
+        b.varu64(id.to_u64())
+        b.zeros(6)
+    } }
+}
+
+/// Tells what somebody holds. For players themselves this also selects the slot.
+pub fn Buf.held_item(mut out: Buf, id: i64, s: Stack, slot: u8, items: Items) {
+    out.packet(31) { mut b => {
+        b.varu64(id.to_u64())
+        b.stack(if id == SELF { s } else { shown(s) }, items)
+        b.raw([slot, slot, 0])
+    } }
+}
+
+/// Shows the armour of another player: four slots from the helmet to the boots.
+pub fn Buf.armour(mut out: Buf, id: i64, slots: [Stack], items: Items) {
+    out.packet(32) { mut b => {
+        b.varu64(id.to_u64())
+        for s in slots { b.stack(s, items) }
+        b.stack(Stack.default(), items)
+    } }
+}
+
+priv fn Buf.attribute(mut b: Buf, name: str, most: f32, v: f32) {
+    for _ in 0..2u32 { b.vec3(0.0, most, v) }
+    b.string(name)
+    b.varu32(0)
+}
+
+/// How a player is doing.
+@derive(Copy, std.Eq) pub struct Vitals { pub health: f32, pub full: f32, pub padding: f32, pub food: i32, pub saturation: f32, pub exhaustion: f32, pub level: i32, pub progress: f32 }
+
+/// `all` adds what never changes.
+pub fn Buf.attributes(mut out: Buf, v: Vitals, all: bool) {
+    out.packet(29) { mut b => {
+        b.varu64(SELF.to_u64())
+        b.varu32(if all { 8 } else { 7 })
+        b.attribute("minecraft:health", v.full, v.health.ceil())
+        b.attribute("minecraft:player.hunger", 20.0, v.food.to_f32())
+        b.attribute("minecraft:player.saturation", 20.0, v.saturation)
+        b.attribute("minecraft:player.exhaustion", 5.0, v.exhaustion)
+        b.attribute("minecraft:player.level", 24791.0, v.level.to_f32())
+        b.attribute("minecraft:player.experience", 1.0, v.progress)
+        b.attribute("minecraft:absorption", 1024.0, v.padding)
+        if all { b.attribute("minecraft:movement", 1024.0, 0.1) }
+        b.varu64(0)
+    } }
+}
+
+/// How fast the player walks. Sent only when that changes, because clients begin to run anew.
+pub fn Buf.pace(mut out: Buf, pace: f32) {
+    out.packet(29) { mut b => {
+        b.varu64(SELF.to_u64())
+        b.varu32(1)
+        b.attribute("minecraft:movement", 1024.0, 0.1 * pace)
+        b.varu64(0)
+    } }
+}
+/// Adds (1), changes (2) or removes (3) an effect of the player.
+pub fn Buf.effect(mut out: Buf, what: u8, e: Effect) {
+    out.packet(28) { mut b => {
+        b.varu64(SELF.to_u64())
+        b.u8(what)
+        b.vari32(e.kind.to_i32())
+        b.vari32(e.level - 1)
+        b.flag(true)
+        b.vari32(e.left)
+        b.varu64(0)
+        b.flag(false)
+    } }
+}
+
+pub const HURT: u8 = 2
+pub const DEATH: u8 = 3
+pub const ATTACKS: u8 = 4
+pub const ORB_TAKEN: i32 = 1051
+
+pub fn Buf.actor_event(mut out: Buf, id: i64, event: u8) {
+    out.packet(27) { mut b => {
+        b.varu64(id.to_u64())
+        b.u8(event)
+        b.vari32(0)
+        b.flag(false)
+    } }
+}
+
+/// Pushes an entity.
+pub fn Buf.motion(mut out: Buf, id: i64, x: f32, y: f32, z: f32) {
+    out.packet(40) { mut b => {
+        b.varu64(id.to_u64())
+        b.vec3(x, y, z)
+        b.varu64(0)
+    } }
+}
+
+/// Takes a player to another realm, to the position of the eyes. The client shows a loading screen
+/// until it has the chunks around it.
+pub fn Buf.change_realm(mut out: Buf, to: i32, x: f32, y: f32, z: f32, screen: u32) {
+    out.packet(61) { mut b => {
+        b.vari32(to)
+        b.place(x, y, z)
+        b.flag(false)
+        b.flag(true)
+        b.u32(screen)
+    } }
+    // Stop the sound of the portal.
+    out.packet(87) { mut b => {
+        b.string("")
+        b.flag(true)
+        b.flag(false)
+    } }
+    out.play_status(3)
+    // The server tells the client that it has arrived, although the client tells that as well.
+    out.packet(36) { mut b => {
+        b.varu64(SELF.to_u64())
+        b.vari32(14)
+        b.zeros(7)
+    } }
+}
+
+/// Allows a dead player to come back, at the position of the eyes.
+pub fn Buf.respawn(mut out: Buf, x: f32, y: f32, z: f32) {
+    out.packet(45) { mut b => {
+        b.place(x, y, z)
+        b.u8(1)
+        b.varu64(SELF.to_u64())
+    } }
+}
+/// What the death screen says.
+pub fn Buf.death_info(mut out: Buf, message: str) {
+    out.packet(189) { mut b => {
+        b.string(message)
+        b.varu32(0)
+    } }
+}
+
+// Other entities.
+
+/// The number that says more about some entities.
+@derive(Copy) pub enum Detail { None, Variant(i32), Colour(u8), Points(i32), Auxiliary(i32), Fuse(i32), Boat(i32),
+    /// The job of a villager, its tier from 0 and its experience.
+    Trader(i32, i32, i32) }
+
+/// What a client needs to show a creature or a thing. The kind comes without `minecraft:`.
+pub struct Actor {
+    pub id: i64,
+    pub kind: str,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub vx: f32 = 0.0,
+    pub vy: f32 = 0.0,
+    pub vz: f32 = 0.0,
+    pub pitch: f32 = 0.0,
+    pub yaw: f32 = 0.0,
+    pub flags: u64 = 0,
+    pub detail: Detail = .None,
+    /// What it was called by a player.
+    pub name: str = "",
+    pub scale: f32 = 1.0,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// How boats float, for clients.
+priv const BUOYANCY: str = "{\"apply_gravity\":true,\"base_buoyancy\":1.0,\"big_wave_probability\":0.03,\"big_wave_speed\":10.0,\"drag_down_on_buoyancy_removed\":0.0,\"liquid_blocks\":[\"minecraft:water\",\"minecraft:flowing_water\"],\"simulate_waves\":true}"
+
+priv fn Buf.actor_metadata(mut b: Buf, a: Actor) {
+    let named = a.name.len() > 0
+    b.varu32(4 + if named { 1 } else { 0 } + match a.detail { .None => 0, .Boat(_) => 3, .Trader(_, _, _) => 4, _ => 1 })
+    b.meta_i64(0, a.flags | SOLID_BODY | if named { NAMED } else { 0 })
+    // Keys go up.
+    match a.detail {
+        .Variant(v) | .Boat(v) | .Trader(v, _, _) => b.meta_i32(2, v),
+        .Colour(v) => b.meta_u8(3, v),
+        .Points(v) => b.meta_i32(15, v),
+        .Auxiliary(v) => b.meta_i16(36, v),
+        _ => {},
+    }
+    if named { b.meta_text(4, a.name) }
+    b.meta_f32(38, a.scale)
+    b.meta_f32(53, a.width)
+    b.meta_f32(54, a.height)
+    match a.detail {
+        .Fuse(v) => b.meta_i32(55, v),
+        .Trader(_, tier, points) => {
+            b.meta_i32(101, tier)
+            b.meta_i32(102, 4)
+            b.meta_i32(103, points)
+        },
+        .Boat(_) => {
+            b.meta_u8(119, 1)
+            b.meta_text(121, BUOYANCY)
+        },
+        _ => {},
+    }
+}
+
+pub fn Buf.add_actor(mut out: Buf, a: Actor) {
+    out.packet(13) { mut b => {
+        b.vari64(a.id)
+        b.varu64(a.id.to_u64())
+        b.string("minecraft:${a.kind}")
+        b.place(a.x, a.y, a.z)
+        b.vec3(a.vx, a.vy, a.vz)
+        b.f32(a.pitch)
+        b.vec3(a.yaw, a.yaw, a.yaw)
+        b.varu32(0)
+        b.actor_metadata(a)
+        b.zeros(4) // No properties, no links
+    } }
+}
+/// Tells clients about the flags and the detail of an entity after they changed.
+pub fn Buf.change_actor(mut out: Buf, a: Actor) {
+    out.packet(39) { mut b => {
+        b.varu64(a.id.to_u64())
+        b.actor_metadata(a)
+        b.zeros(3)
+    } }
+}
+
+/// An angle in 256ths of a turn.
+priv fn angle(degrees: f32) -> u8 { ((degrees * 256.0 / 360.0).to_i32() & 255).to_u8() }
+
+/// Moves an entity that looks somewhere. Angles are in degrees.
+pub fn Buf.walk_actor(mut out: Buf, id: i64, x: f32, y: f32, z: f32, pitch: f32, yaw: f32, head: f32, ground: bool) {
+    out.packet(18) { mut b => {
+        b.varu64(id.to_u64())
+        b.flag(ground)
+        b.place(x, y, z)
+        b.raw([angle(pitch), angle(yaw), angle(head)])
+    } }
+}
+pub fn Buf.move_actor(mut out: Buf, id: i64, x: f32, y: f32, z: f32, ground: bool) { out.walk_actor(id, x, y, z, 0.0, 0.0, 0.0, ground) }
+
+/// An item that lies around.
+pub fn Buf.add_item(mut out: Buf, id: i64, s: Stack, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, items: Items) {
+    out.packet(15) { mut b => {
+        b.vari64(id)
+        b.varu64(id.to_u64())
+        b.stack(Stack { net: 1, ..s }, items)
+        b.place(x, y, z)
+        b.vec3(vx, vy, vz)
+        b.varu32(1)
+        b.meta_i64(0, SOLID_BODY)
+        b.flag(false)
+    } }
+}
+/// Shows an item flying to the player who takes it.
+pub fn Buf.take_item(mut out: Buf, item: i64, taker: i64) {
+    out.packet(17) { mut b => {
+        b.varu64(item.to_u64())
+        b.varu64(taker.to_u64())
+    } }
+}
+
+// Windows and inventories.
+
+/// Opens a container window: 0 for a chest or barrel, 1 for a crafting table, 2 for a furnace.
+pub fn Buf.open_container(mut out: Buf, window: u8, kind: u8, x: i32, y: i32, z: i32) {
+    out.packet(46) { mut b => {
+        b.raw([window, kind])
+        b.block_at(x, y, z)
+        b.vari64(-1)
+    } }
+}
+/// Sets a number that an open window shows, such as how far a furnace is.
+pub fn Buf.container_data(mut out: Buf, window: u8, key: i32, v: i32) {
+    out.packet(51) { mut b => {
+        b.u8(window)
+        b.vari32(key)
+        b.vari32(v)
+    } }
+}
+/// `forced` tells that the server closes the window, not the player.
+pub fn Buf.close_container(mut out: Buf, window: u8, kind: u8, forced: bool) {
+    out.packet(47) { mut b => {
+        b.raw([window, kind])
+        b.flag(forced)
+    } }
+}
+pub fn Buf.inventory(mut out: Buf, window: u32, slots: [Stack], items: Items) {
+    out.packet(49) { mut b => {
+        b.varu32(window)
+        b.varu64(slots.len())
+        for s in slots { b.stack(s, items) }
+        b.u8(0)
+        b.flag(false)
+        b.stack(Stack.default(), items)
+    } }
+}
+pub fn Buf.inventory_slot(mut out: Buf, window: u32, slot: u32, s: Stack, items: Items) {
+    out.packet(50) { mut b => {
+        b.varu32(window)
+        b.varu32(slot)
+        b.flag(false)
+        b.flag(false)
+        b.stack(s, items)
+    } }
+}
+
+/// Answers a command. `origin` is what followed the kind of origin in the request, which lets the
+/// client match them.
+pub fn Buf.command_output(mut out: Buf, origin: [u8], ok: bool, text: str) {
+    out.packet(79) { mut b => {
+        b.string("player")
+        b.raw(origin)
+        b.string("alloutput")
+        b.u32(if ok { 1 } else { 0 })
+        b.varu32(1)
+        b.string(text)
+        b.flag(ok)
+        b.zeros(3)
+    } }
+}

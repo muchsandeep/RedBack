@@ -1,0 +1,24 @@
+namespace redback
+
+test "enchantments survive packing and saving" {
+    let s = Stack { item: 5, count: 1, ..Stack.default() }
+    for (kind, level) in [(SHARPNESS, 5i32), (UNBREAKING, 3), (MENDING, 1), (KNOCKBACK, 1)] { assert s.enchant(kind, level) }
+    assert s.enchant(SHARPNESS, 2)
+    assert s.charm(SHARPNESS) == 2 && s.charm(UNBREAKING) == 3 && s.charm(MENDING) == 1 && s.charm(KNOCKBACK) == 1 && s.charm(FORTUNE) == 0
+    assert s.charms().len() == 4
+    let b = Buf.new()
+    b.stored(s)
+    let r = Reader.new(b.bytes)
+    let _ = r.take(12)
+    assert r.u64() == s.magic && r.ok && r.left() == 0
+}
+
+test "signs keep their text" {
+    for text in ["", "a", "Hello", "Zwölf Boxkämpfer", "12345678"] {
+        let bytes = std.bytes.of_str(text)
+        let p = Packed.none()
+        for v in text_notes(bytes) { p.notes.push(Note { x: 3, y: 74, z: 9, topic: .Front, value: v }) }
+        assert p.text(19, 10, -7, .Front) == bytes
+        assert p.text(18, 10, -7, .Front).len() == 0 && p.text(19, 10, -7, .Back).len() == 0
+    }
+}

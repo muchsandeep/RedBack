@@ -1,0 +1,264 @@
+/// What can happen to creatures: they appear, get hurt, are pushed, fed, shorn and milked, and die.
+/// How they behave by themselves is in minds.blood.
+namespace redback
+
+/// Creatures that can be around at a time.
+pub const MOST_MOBS: u64 = 4000
+/// Ticks until the young have grown up.
+pub const CHILDHOOD: i32 = 24000
+/// Ticks that lovers wait for each other.
+priv const LOVE_TICKS: i32 = 600
+/// Ticks a body lies there.
+priv const BODY_TICKS: i32 = 20
+/// Ticks that something stays angry, and that something peaceful runs.
+priv const ANGRY_TICKS: u64 = 600
+priv const PANIC_TICKS: u64 = 100
+/// The square of the distance from which the friends of somebody who was hit come.
+priv const PACK_REACH: f32 = 400.0
+/// The square of the distance from which players can touch creatures.
+priv const TOUCH_REACH: f32 = 36.0
+
+/// What creature `m` is like.
+pub fn Game.kind_of(g: Game, m: u64) -> view Creature from { g } { g.world.life.creatures[g.mobs[m].kind.to_u64()] }
+/// Whether a kind of creature likes an item.
+pub fn Game.likes(g: Game, kind: u8, item: u16) -> bool { item != 0 && g.habits[kind.to_u64()].foods.contains(item) }
+
+/// Puts a new creature somewhere. Returns its index.
+pub fn Game.appear(mut g: Game, kind: u8, x: f32, y: f32, z: f32) -> u64 {
+    let id = g.number()
+    let yaw = (g.random.unit() * 360.0).to_f32()
+    let c = Mob.new(id, kind, g.world.life.creatures[kind.to_u64()], x, y, z, yaw, g.ticks)
+    let holds = g.habits[kind.to_u64()].holds
+    if holds != 0 { c.item = g.items.stack(holds, 1, 0) }
+    if c.mind == .Hopper {
+        c.size = 1i32 << g.random.below(3)
+        c.health = (c.size * c.size).to_f32()
+    }
+    if c.wool { c.colour = usual_wool(g.random.below(1000)) }
+    if g.world.life.creatures[kind.to_u64()].lays_eggs { c.egg_in = g.random.between(6000, 12000) }
+    let m = g.add_mob(move c)
+    g.open_shop(m)
+    m
+}
+
+/// The colour of a sheep. White is by far the most common.
+priv fn usual_wool(n: i32) -> u8 {
+    match n {
+        _ if n < 50 => 15,
+        _ if n < 100 => 7,
+        _ if n < 150 => 8,
+        _ if n < 180 => 12,
+        _ if n < 182 => 6,
+        _ => 0,
+    }
+}
+/// The item of the wool of a colour.
+priv fn Game.wool_of(g: Game, colour: u8) -> u16 {
+    g.items.find(match colour {
+        15 => "black_wool",
+        7 => "gray_wool",
+        8 => "light_gray_wool",
+        12 => "brown_wool",
+        6 => "pink_wool",
+        _ => "white_wool",
+    })
+}
+
+/// Lets a creature make a sound of its kind.
+pub fn Game.cry(mut g: Game, m: u64, sound: str) {
+    let b = Buf.new()
+    b.voice(sound, g.kind_of(m).name, g.mobs[m].x, g.mobs[m].y, g.mobs[m].z, g.mobs[m].young())
+    g.show_from_mob(m, b)
+}
+pub fn Game.mob_event(mut g: Game, m: u64, what: u8) {
+    let b = Buf.new()
+    b.actor_event(g.mobs[m].id, what)
+    g.show_from_mob(m, b)
+}
+/// Shows a creature anew after its size or age has changed.
+pub fn Game.dress(mut g: Game, m: u64) {
+    let b = Buf.new()
+    b.change_actor(g.mobs[m].actor(g.kind_of(m).name, g.items))
+    g.show_from_mob(m, b)
+}
+
+pub fn Game.push_mob(mut g: Game, m: u64, vx: f32, vy: f32, vz: f32) {
+    g.mobs[m].vx += vx
+    g.mobs[m].vz += vz
+    g.mobs[m].vy = std.num.min(g.mobs[m].vy + vy, 0.5)
+    g.mobs[m].ground = false
+}
+
+/// Takes health from a creature. `by` is the player who did it, `foe` the entity to be angry at or
+/// 0. Returns whether it hurt.
+pub fn Game.hurt_mob(mut g: Game, m: u64, amount: f32, by: Option<u64>, foe: i64) -> bool {
+    if g.mobs[m].health <= 0.0 || amount <= 0.0 { return false }
+    let damage = amount
+    if g.ticks < g.mobs[m].safe_until {
+        if amount <= g.mobs[m].last_damage { return false }
+        damage = amount - g.mobs[m].last_damage
+    } else { g.mobs[m].safe_until = g.ticks + SAFE_TICKS }
+    g.mobs[m].last_damage = amount
+    g.mobs[m].health -= damage
+    if by.is_some() {
+        g.mobs[m].hit_by = by
+        g.mobs[m].hit_at = g.ticks
+    }
+    let hunted: Option<u64> = if by is .Some(i) && g.players[i].mortal() { by } else { .None }
+    if g.mobs[m].mind == .Passive {
+        g.mobs[m].doing = .Fleeing
+        g.mobs[m].angry_until = g.ticks + PANIC_TICKS
+        g.mobs[m].path.clear()
+        g.mobs[m].search_at = 0
+    } else if hunted.is_some() { g.mobs[m].hunt(hunted, g.ticks + ANGRY_TICKS) } else if foe >= FIRST_THING && foe != g.mobs[m].id {
+        g.mobs[m].foe = foe
+        g.mobs[m].angry_until = g.ticks + ANGRY_TICKS
+    }
+    if g.kind_of(m).pack && hunted.is_some() {
+        let (kind, x, y, z) = (g.mobs[m].kind, g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+        for o in 0..g.mobs.len() { if g.mobs[o].kind == kind && g.mobs[o].far_from(x, y, z) < PACK_REACH { g.mobs[o].hunt(hunted, g.ticks + ANGRY_TICKS) } }
+    }
+    if g.mobs[m].health > 0.0 {
+        g.mob_event(m, HURT)
+        g.cry(m, "hurt")
+    } else { g.mob_dies(m) }
+    true
+}
+priv fn Mob.hunt(mut c: Mob, prey: Option<u64>, until: u64) {
+    c.prey = prey
+    c.angry_until = until
+}
+
+priv fn Game.mob_dies(mut g: Game, m: u64) {
+    g.mob_event(m, DEATH)
+    g.cry(m, "death")
+    g.mobs[m].health = 0.0
+    g.mobs[m].fuse = BODY_TICKS
+    g.mobs[m].stays = false
+    g.mobs[m].path.clear()
+    if g.mobs[m].young() || !g.world.level.rules.on(RULE_MOB_LOOT) { return }
+    let kind = g.mobs[m].kind.to_u64()
+    let (x, y, z, size) = (g.mobs[m].x, g.mobs[m].y, g.mobs[m].z, g.mobs[m].size)
+    let slime = g.mobs[m].mind == .Hopper
+    let cooked = g.mobs[m].burning > 0
+    let by_player = g.mobs[m].hit_by.is_some() && g.ticks - g.mobs[m].hit_at < 100
+    if by_player { g.reward(if slime { size } else { g.random.between(g.world.life.creatures[kind].least_reward, g.world.life.creatures[kind].most_reward) }, x, y, z) }
+    if g.mobs[m].wool && !g.mobs[m].sheared { g.cast(g.items.stack(g.wool_of(g.mobs[m].colour), 1, 0), x, y + 0.5, z, 0.0, 0.25, 0.0, 10) }
+    if slime && size > 1 { return }
+    let looting = if by_player && g.mobs[m].hit_by is .Some(i) { g.players[i].items.held_stack().charm(LOOTING) } else { 0 }
+    for k in 0..g.world.life.creatures[kind].loot.len() {
+        let l = g.world.life.creatures[kind].loot[k]
+        let (least, most) = (l.least, l.most)
+        if (l.by_player && !by_player) || g.random.below(255) >= l.chance { continue }
+        let count = g.random.between(least, most + looting)
+        let (raw, done) = g.habits[kind].loot[k]
+        if count > 0 { g.scatter(g.items.stack(if cooked { done } else { raw }, count.to_u32(), 0), x, y + 0.25, z) }
+    }
+}
+/// Drops something from a creature in any direction.
+priv fn Game.scatter(mut g: Game, stack: Stack, x: f32, y: f32, z: f32) {
+    let (vx, vz) = (g.jitter(), g.jitter())
+    g.cast(stack, x, y, z, vx, 0.25, vz, 10)
+}
+
+/// Large slimes fall apart into smaller ones when their body goes.
+pub fn Game.split_slime(mut g: Game, m: u64) {
+    if g.mobs[m].mind != .Hopper || g.mobs[m].size < 2 { return }
+    let size = g.mobs[m].size / 2
+    let (kind, x, y, z) = (g.mobs[m].kind, g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+    let apart = size.to_f32() * 0.25
+    for k in 0..g.random.between(2, 4) {
+        let id = g.number()
+        let s = Mob.new(id, kind, g.world.life.creatures[kind.to_u64()], x + if k & 1 == 0 { -apart } else { apart }, y + 0.5, z + if k < 2 { -apart } else { apart }, 0.0, g.ticks)
+        s.size = size
+        s.health = (size * size).to_f32()
+        let _ = g.add_mob(move s)
+    }
+}
+
+/// An enderman disappears and is somewhere else. Returns whether it found a place.
+pub fn Game.blink(mut g: Game, m: u64) -> bool {
+    for _ in 0..16 {
+        let x = block_of(g.mobs[m].x) + g.random.between(-24, 24)
+        let z = block_of(g.mobs[m].z) + g.random.between(-24, 24)
+        let y = block_of(g.mobs[m].y) + g.random.between(-8, 8)
+        for _ in 0..16 { if g.top_at(x, y - 1, z) == 0 { y -= 1 } }
+        if g.top_at(x, y - 1, z) != 16 || g.world.loaded(realm.column(x, y), z >> 4).is_none() { continue }
+        let room = true
+        for h in 0..3i32 { room = room && g.top_at(x, y + h, z) == 0 && !g.world.blocks.of(g.world.peek(x, y + h, z)).liquid() }
+        if !room { continue }
+        g.cry(m, "teleport")
+        g.mobs[m].put(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5)
+        g.follow_mob(m)
+        g.cry(m, "teleport")
+        return true
+    }
+    false
+}
+priv fn Mob.put(mut c: Mob, x: f32, y: f32, z: f32) {
+    c.x = x
+    c.y = y
+    c.z = z
+    c.fall_from = y
+    c.vx = 0.0
+    c.vy = 0.0
+    c.vz = 0.0
+    c.path.clear()
+}
+/// The height of what creatures stand on at a place, in sixteenths of a block.
+pub fn Game.top_at(mut g: Game, x: i32, y: i32, z: i32) -> i32 { g.world.life.of(g.world.peek(x, y, z)).top.to_i32() }
+
+/// A player uses the held item on a creature.
+pub fn Game.touch_mob(mut g: Game, i: u64, id: i64) {
+    let m = g.mob_with(id) ?? { return }
+    let mode = g.players[i].mode
+    let held = g.players[i].items.held_stack().item
+    let far = g.mobs[m].far_from(g.players[i].x, g.players[i].y, g.players[i].z)
+    if g.players[i].dead || (mode != .Survival && mode != .Creative) || g.mobs[m].health <= 0.0 || far > TOUCH_REACH { return }
+    let special = if held == 0 { Special.None } else { g.items.of(held).special }
+    if special != .SpawnEgg && special != .NameTag && g.mobs[m].shop.open && g.open_trade(i, m) { return }
+    if held == 0 { return }
+    let (kind, x, y, z) = (g.mobs[m].kind, g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+    match special {
+        .NameTag => {
+            let tag = g.players[i].items.held_stack().tag
+            if g.items.tag(g.players[i].items.held_stack()).name.len() == 0 { return }
+            g.mobs[m].label = tag
+            g.mobs[m].stays = true
+            g.dress(m)
+            g.spend(i, 0)
+        },
+        .Shears => {
+            if !g.mobs[m].wool || g.mobs[m].sheared || g.mobs[m].young() { return }
+            g.mobs[m].sheared = true
+            let wool = g.wool_of(g.mobs[m].colour)
+            for _ in 0..g.random.between(1, 3) { g.scatter(g.items.stack(wool, 1, 0), x, y + 1.0, z) }
+            g.cry(m, "shear")
+            g.wear(i, 1)
+        },
+        .Bucket => {
+            let name = g.kind_of(m).name
+            if g.mobs[m].young() || (name != "cow" && name != "mooshroom" && name != "goat") { return }
+            g.spend(i, g.items.find("milk_bucket"))
+            g.cry(m, "milk")
+        },
+        .SpawnEgg => {
+            if g.items.of(held).creature != kind || !g.kind_of(m).breeds { return }
+            let n = g.appear(kind, x, y, z)
+            g.mobs[n].age = -CHILDHOOD
+            g.dress(n)
+            g.spend(i, 0)
+        },
+        _ => {
+            if !g.kind_of(m).breeds || !g.likes(kind, held) || !g.mobs[m].eat(g.world.life.creatures[kind.to_u64()].health) { return }
+            g.mob_event(m, 21)
+            g.cry(m, "eat")
+            g.spend(i, 0)
+        },
+    }
+}
+/// Food makes the young grow, others fall in love, and heals. Returns whether it did anything.
+priv fn Mob.eat(mut c: Mob, full: f32) -> bool {
+    if c.age < 0 { c.age -= c.age / 10 } else if c.age == 0 && c.love == 0 { c.love = LOVE_TICKS } else if c.health < full { c.health += 2.0 } else { return false }
+    true
+}

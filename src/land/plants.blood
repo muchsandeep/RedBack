@@ -1,0 +1,356 @@
+/// What grows on the surface and in the water of each biome, and the snow on top of it.
+namespace redback
+
+/// The highest number of trees a chunk tries to grow, and of patches of grass.
+priv const TREES: i32 = 50
+priv const PATCHES: i32 = 25
+
+priv fn is_badlands(b: u8) -> bool { b == BADLANDS || b == WOODED_BADLANDS || b == ERODED_BADLANDS }
+priv fn is_jungle(b: u8) -> bool { b == JUNGLE || b == SPARSE_JUNGLE || b == BAMBOO_JUNGLE }
+priv fn is_savanna(b: u8) -> bool { b == SAVANNA || b == SAVANNA_PLATEAU || b == WINDSWEPT_SAVANNA }
+priv fn is_plains(b: u8) -> bool { b == PLAINS || b == SUNFLOWER_PLAINS }
+priv fn is_taiga(b: u8) -> bool { b == TAIGA || b == SNOWY_TAIGA || b == PINE_TAIGA || b == SPRUCE_TAIGA }
+priv fn is_leafy(b: u8) -> bool { b == FOREST || b == FLOWER_FOREST || b == BIRCH_FOREST || b == TALL_BIRCH_FOREST || b == DARK_FOREST }
+
+/// How many trees a chunk of a biome has, in tenths.
+priv fn tree_count(b: u8) -> i32 {
+    match b {
+        JUNGLE => 501,
+        BAMBOO_JUNGLE => 301,
+        MANGROVE_SWAMP => 250,
+        DARK_FOREST | PALE_GARDEN => 160,
+        FOREST | BIRCH_FOREST | TALL_BIRCH_FOREST | TAIGA | SNOWY_TAIGA | PINE_TAIGA | SPRUCE_TAIGA | GROVE | CHERRY_GROVE => 101,
+        FLOWER_FOREST => 61,
+        WOODED_BADLANDS => 51,
+        WINDSWEPT_FOREST => 31,
+        SPARSE_JUNGLE | SWAMP | WINDSWEPT_SAVANNA => 21,
+        SAVANNA | SAVANNA_PLATEAU => 11,
+        MUSHROOM_FIELDS => 10,
+        WINDSWEPT_HILLS | WINDSWEPT_GRAVEL | SNOWY_PLAINS | ICE_SPIKES | RIVER | FROZEN_RIVER => 1,
+        _ => 0,
+    }
+}
+
+/// Picks a kind of tree with a number `v` from 0 to 999.
+priv fn tree_kind(b: u8, v: i32) -> Tree {
+    match b {
+        FOREST | FLOWER_FOREST => if v < 200 { .Birch } else if v < 280 { .BigOak } else { .Oak },
+        BIRCH_FOREST => .Birch,
+        TALL_BIRCH_FOREST => if v < 500 { .TallBirch } else { .Birch },
+        DARK_FOREST => if v < 25 { .BrownMushroom } else if v < 75 { .RedMushroom } else if v < 690 { .DarkOak } else if v < 755 { .Birch } else if v < 780 { .BigOak } else { .Oak },
+        PALE_GARDEN => .PaleOak,
+        TAIGA | SNOWY_TAIGA | GROVE => if v < 333 { .Pine } else { .Spruce },
+        PINE_TAIGA => if v < 26 { .HugeSpruce } else if v < 326 { .HugePine } else if v < 550 { .Pine } else { .Spruce },
+        SPRUCE_TAIGA => if v < 333 { .HugeSpruce } else if v < 555 { .Pine } else { .Spruce },
+        JUNGLE => if v < 100 { .BigOak } else if v < 550 { .Bush } else if v < 700 { .HugeJungle } else { .Jungle },
+        SPARSE_JUNGLE => if v < 100 { .BigOak } else if v < 550 { .Bush } else { .Jungle },
+        BAMBOO_JUNGLE => if v < 50 { .BigOak } else if v < 190 { .Bush } else { .HugeJungle },
+        SAVANNA | SAVANNA_PLATEAU | WINDSWEPT_SAVANNA => if v < 800 { .Acacia } else { .Oak },
+        WINDSWEPT_HILLS | WINDSWEPT_GRAVEL | WINDSWEPT_FOREST => if v < 666 { .Spruce } else if v < 700 { .BigOak } else { .Oak },
+        SNOWY_PLAINS | ICE_SPIKES => .Spruce,
+        SWAMP => .SwampOak,
+        MANGROVE_SWAMP => .Mangrove,
+        CHERRY_GROVE => .Cherry,
+        MUSHROOM_FIELDS => if v < 500 { .BrownMushroom } else { .RedMushroom },
+        MEADOW => if v < 500 { .BigOak } else { .Birch },
+        PLAINS | SUNFLOWER_PLAINS => if v < 333 { .BigOak } else { .Oak },
+        _ => .Oak,
+    }
+}
+
+/// Grows the parts of all trees that reach into the chunk from the one at `ox`, `oz`.
+pub fn Plot.forest(mut p: Plot, ox: i32, oz: i32) {
+    let all = Random.at(p.seed, ox, oz, 9)
+    // The columns that have a trunk next to them already.
+    let taken: [bool; 256] = [false; 256]
+    for i in 0..TREES {
+        let r = Random.new(all.next())
+        let cx = r.below(16)
+        let cz = r.below(16)
+        let (x, z) = (ox * 16 + cx, oz * 16 + cz)
+        let ground = p.floor(x, z)
+        let b = p.biome(x, ground, z)
+        let count = tree_count(b)
+        // The tenths are a chance for one more.
+        let chance = r.below(200)
+        let rare = i == 0 && ((is_plains(b) && chance < 10) || (b == MEADOW && chance < 2))
+        if i >= count / 10 && !(i == count / 10 && chance < count % 10 * 20) && !rare { continue }
+        let kind = tree_kind(b, r.below(1000))
+        let deepest = match kind { .SwampOak => 2i32, .Mangrove => 5, _ => 0 }
+        if p.top(x, z) - ground > deepest || ground > 280 || taken[column_index(cx, cz)] || p.built(x, z) { continue }
+        let soil = p.bare(x, ground, z)
+        if !is_soil(soil) && !(b == GROVE && soil == BLOCK_SNOW) { continue }
+        if b == WOODED_BADLANDS && ground < 97 { continue }
+        let far = if kind.wide() { 2i32 } else { 1 }
+        if kind.wide() {
+            // All four blocks below it have to be about level.
+            if cx > 14 || cz > 14 { continue }
+            let level = true
+            for (dx, dz) in [(1i32, 0i32), (0, 1), (1, 1)] {
+                let there = p.floor(x + dx, z + dz)
+                if there > ground || there < ground - 1 { level = false }
+            }
+            if !level { continue }
+        }
+        for k in std.num.max(cx - far, 0)..std.num.min(cx + far, 15) + 1 {
+            for n in std.num.max(cz - far, 0)..std.num.min(cz + far, 15) + 1 { taken[column_index(k, n)] = true }
+        }
+        if p.near(x, z, TREE_REACH) { p.tree(mut r, kind, x, ground + 1, z) }
+    }
+}
+
+/// Puts a small plant on the surface when it can live there. Returns whether it did.
+priv fn Plot.plant(mut p: Plot, x: i32, y: i32, z: i32, block: u16) -> bool {
+    if p.get(x, y, z) != AIR || !is_soil(p.get(x, y - 1, z)) { return false }
+    p.put(x, y, z, block)
+    true
+}
+
+priv fn is_sand(b: u16) -> bool { b == BLOCK_SAND || b == BLOCK_RED_SAND }
+priv fn is_clay(b: u16) -> bool {
+    match b {
+        BLOCK_HARDENED_CLAY | BLOCK_ORANGE_TERRACOTTA | BLOCK_WHITE_TERRACOTTA | BLOCK_YELLOW_TERRACOTTA | BLOCK_BROWN_TERRACOTTA | BLOCK_RED_TERRACOTTA
+            | BLOCK_LIGHT_GRAY_TERRACOTTA => true,
+        _ => false,
+    }
+}
+
+/// Scatters plants around a place on the surface: `tries` of them, up to `spread` blocks away.
+priv fn Plot.scatter(mut p: Plot, mut r: Random, x: i32, z: i32, tries: i32, spread: i32, block: u16) {
+    let y = p.floor(x, z) + 1
+    for _ in 0..tries {
+        let px = x + r.below(spread + 1) - r.below(spread + 1)
+        let pz = z + r.below(spread + 1) - r.below(spread + 1)
+        let py = y + r.below(4) - r.below(4)
+        if !p.inside(px, pz) || p.floor(px, pz) + 1 != py { continue }
+        match block {
+            BLOCK_TALL_GRASS | BLOCK_LARGE_FERN | BLOCK_SUNFLOWER | BLOCK_LILAC | BLOCK_ROSE_BUSH | BLOCK_PEONY => {
+                if p.get(px, py + 1, pz) == AIR && p.plant(px, py, pz, block) { p.put(px, py + 1, pz, p.mate(block)) }
+            },
+            BLOCK_DEADBUSH | BLOCK_SHORT_DRY_GRASS | BLOCK_TALL_DRY_GRASS => {
+                let below = p.get(px, py - 1, pz)
+                if is_sand(below) || is_clay(below) || is_soil(below) { p.fill(px, py, pz, block) }
+            },
+            _ => { let _ = p.plant(px, py, pz, block) },
+        }
+    }
+}
+
+priv fn grass_count(b: u8, open: bool) -> i32 {
+    match b {
+        JUNGLE | BAMBOO_JUNGLE | SPARSE_JUNGLE => 25,
+        SAVANNA | SAVANNA_PLATEAU | WINDSWEPT_SAVANNA => 20,
+        PLAINS | SUNFLOWER_PLAINS | MEADOW => if open { 10 } else { 5 },
+        TAIGA | SNOWY_TAIGA | PINE_TAIGA | SPRUCE_TAIGA => 7,
+        SWAMP | WINDSWEPT_FOREST | CHERRY_GROVE => 5,
+        FOREST | FLOWER_FOREST | BIRCH_FOREST | TALL_BIRCH_FOREST | DARK_FOREST | PALE_GARDEN => 2,
+        GROVE | JAGGED_PEAKS | FROZEN_PEAKS | SNOWY_SLOPES | STONY_PEAKS | MANGROVE_SWAMP | MUSHROOM_FIELDS | BEACH => 0,
+        _ => if is_ocean(b) { 0 } else { 1 },
+    }
+}
+
+priv const FLOWERS: [u16; 11] = [
+    BLOCK_DANDELION, BLOCK_POPPY, BLOCK_ALLIUM, BLOCK_AZURE_BLUET, BLOCK_RED_TULIP, BLOCK_ORANGE_TULIP, BLOCK_WHITE_TULIP, BLOCK_PINK_TULIP,
+    BLOCK_OXEYE_DAISY, BLOCK_CORNFLOWER, BLOCK_LILY_OF_THE_VALLEY,
+]
+priv const TULIPS: [u16; 4] = [BLOCK_ORANGE_TULIP, BLOCK_RED_TULIP, BLOCK_PINK_TULIP, BLOCK_WHITE_TULIP]
+priv const PLAIN_FLOWERS: [u16; 4] = [BLOCK_POPPY, BLOCK_AZURE_BLUET, BLOCK_OXEYE_DAISY, BLOCK_CORNFLOWER]
+
+/// Picks a flower. `mood` changes slowly from place to place.
+priv fn flower(mut r: Random, b: u8, mood: f64) -> u16 {
+    let k = (mood * 14.0).to_i32() - 2
+    match b {
+        SWAMP => BLOCK_BLUE_ORCHID,
+        FLOWER_FOREST => FLOWERS[std.num.clamp(k, 0, 10).to_u64()],
+        MEADOW => if k < 3 { BLOCK_ALLIUM } else if k < 5 { BLOCK_AZURE_BLUET } else if k < 6 { BLOCK_CORNFLOWER } else if k < 7 { BLOCK_OXEYE_DAISY }
+            else if k < 8 { BLOCK_POPPY } else { BLOCK_DANDELION },
+        PLAINS | SUNFLOWER_PLAINS => if mood < 0.3 { TULIPS[r.below(4).to_u64()] }
+            else if r.one_in(3) { BLOCK_DANDELION } else { PLAIN_FLOWERS[r.below(4).to_u64()] },
+        _ => if r.one_in(3) { BLOCK_DANDELION } else { BLOCK_POPPY },
+    }
+}
+
+/// Scatters the small plants of the chunk at `ox`, `oz`.
+pub fn Plot.meadow(mut p: Plot, ox: i32, oz: i32) {
+    let all = Random.at(p.seed, ox, oz, 10)
+    for i in 0..PATCHES + 14 {
+        let r = Random.new(all.next())
+        let x = ox * 16 + r.below(16)
+        let z = oz * 16 + r.below(16)
+        if !p.near(x, z, 8) { continue }
+        let b = p.biome(x, p.floor(x, z), z)
+        let mood = soft(p.seed.wrapping_add(77), x, 0, z, 48)
+        if i >= PATCHES { p.sow(mut r, x, z, b, mood, i - PATCHES) } else if i < grass_count(b, mood > 0.45) {
+            let fern = (is_taiga(b) && r.below(5) > 0) || (is_jungle(b) && r.one_in(4))
+            if b != DESERT && !is_badlands(b) { p.scatter(mut r, x, z, 32, 7, if fern { BLOCK_FERN } else { BLOCK_SHORT_GRASS }) }
+            else if r.one_in(2) { p.scatter(mut r, x, z, 32, 7, BLOCK_SHORT_DRY_GRASS) }
+        }
+    }
+}
+
+/// Puts one of the 14 kinds of patches that are not grass at a place, if it grows there.
+priv fn Plot.sow(mut p: Plot, mut r: Random, x: i32, z: i32, b: u8, mood: f64, kind: i32) {
+    match kind {
+        // Flowers.
+        0 | 1 | 2 => match b {
+            FLOWER_FOREST => if r.one_in(2) { p.flowers(mut r, x, z, 96, b, mood) },
+            MEADOW => if kind == 0 { p.flowers(mut r, x, z, 96, b, mood) },
+            CHERRY_GROVE => p.scatter(mut r, x, z, 96, 6, BLOCK_PINK_PETALS),
+            BIRCH_FOREST | TALL_BIRCH_FOREST if kind == 1 => if r.one_in(2) { p.scatter(mut r, x, z, 64, 6, BLOCK_WILDFLOWERS) },
+            _ => {
+                let bare = is_badlands(b) || b == DESERT || b == SNOWY_PLAINS || b == ICE_SPIKES || b == PALE_GARDEN
+                if kind == 0 && r.one_in(if is_plains(b) { 8 } else { 32 }) && !bare { p.flowers(mut r, x, z, 64, b, mood) }
+            },
+        },
+        // Tall ones.
+        3 | 4 => {
+            if b == SUNFLOWER_PLAINS && kind == 3 { if r.one_in(3) { p.scatter(mut r, x, z, 96, 7, BLOCK_SUNFLOWER) } }
+            else if is_leafy(b) && r.one_in(7) {
+                let which = match r.below(4) { 0 => BLOCK_LILAC, 1 => BLOCK_ROSE_BUSH, 2 => BLOCK_PEONY, _ => BLOCK_LILY_OF_THE_VALLEY }
+                p.scatter(mut r, x, z, 96, 7, which)
+            }
+            else if is_taiga(b) && r.one_in(5) { p.scatter(mut r, x, z, 96, 7, BLOCK_LARGE_FERN) }
+            else if (b == PLAINS || is_savanna(b) || b == MEADOW) && kind == 4 && r.one_in(5) { p.scatter(mut r, x, z, 96, 7, BLOCK_TALL_GRASS) }
+        },
+        // Mushrooms.
+        5 => {
+            let rarity = match b { PINE_TAIGA | SPRUCE_TAIGA | MUSHROOM_FIELDS | SWAMP => 4i32, _ => 128 }
+            if r.one_in(rarity) {
+                let which = if r.one_in(3) { BLOCK_RED_MUSHROOM } else { BLOCK_BROWN_MUSHROOM }
+                p.scatter(mut r, x, z, 96, 7, which)
+            }
+        },
+        // Fruit.
+        6 => {
+            if is_jungle(b) { if r.one_in(if b == JUNGLE { 6 } else { 64 }) { p.scatter(mut r, x, z, 64, 7, BLOCK_MELON_BLOCK) } }
+            else if is_taiga(b) && r.one_in(if b == SNOWY_TAIGA { 384 } else { 32 }) { p.scatter(mut r, x, z, 96, 7, STATE_BERRIES) }
+            else if r.one_in(300) && b != MUSHROOM_FIELDS { p.scatter(mut r, x, z, 96, 7, BLOCK_PUMPKIN) }
+        },
+        // Dry ones.
+        7 | 8 | 9 => {
+            if (b == DESERT && kind == 7) || is_badlands(b) || (b == SWAMP && kind == 7 && r.one_in(4)) { p.scatter(mut r, x, z, 4, 7, BLOCK_DEADBUSH) }
+            else if (b == FOREST || b == PLAINS || b == WINDSWEPT_FOREST) && kind == 8 && r.one_in(4) { p.scatter(mut r, x, z, 24, 5, BLOCK_BUSH) }
+        },
+        10 => if (b == DARK_FOREST || b == FOREST) && r.one_in(2) { p.scatter(mut r, x, z, 40, 7, BLOCK_LEAF_LITTER) },
+        11 => if b == PALE_GARDEN && r.one_in(4) { p.scatter(mut r, x, z, 96, 6, BLOCK_CLOSED_EYEBLOSSOM) },
+        12 => if b == PALE_GARDEN { p.scatter(mut r, x, z, 60, 7, BLOCK_PALE_MOSS_CARPET) },
+        _ => if b == SWAMP && r.one_in(3) { p.scatter(mut r, x, z, 20, 4, BLOCK_FIREFLY_BUSH) },
+    }
+}
+priv fn Plot.flowers(mut p: Plot, mut r: Random, x: i32, z: i32, tries: i32, b: u8, mood: f64) {
+    let which = flower(mut r, b, mood)
+    p.scatter(mut r, x, z, tries, 6, which)
+}
+
+/// Whether the bare land has this block at all four sides of a place, or at any of them.
+priv fn Plot.walled(p: Plot, x: i32, y: i32, z: i32, by: u16) -> bool {
+    p.bare(x + 1, y, z) == by && p.bare(x - 1, y, z) == by && p.bare(x, y, z + 1) == by && p.bare(x, y, z - 1) == by
+}
+pub fn Plot.touches(p: Plot, x: i32, y: i32, z: i32, by: u16) -> bool {
+    p.bare(x + 1, y, z) == by || p.bare(x - 1, y, z) == by || p.bare(x, y, z + 1) == by || p.bare(x, y, z - 1) == by
+}
+
+/// What depends on the column alone: cactus, sugar cane, bamboo and all that lives in the water.
+pub fn Plot.upright(mut p: Plot) {
+    for i in 0i32..16 { for j in 0i32..16 {
+        let (x, z) = (p.cx * 16 + i, p.cz * 16 + j)
+        let ground = p.floor(x, z)
+        let top = p.top(x, z)
+        let b = p.biome(x, ground, z)
+        let r = Random.at(p.seed, x, z, 11)
+        if top == ground { p.stalk(mut r, x, ground + 1, z, b) } else if p.bare(x, top, z) == BLOCK_WATER { p.under_water(mut r, x, z, ground, top, b) }
+    } }
+}
+/// Grows cactus, sugar cane or bamboo from `y` on.
+priv fn Plot.stalk(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, b: u8) {
+    if y > 300 || p.get(x, y, z) != AIR { return }
+    let soil = p.get(x, y - 1, z)
+    let grass = is_soil(soil)
+    if (grass || is_sand(soil)) && p.touches(x, y - 1, z, BLOCK_WATER) {
+        let reeds = soft(p.seed.wrapping_add(5), x, 0, z, 9)
+        if reeds > (if b == SWAMP || b == DESERT { 0.58 } else { 0.66 }) && r.one_in(2) && warmth_of(b) > 0.15 {
+            for k in 0..r.between(2, 4) { p.fill(x, y + k, z, BLOCK_REEDS) }
+            return
+        }
+    }
+    if is_sand(soil) && (b == DESERT || is_badlands(b)) {
+        // Not next to another: only every fifth place may have one.
+        if (x + z * 2) % 5 != 0 || !r.one_in(if b == DESERT { 60 } else { 110 }) || !p.walled(x, y, z, AIR) { return }
+        let most = r.between(1, 3)
+        let tall = 1i32
+        while tall < most && p.walled(x, y + tall, z, AIR) { tall += 1 }
+        for k in 0..tall { p.put(x, y + k, z, BLOCK_CACTUS) }
+        if r.one_in(4) { p.put(x, y + tall, z, BLOCK_CACTUS_FLOWER) }
+        return
+    }
+    if grass && ((b == BAMBOO_JUNGLE && r.one_in(3)) || (b == JUNGLE && r.one_in(400))) {
+        let tall = r.between(6, 16)
+        for k in 0..tall {
+            if p.get(x, y + k, z) != AIR { break }
+            p.put(x, y + k, z, if k >= tall - 2 { STATE_BAMBOO_LARGE } else if k == tall - 3 { STATE_BAMBOO_SMALL } else { STATE_BAMBOO })
+        }
+    }
+}
+
+priv fn Plot.under_water(mut p: Plot, mut r: Random, x: i32, z: i32, ground: i32, top: i32, b: u8) {
+    let deep = top - ground
+    if (b == SWAMP || b == MANGROVE_SWAMP) && top == 62 && r.one_in(if b == SWAMP { 22 } else { 90 }) { p.fill(x, 63, z, BLOCK_WATERLILY) }
+    if top > 62 || ground < 20 { return }
+    let soil = p.get(x, ground, z)
+    // Patches of sand, clay and gravel.
+    if soil == BLOCK_DIRT || soil == BLOCK_GRASS_BLOCK {
+        let sand = soft(p.seed.wrapping_add(1), x, 0, z, 7)
+        let more = soft(p.seed.wrapping_add(2), x, 0, z, 7)
+        let block = if more > 0.72 { BLOCK_CLAY } else if sand > 0.5 { BLOCK_SAND } else if more < 0.25 { BLOCK_GRAVEL } else { soil }
+        if block != soil {
+            p.put(x, ground, z, block)
+            if p.get(x, ground - 1, z) == BLOCK_DIRT { p.put(x, ground - 1, z, block) }
+        }
+    }
+    let y = ground + 1
+    if deep < 2 || p.get(x, y, z) != BLOCK_WATER || soil == BLOCK_MAGMA { return }
+    if b == WARM_OCEAN && deep > 4 && soft(p.seed.wrapping_add(3), x, 0, z, 10) > 0.55 { return p.coral(mut r, x, y, z, deep) }
+    let kelp = is_ocean(b) && b != WARM_OCEAN && b != 41 && b < FROZEN_OCEAN
+    if kelp && deep > 4 && soft(p.seed.wrapping_add(4), x, 0, z, 20) > 0.52 && r.one_in(5) {
+        for k in 0..r.between(2, if deep > 26 { 25 } else { deep - 1 }) { p.put(x, y + k, z, BLOCK_KELP) }
+        return
+    }
+    let rarity = match b {
+        WARM_OCEAN | 41 | SWAMP | MANGROVE_SWAMP => 3i32,
+        RIVER | OCEAN | DEEP_OCEAN | LUKEWARM_OCEAN | DEEP_LUKEWARM_OCEAN => 5,
+        44 | 45 => 8,
+        _ => 0,
+    }
+    if rarity > 0 && r.one_in(rarity) { p.put(x, y, z, BLOCK_SEAGRASS) } else if b == WARM_OCEAN && r.one_in(50) { p.put(x, y, z, BLOCK_SEA_PICKLE) }
+}
+
+priv const CORAL_BLOCKS: [u16; 5] = [
+    BLOCK_TUBE_CORAL_BLOCK, BLOCK_BRAIN_CORAL_BLOCK, BLOCK_BUBBLE_CORAL_BLOCK, BLOCK_FIRE_CORAL_BLOCK, BLOCK_HORN_CORAL_BLOCK,
+]
+priv const CORALS: [u16; 6] = [BLOCK_TUBE_CORAL, BLOCK_BRAIN_CORAL, BLOCK_BUBBLE_CORAL, BLOCK_FIRE_CORAL, BLOCK_HORN_CORAL, BLOCK_SEA_PICKLE]
+
+/// Lumps of coral blocks with corals on top.
+priv fn Plot.coral(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, deep: i32) {
+    let kind = (soft(p.seed.wrapping_add(6), x, 0, z, 5) * 14.0).to_u64() % 5
+    let wanted = (soft(p.seed.wrapping_add(7), x, 0, z, 4) * 9.0).to_i32() - 3
+    let tall = std.num.max(std.num.min(wanted, deep - 2), 0)
+    for k in 0..tall { p.put(x, y + k, z, CORAL_BLOCKS[kind]) }
+    let on_top = r.below(12).to_u64()
+    if on_top < 6 { p.put(x, y + tall, z, CORALS[on_top]) }
+}
+
+/// Snow on the ground and ice on the water where it is cold enough.
+pub fn Plot.frost(mut p: Plot, w: Warmth) {
+    for i in 0i32..16 { for j in 0i32..16 {
+        let (x, z) = (p.cx * 16 + i, p.cz * 16 + j)
+        let y = std.num.min(p.top(x, z) + 40, 318)
+        while y > -63 && p.get(x, y, z) == AIR { y -= 1 }
+        let b = p.biome(x, y, z)
+        if w.at(warmth_of(b), b == FROZEN_OCEAN || b == DEEP_FROZEN_OCEAN, x, y + 1, z) >= 0.15 { continue }
+        match p.get(x, y, z) {
+            BLOCK_WATER => p.put(x, y, z, BLOCK_ICE),
+            BLOCK_ICE | BLOCK_PACKED_ICE | BLOCK_CACTUS | STATE_BAMBOO_LARGE => {},
+            there => if p.solid(there) || p.opaque(there) { p.put(x, y + 1, z, BLOCK_SNOW_LAYER) },
+        }
+    } }
+}

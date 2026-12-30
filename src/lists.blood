@@ -1,0 +1,48 @@
+/// Lists of player names in files with one name per line: operators, banned players and those who
+/// may join when the whitelist is on.
+namespace redback
+
+pub struct NameList { path: str, names: Vec<str>, changed: bool = false }
+pub struct Lists { pub operators: NameList, pub banned: NameList, pub allowed: NameList }
+
+pub fn Lists.load() -> Lists needs { std.sys.Fs } {
+    Lists { operators: read_list("operators.txt"), banned: read_list("banned.txt"), allowed: read_list("whitelist.txt") }
+}
+priv fn read_list(path: str) -> NameList needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for line in (std.sys.Fs.read_text(path) ?? "").lines() { if line.trim().len() > 0 { names.push(line.trim().clone()) } }
+    NameList { path: path.clone(), names: move names }
+}
+
+pub fn NameList.has(l: NameList, name: str) -> bool {
+    for n in l.names { if std.text.eq_ignore_ascii_case(n, name) { return true } }
+    false
+}
+/// Returns whether the name is new.
+pub fn NameList.add(mut l: NameList, name: str) -> bool {
+    if name.len() == 0 || l.has(name) { return false }
+    l.names.push(name.clone())
+    l.changed = true
+    true
+}
+/// Returns whether the name was in the list.
+pub fn NameList.remove(mut l: NameList, name: str) -> bool {
+    let before = l.names.len()
+    l.names.retain { n => !std.text.eq_ignore_ascii_case(n, name) }
+    if l.names.len() == before { return false }
+    l.changed = true
+    true
+}
+/// Writes the lists that have changed.
+pub fn Lists.save(mut l: Lists, mut log: Log) needs { std.sys.Fs } {
+    l.operators.save(mut log)
+    l.banned.save(mut log)
+    l.allowed.save(mut log)
+}
+priv fn NameList.save(mut l: NameList, mut log: Log) needs { std.sys.Fs } {
+    if !l.changed { return }
+    l.changed = false
+    let text = ""
+    for n in l.names { text.push("$n\n") }
+    if (try std.sys.Fs.write(l.path, std.bytes.of_str(text))).is_err() { log.error("Could not write ${l.path}") }
+}

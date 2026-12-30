@@ -1,0 +1,221 @@
+/// Buildings that consist of a few templates: igloos, shipwrecks, ruins in the sea and broken
+/// portals, and the single chest of buried treasure.
+namespace redback
+
+/// Adds a template that is turned around a point of its own. `x`, `y` and `z` are where its corner
+/// would be without a turn. Returns its number.
+pub fn Plan.form(mut out: Plan, kit: Kit, value: u32, x: i32, y: i32, z: i32, turn: i32, mirror: bool, px: i32, pz: i32) -> u64 {
+    let f = kit.form(value)
+    let (dx, dz) = turned_step(px, pz, turn)
+    let (ox, oz) = (x + px - dx, z + pz - dz)
+    let (w, l) = turned_step(if mirror { 1 - f.width } else { f.width - 1 }, f.depth - 1, turn)
+    out.pieces.push(Piece {
+        part: .Form, value, x: ox, y, z: oz, turn, mirror,
+        at: Extent {
+            x0: std.num.min(ox, ox + w), y0: y, z0: std.num.min(oz, oz + l), x1: std.num.max(ox, ox + w), y1: y + f.height - 1, z1: std.num.max(oz, oz + l),
+        },
+    })
+    out.pieces.len() - 1
+}
+
+pub fn igloo(kit: Kit, g: Ground, mut d: Digger, mut r: Java, x: i32, z: i32) -> Plan {
+    let out = Plan {}
+    let turn = r.below(4)
+    // The place in front of its door decides how high it stands.
+    let (dx, dz) = turned_step(0, -5, turn)
+    let y = d.height(g, x + 3 - dx, z + 5 - dz) - 1
+    if r.unit() < 0.5 {
+        let steps = r.below(8) + 4
+        let _ = out.form(kit, parts.FORM_IGLOO_BOTTOM, x, y - 3 - steps * 3, z - 2, turn, false, 3, 7)
+        for i in 0..steps - 1 { let _ = out.form(kit, parts.FORM_IGLOO_MIDDLE, x + 2, y - 3 - i * 3, z + 4, turn, false, 1, 1) }
+    }
+    let _ = out.form(kit, parts.FORM_IGLOO_TOP, x, y, z, turn, false, 3, 5)
+    out
+}
+
+/// The height of the ground in the middle and at the corners of a piece: the mean and the lowest.
+/// With `sea` it is that of the bottom of the water.
+pub fn Digger.levels(mut d: Digger, g: Ground, at: Extent, sea: bool) -> (i32, i32) {
+    let (sum, least) = (0i32, 1000i32)
+    for i in 0i32..3 {
+        for j in 0i32..3 {
+            let (x, z) = (at.x0 + (at.x1 - at.x0) * i / 2, at.z0 + (at.z1 - at.z0) * j / 2)
+            let h = if sea { d.bed(g, x, z) } else { d.height(g, x, z) }
+            sum += h
+            least = std.num.min(least, h)
+        }
+    }
+    (sum / 9, least)
+}
+
+priv const ASHORE: [u32; 8] = [
+    parts.FORM_SHIPWRECK_WITH_MAST, parts.FORM_SHIPWRECK_RIGHTSIDEUP_FULL, parts.FORM_SHIPWRECK_RIGHTSIDEUP_FRONTHALF,
+    parts.FORM_SHIPWRECK_RIGHTSIDEUP_BACKHALF, parts.FORM_SHIPWRECK_WITH_MAST_DEGRADED, parts.FORM_SHIPWRECK_RIGHTSIDEUP_FULL_DEGRADED,
+    parts.FORM_SHIPWRECK_RIGHTSIDEUP_FRONTHALF_DEGRADED, parts.FORM_SHIPWRECK_RIGHTSIDEUP_BACKHALF_DEGRADED,
+]
+priv const SUNK: [u32; 20] = [
+    parts.FORM_SHIPWRECK_WITH_MAST, parts.FORM_SHIPWRECK_UPSIDEDOWN_FULL, parts.FORM_SHIPWRECK_UPSIDEDOWN_FRONTHALF,
+    parts.FORM_SHIPWRECK_UPSIDEDOWN_BACKHALF, parts.FORM_SHIPWRECK_SIDEWAYS_FULL, parts.FORM_SHIPWRECK_SIDEWAYS_FRONTHALF,
+    parts.FORM_SHIPWRECK_SIDEWAYS_BACKHALF, parts.FORM_SHIPWRECK_RIGHTSIDEUP_FULL, parts.FORM_SHIPWRECK_RIGHTSIDEUP_FRONTHALF,
+    parts.FORM_SHIPWRECK_RIGHTSIDEUP_BACKHALF, parts.FORM_SHIPWRECK_WITH_MAST_DEGRADED, parts.FORM_SHIPWRECK_UPSIDEDOWN_FULL_DEGRADED,
+    parts.FORM_SHIPWRECK_UPSIDEDOWN_FRONTHALF_DEGRADED, parts.FORM_SHIPWRECK_UPSIDEDOWN_BACKHALF_DEGRADED,
+    parts.FORM_SHIPWRECK_SIDEWAYS_FULL_DEGRADED, parts.FORM_SHIPWRECK_SIDEWAYS_FRONTHALF_DEGRADED,
+    parts.FORM_SHIPWRECK_SIDEWAYS_BACKHALF_DEGRADED, parts.FORM_SHIPWRECK_RIGHTSIDEUP_FULL_DEGRADED,
+    parts.FORM_SHIPWRECK_RIGHTSIDEUP_FRONTHALF_DEGRADED, parts.FORM_SHIPWRECK_RIGHTSIDEUP_BACKHALF_DEGRADED,
+]
+
+pub fn shipwreck(kit: Kit, g: Ground, mut d: Digger, mut r: Java, x: i32, z: i32, beached: bool) -> Plan {
+    let out = Plan {}
+    let turn = r.below(4)
+    let form = if beached { ASHORE[r.below(8).to_u64()] } else { SUNK[r.below(20).to_u64()] }
+    let i = out.form(kit, form, x, 0, z, turn, false, 4, 15)
+    out.pieces[i].airless = true
+    let at = out.pieces[i].at
+    let (mean, least) = d.levels(g, at, !beached)
+    out.shift(if beached { least - (at.y1 + 1) / 2 - r.below(3) } else { mean })
+    out
+}
+
+/// One ruin: three layers of cold ones, which wore away differently, or a warm one.
+priv fn Plan.ruin(mut out: Plan, kit: Kit, g: Ground, mut d: Digger, mut r: Java, x: i32, z: i32, turn: i32, warm: bool, large: bool) {
+    let left = if large { 900i32 } else { 800 }
+    let first = out.pieces.len()
+    let layers: Vec<(u32, i32)> = []
+    if warm {
+        layers.push((if large { parts.FORM_UNDERWATER_RUIN_BIG_WARM_4 + r.below(4).to_u32() } else { parts.FORM_UNDERWATER_RUIN_WARM_1 + r.below(8).to_u32() }, left))
+    } else if large {
+        let i = r.below(4).to_u32()
+        layers.push((parts.FORM_UNDERWATER_RUIN_BIG_BRICK_1 + i, left))
+        layers.push((parts.FORM_UNDERWATER_RUIN_BIG_CRACKED_1 + i, 700))
+        layers.push((parts.FORM_UNDERWATER_RUIN_BIG_MOSSY_1 + i, 500))
+    } else {
+        let i = r.below(8).to_u32()
+        layers.push((parts.FORM_UNDERWATER_RUIN_BRICK_1 + i, left))
+        layers.push((parts.FORM_UNDERWATER_RUIN_CRACKED_1 + i, 700))
+        layers.push((parts.FORM_UNDERWATER_RUIN_MOSSY_1 + i, 500))
+    }
+    for (form, kept) in layers {
+        let i = out.form(kit, form, x, 0, z, turn, false, 0, 0)
+        out.pieces[i].airless = true
+        out.pieces[i].left = kept
+        out.pieces[i].wear = if warm { .WarmRuin } else { .ColdRuin }
+    }
+    let (mean, least) = d.levels(g, out.pieces[first].at, true)
+    for i in first..out.pieces.len() { out.pieces[i].shift(if mean - least > 2 { least + 1 } else { least }) }
+}
+
+pub fn ocean_ruins(kit: Kit, g: Ground, mut d: Digger, mut r: Java, x: i32, z: i32, warm: bool) -> Plan {
+    let out = Plan {}
+    let turn = r.below(4)
+    let large = (r.short() * 1000.0).to_i32() <= 300
+    out.ruin(kit, g, mut d, mut r, x, z, turn, warm, large)
+    if !large || (r.short() * 1000.0).to_i32() > 900 { return out }
+    // Small ones stand around it, each on one of eight sides.
+    let used: [bool; 8] = [false; 8]
+    for _ in 0..r.between(4, 8) {
+        let side = r.below(8)
+        while used[side.to_u64()] { side = side + 1 & 7 }
+        used[side.to_u64()] = true
+        // 4 is the middle.
+        let k = if side < 4 { side } else { side + 1 }
+        let bx = x + (k % 3 - 1) * 16 + r.between(1, 7)
+        let bz = z + (k / 3 - 1) * 16 + r.between(1, 7)
+        let around = r.below(4)
+        out.ruin(kit, g, mut d, mut r, bx, bz, around, warm, false)
+    }
+    out
+}
+
+/// The template of a broken portal, of which there are three giant ones and ten others.
+priv fn portal_form(giant: bool, n: i32) -> u32 {
+    if giant { return parts.FORM_RUINED_PORTAL_GIANT_PORTAL_1 + n.to_u32() }
+    match n { 0 => parts.FORM_RUINED_PORTAL_PORTAL_1, 9 => parts.FORM_RUINED_PORTAL_PORTAL_10, _ => parts.FORM_RUINED_PORTAL_PORTAL_2 + n.to_u32() - 1 }
+}
+
+/// Adds a portal at height 0. Some stand in a pocket of air, which the air in the template makes.
+priv fn Plan.portal(mut out: Plan, kit: Kit, value: u32, x: i32, z: i32, turn: i32, mirror: bool, pocket: bool, wear: Wear) {
+    let f = kit.form(value)
+    let i = out.form(kit, value, x, 0, z, turn, mirror, f.width / 2, f.depth / 2)
+    out.pieces[i].airless = !pocket
+    out.pieces[i].wear = wear
+}
+
+/// A broken portal on the ground, in the sea, partly buried or below the ground.
+pub fn ruined_portal(kit: Kit, g: Ground, mut d: Digger, mut r: Java, x: i32, z: i32, b: u8, cold: bool) -> Plan {
+    let out = Plan {}
+    let sea = is_ocean(b)
+    let desert = b == DESERT
+    let moist = match b { JUNGLE | SPARSE_JUNGLE | BAMBOO_JUNGLE | SWAMP | MANGROVE_SWAMP => true, _ => false }
+    let deep = !sea && !desert && !moist && r.below(2) == 0
+    let giant = r.below(100) < 5
+    let form = portal_form(giant, r.below(if giant { 3 } else { 10 }))
+    let turn = r.below(4)
+    let mirror = r.below(2) == 1
+    let pocket = !sea && !desert && (deep || r.below(2) == 0)
+    out.portal(kit, form, x, z, turn, mirror, pocket, .Portal { moss: if desert { 0 } else if moist || sea { 8 } else { 2 }, cold, deep: false })
+    let (_, least) = d.levels(g, out.pieces[0].at, sea)
+    let y = least - 1
+    if desert { y = least - r.between(2, 8) } else if deep {
+        y = least - kit.form(form).height - 1
+        if y > -49 { y = r.between(-49, y) }
+    }
+    out.shift(y)
+    out
+}
+
+/// A broken portal in the Nether. The numbers are drawn in the order of Java Edition.
+pub fn deep_portal(kit: Kit, g: Ground, mut r: Java, x: i32, z: i32) -> Plan {
+    let out = Plan {}
+    let giant = r.short().to_f64() < 0.05
+    let form = portal_form(giant, r.below(if giant { 3 } else { 10 }))
+    let turn = r.below(4)
+    let mirror = r.short() >= 0.5
+    let y = if r.short() < 0.5 { r.between(27, 29) } else { r.between(29, 100) }
+    let pocket = r.short() < 0.5
+    out.portal(kit, form, x, z, turn, mirror, pocket, .Portal { moss: 0, cold: false, deep: true })
+    // Down to where three of the corners stand on something.
+    let e = out.pieces[0].at
+    while y > 15 {
+        let firm = 0i32
+        for (cx, cz) in [(e.x0, e.z0), (e.x1, e.z0), (e.x0, e.z1), (e.x1, e.z1)] { if y < DEEP_SEA || g.deep_solid(cx, y, cz) { firm += 1 } }
+        if firm >= 3 { break }
+        y -= 1
+    }
+    out.shift(y)
+    out
+}
+
+priv const FOSSILS: [u32; 14] = [
+    parts.FORM_NETHER_FOSSILS_FOSSIL_1, parts.FORM_NETHER_FOSSILS_FOSSIL_2, parts.FORM_NETHER_FOSSILS_FOSSIL_3, parts.FORM_NETHER_FOSSILS_FOSSIL_4,
+    parts.FORM_NETHER_FOSSILS_FOSSIL_5, parts.FORM_NETHER_FOSSILS_FOSSIL_6, parts.FORM_NETHER_FOSSILS_FOSSIL_7, parts.FORM_NETHER_FOSSILS_FOSSIL_8,
+    parts.FORM_NETHER_FOSSILS_FOSSIL_9, parts.FORM_NETHER_FOSSILS_FOSSIL_10, parts.FORM_NETHER_FOSSILS_FOSSIL_11, parts.FORM_NETHER_FOSSILS_FOSSIL_12,
+    parts.FORM_NETHER_FOSSILS_FOSSIL_13, parts.FORM_NETHER_FOSSILS_FOSSIL_14,
+]
+
+/// The bones of something huge in a valley of soul sand.
+pub fn nether_fossil(kit: Kit, g: Ground, mut r: Java, cx: i32, cz: i32) -> Plan {
+    let x = cx * 16 + r.below(16)
+    let z = cz * 16 + r.below(16)
+    if g.deep_biome(x >> 2, z >> 2) != SOUL_SAND_VALLEY { return Plan {} }
+    let y = r.between(DEEP_SEA, DEEP_HEIGHT - 3)
+    let open = !g.deep_solid(x, y, z)
+    while y > DEEP_SEA {
+        y -= 1
+        let firm = g.deep_solid(x, y, z)
+        if open && firm { break }
+        open = !firm
+    }
+    if y <= DEEP_SEA { return Plan {} }
+    let turn = r.below(4)
+    let out = Plan { adapt: .Thin }
+    let i = out.form(kit, FOSSILS[r.below(14).to_u64()], x, y, z, turn, false, 0, 0)
+    out.pieces[i].airless = true
+    out
+}
+
+/// A chest somewhere below the sand of a beach. Its exact height depends on the surface, so its
+/// box leaves room.
+pub fn buried_treasure(g: Ground, mut d: Digger, x: i32, z: i32) -> Plan {
+    let y = d.bed(g, x, z)
+    Plan { pieces: [Piece { part: .Treasure, value: parts.LOOT_BURIED_TREASURE, x, z, at: Extent { x0: x, y0: y - 8, z0: z, x1: x, y1: y, z1: z } }] }
+}

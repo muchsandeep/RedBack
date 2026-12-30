@@ -1,0 +1,80 @@
+/// The SDP documents with which clients and server agree on a connection.
+namespace redback.net
+
+/// What matters in the offer of a client.
+pub struct Offer {
+    pub mid: str,
+    /// SHA-256 of the certificate that the client will use.
+    pub fingerprint: [u8; 32],
+    /// All fingerprints in the form that clients sign.
+    priv signed: str,
+    priv identity: str,
+}
+
+@derive(Copy, Show) pub struct BadOffer {}
+
+priv fn attribute(sdp: str, name: str) -> str {
+    for line in sdp.lines() { if line.starts_with(name) { return line[name.len()..].trim() } }
+    ""
+}
+
+pub fn Offer.parse(sdp: str) -> Offer fails { BadOffer } {
+    let mid = attribute(sdp, "a=mid:")
+    let digits = attribute(sdp, "a=fingerprint:sha-256 ").replace(":", "")
+    // The answer makes this side the DTLS client, which every regular offer allows.
+    if mid.len() == 0 || mid.len() > 16 || digits.len() != 64 || attribute(sdp, "a=setup:") == "active" { fail BadOffer {} }
+    let fingerprint: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        let .Some(high) = std.enc.hex_nibble(digits.byte(i * 2)) else { fail BadOffer {} }
+        let .Some(low) = std.enc.hex_nibble(digits.byte(i * 2 + 1)) else { fail BadOffer {} }
+        fingerprint[i] = high << 4 | low
+    }
+    let prints: Vec<str> = []
+    for line in sdp.lines() {
+        if !line.starts_with("a=fingerprint:") { continue }
+        let words = line[14..].trim().split(" ")
+        if words.len() == 2 { prints.push("{\"algorithm\":${std.json.encode(words[0])},\"digest\":${std.json.encode(words[1])}}") }
+    }
+    Offer { mid, fingerprint, signed: "{\"fingerprint\":[${std.text.join(prints, ",")}]}", identity: attribute(sdp, "a=identity:") }
+}
+
+@derive(std.Json) priv struct Outer { assertion: str }
+@derive(std.Json) priv struct Inner { token: str, fingerprints: str }
+
+/// The key of the client that made the offer. The client signs the fingerprints of its
+/// certificate, which DTLS later proves to be its own.
+pub fn Offer.owner(o: Offer) -> Option<redback.crypto.Key> needs { redback.crypto.OpenSsl } {
+    try {
+        let outer = std.json.decode<Outer>(redback.auth.unbase64(o.identity)?.to_str()?)?
+        let inner = std.json.decode<Inner>(outer.assertion)?
+        let token = redback.auth.Token.parse(inner.token)?
+        // The signature leaves out what it covers: "header..signature".
+        let proof = inner.fingerprints.split(".")
+        if proof.len() != 3 { return .None }
+        let signed = redback.auth.Token.parse("${proof[0]}.${redback.crypto.url64(o.signed)}.${proof[2]}")?
+        let .Some(key) = redback.crypto.Key.p384(redback.auth.text_of(token.claims, "cpk")) else { return .None }
+        if signed.signed_by(key) { return .Some(move key) }
+        key.free()
+        .None
+    } catch {
+        std.Malformed { .. } | std.json.Bad { .. } | redback.auth.NotAToken { .. } => .None,
+    }
+}
+
+/// What the answer to an offer says besides the server's identity.
+pub struct Answer { pub mid: str, pub name: str, pub password: str, pub port: u16, pub session: u32, pub addresses: Vec<std.sys.Ipv4Addr> }
+
+pub fn Answer.write(a: Answer, identity: str, fingerprint: str) -> str {
+    let out = "v=0\r\no=- ${a.session} 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE ${a.mid}\r\n"
+    out.push("a=extmap-allow-mixed\r\na=msid-semantic: WMS\r\na=ice-lite\r\na=identity:$identity\r\n")
+    let first = if a.addresses.len() > 0 { a.addresses[0].text() } else { "0.0.0.0" }
+    out.push("m=application ${a.port} UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 $first\r\n")
+    for i in 0..a.addresses.len() {
+        // RFC 8445: type preference 126 for host candidates, then the local preference.
+        let priority = (126u64 << 24) + ((65535 - i) << 8) + 255
+        out.push("a=candidate:${i + 1} 1 udp $priority ${a.addresses[i].text()} ${a.port} typ host generation 0 ufrag ${a.name} network-id $i network-cost 0\r\n")
+    }
+    out.push("a=ice-ufrag:${a.name}\r\na=ice-pwd:${a.password}\r\na=ice-options:trickle\r\na=fingerprint:sha-256 $fingerprint\r\n")
+    out.push("a=setup:active\r\na=mid:${a.mid}\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n")
+    out
+}

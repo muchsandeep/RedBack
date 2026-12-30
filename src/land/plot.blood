@@ -1,0 +1,165 @@
+/// The chunk that things grow in, and the bare land of it and its eight neighbours.
+///
+/// What grows is decided by the bare land and random numbers of the chunk where it starts, never by
+/// what already grew. So all chunks it reaches into agree about it, whichever is made first.
+namespace redback
+
+/// Bare land and what is known about it.
+pub struct Bare {
+    pub blocks: Vec<u16>,
+    /// For each column the highest block and the highest that is ground.
+    tops: Vec<i32>,
+    floors: Vec<i32>,
+    /// The biomes of its cubes of four blocks, in the order x, z, y.
+    pub cubes: Vec<u8>,
+}
+
+/// Whether nothing stands in the way there.
+@inline pub fn is_open(b: u16) -> bool { b == AIR || b == BLOCK_WATER || b == BLOCK_LAVA }
+
+pub fn Bare.new(move blocks: Vec<u16>, move cubes: Vec<u8>) -> Bare {
+    let tops: Vec<i32> = []
+    let floors: Vec<i32> = []
+    for i in 0i32..256 {
+        let y = BOTTOM + HEIGHT - 1
+        while y > BOTTOM && blocks[land_index(i >> 4, y, i)] == AIR { y -= 1 }
+        tops.push(y)
+        while y > BOTTOM && is_open(blocks[land_index(i >> 4, y, i)]) { y -= 1 }
+        floors.push(y)
+    }
+    Bare { blocks: move blocks, tops: move tops, floors: move floors, cubes: move cubes }
+}
+
+/// The chunk that is made. The nine pieces of bare land are in the order x, z.
+pub linear struct Plot {
+    pub seed: u64,
+    pub cx: i32,
+    pub cz: i32,
+    /// The blocks by now.
+    pub own: Vec<u16>,
+    around: Vec<std.sync.Shared<Bare>>,
+    /// The buildings nearby.
+    plans: Vec<std.sync.Shared<Plan>>,
+    traits: std.sync.Shared<Traits>,
+    kit: std.sync.Shared<Kit>,
+    pub notes: Vec<Note>,
+}
+
+/// What `get` returns outside of the chunk.
+pub const OUTSIDE: u16 = 0x7FFF
+
+/// What plants and trees need to know about blocks, for each state.
+pub struct Traits {
+    /// 1 when it is opaque, 2 when solid, 4 when another block can take its place, 8 for water, 16
+    /// for lava and 32 when it has a block entity.
+    bits: Vec<u8>,
+    /// The other half of tall plants.
+    mates: Vec<u16>,
+}
+
+pub fn Traits.new(blocks: Blocks) -> Traits {
+    let bits: Vec<u8> = []
+    let mates: Vec<u16> = []
+    for n in 0..BLOCK_STATES.to_u16() {
+        let b = blocks.of(n)
+        bits.push((if b.opaque { 1u8 } else { 0 }) | (if b.solid { 2u8 } else { 0 }) | (if b.replaceable { 4u8 } else { 0 })
+            | (if b.water { 8u8 } else { 0 }) | (if b.lava { 16u8 } else { 0 }) | (if b.entity != 0 { 32u8 } else { 0 }))
+        mates.push(b.mate)
+    }
+    Traits { bits: move bits, mates: move mates }
+}
+
+pub fn Plot.new(
+    seed: u64, cx: i32, cz: i32, move around: Vec<std.sync.Shared<Bare>>, move plans: Vec<std.sync.Shared<Plan>>, move traits: std.sync.Shared<Traits>,
+    move kit: std.sync.Shared<Kit>,
+) -> Plot {
+    let own = around[4].with { b => b.blocks.clone() }
+    Plot { seed, cx, cz, own: move own, around: move around, plans: move plans, traits: move traits, kit: move kit, notes: [] }
+}
+
+/// A copy of a chunk of the world for a tree to grow in, which knows nothing of the land.
+pub fn Plot.copied(seed: u64, cx: i32, cz: i32, move own: Vec<u16>, move traits: std.sync.Shared<Traits>, move kit: std.sync.Shared<Kit>) -> Plot {
+    Plot { seed, cx, cz, own: move own, around: Vec.new_linear(), plans: Vec.new_linear(), traits: move traits, kit: move kit, notes: [] }
+}
+/// Ends it and returns the blocks.
+pub fn Plot.grown(move p: Plot) -> Vec<u16> {
+    let Plot { own, around, plans, traits, kit, .. } = move p
+    std.sync.Shared.release(move traits)
+    std.sync.Shared.release(move kit)
+    Vec.drain_with(move around) { move b => std.sync.Shared.release(move b) }
+    Vec.drain_with(move plans) { move b => std.sync.Shared.release(move b) }
+    own
+}
+
+/// Gives back what is shared, and returns the blocks, the biomes and the notes.
+pub fn Plot.finish(move p: Plot) -> (Vec<u16>, Vec<u8>, Vec<Note>) {
+    let Plot { own, around, plans, traits, kit, notes, .. } = move p
+    std.sync.Shared.release(move traits)
+    std.sync.Shared.release(move kit)
+    let cubes = around[4].with { b => b.cubes.clone() }
+    Vec.drain_with(move around) { move b => std.sync.Shared.release(move b) }
+    Vec.drain_with(move plans) { move b => std.sync.Shared.release(move b) }
+    (move own, move cubes, move notes)
+}
+
+@inline pub fn Plot.inside(p: Plot, x: i32, z: i32) -> bool { x >> 4 == p.cx && z >> 4 == p.cz }
+/// Whether something at a place that is `reach` blocks wide to all sides touches the chunk.
+pub fn Plot.near(p: Plot, x: i32, z: i32, reach: i32) -> bool {
+    let (dx, dz) = (x - p.cx * 16, z - p.cz * 16)
+    dx >= -reach && dx < 16 + reach && dz >= -reach && dz < 16 + reach
+}
+
+/// The block that is there by now, or `OUTSIDE`.
+@inline pub fn Plot.get(p: Plot, x: i32, y: i32, z: i32) -> u16 {
+    if !p.inside(x, z) || y < BOTTOM || y >= BOTTOM + HEIGHT { OUTSIDE } else { p.own[land_index(x, y, z)] & 0x7FFF }
+}
+@inline pub fn Plot.put(mut p: Plot, x: i32, y: i32, z: i32, block: u16) {
+    if p.inside(x, z) && y > BOTTOM && y < BOTTOM + HEIGHT { p.own[land_index(x, y, z)] = block }
+}
+
+/// Puts a block where nothing is.
+pub fn Plot.fill(mut p: Plot, x: i32, y: i32, z: i32, block: u16) { if p.get(x, y, z) == AIR { p.put(x, y, z, block) } }
+
+priv fn Plot.trait(p: Plot, block: u16, bit: u8) -> bool { block != OUTSIDE && p.traits.with { t => t.bits[block.to_u64()] & bit != 0 } }
+pub fn Plot.opaque(p: Plot, block: u16) -> bool { p.trait(block, 1) }
+pub fn Plot.solid(p: Plot, block: u16) -> bool { p.trait(block, 2) }
+pub fn Plot.replaceable(p: Plot, block: u16) -> bool { p.trait(block, 4) }
+pub fn Plot.water(p: Plot, block: u16) -> bool { p.trait(block, 8) }
+pub fn Plot.liquid(p: Plot, block: u16) -> bool { p.trait(block, 24) }
+pub fn Plot.keeps_entity(p: Plot, block: u16) -> bool { p.trait(block, 32) }
+
+/// The other half of a tall plant.
+pub fn Plot.mate(p: Plot, block: u16) -> u16 { p.traits.with { t => t.mates[block.to_u64()] } }
+
+/// Notes something about a block that the block itself does not say.
+pub fn Plot.note(mut p: Plot, x: i32, y: i32, z: i32, topic: Topic, value: u32) {
+    if !p.inside(x, z) || y <= BOTTOM || y >= BOTTOM + HEIGHT { return }
+    let new = Note { x: (x & 15).to_u8(), y: (y - BOTTOM).to_u16(), z: (z & 15).to_u8(), topic, value }
+    for i in 0..p.notes.len() {
+        let n = p.notes[i]
+        if n.x == new.x && n.y == new.y && n.z == new.z && n.topic == topic {
+            p.notes[i] = new
+            return
+        }
+    }
+    p.notes.push(new)
+}
+
+@inline priv fn Plot.piece(p: Plot, x: i32, z: i32) -> u64 { (((x >> 4) - p.cx + 1) * 3 + (z >> 4) - p.cz + 1).to_u64() }
+/// The block of the bare land of a place at most one chunk away. Above and below the world is air.
+@inline pub fn Plot.bare(p: Plot, x: i32, y: i32, z: i32) -> u16 {
+    if y < BOTTOM || y >= BOTTOM + HEIGHT { return AIR }
+    p.around[p.piece(x, z)].with { b => b.blocks[land_index(x, y, z)] }
+}
+pub fn Plot.top(p: Plot, x: i32, z: i32) -> i32 { p.around[p.piece(x, z)].with { b => b.tops[column_index(x, z)] } }
+pub fn Plot.floor(p: Plot, x: i32, z: i32) -> i32 { p.around[p.piece(x, z)].with { b => b.floors[column_index(x, z)] } }
+pub fn Plot.biome(p: Plot, x: i32, y: i32, z: i32) -> u8 {
+    let q = std.num.clamp(y - BOTTOM >> 2, 0, 95)
+    p.around[p.piece(x, z)].with { b => b.cubes[((((x & 15) >> 2) * 4 + ((z & 15) >> 2)) * 96 + q).to_u64()] }
+}
+
+/// Whether a building stands on the ground there.
+pub fn Plot.built(p: Plot, x: i32, z: i32) -> bool {
+    let y = p.floor(x, z)
+    p.kit.with { kit => p.plans.any { s => s.with { plan => plan.stands_at(kit, x, y, z) } } }
+}

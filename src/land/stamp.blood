@@ -1,0 +1,329 @@
+/// Places the blocks of buildings: templates, worn by age as their rules say, and what grows or lies
+/// around them.
+///
+/// What happens to a block depends only on its position and on bare land, so the chunks that a
+/// piece crosses agree about it.
+namespace redback
+
+/// Puts up the parts of buildings that are in the chunk.
+pub fn Plot.buildings(mut p: Plot) {
+    let kit = p.kit.share()
+    for i in 0..p.plans.len() {
+        let plan = p.plans[i].share()
+        plan.with { it => kit.with { k => p.raise(k, it) } }
+        std.sync.Shared.release(move plan)
+    }
+    std.sync.Shared.release(move kit)
+}
+
+priv fn Plot.raise(mut p: Plot, kit: Kit, plan: Plan) {
+    for q in plan.pieces {
+        if q.part == .Feature {
+            p.feature(kit, q)
+            continue
+        }
+        let portal = q.wear is .Portal { .. }
+        if !q.at.near(p.cx, p.cz, if portal { 16 } else { 0 }) { continue }
+        match q.part {
+            .Temple(kind) => p.temple(kind, q),
+            .Mine(kind) => p.mine(kind, q),
+            .Hold(room) => p.hold(room, q),
+            .Sea(kind) => p.sea(kind, q),
+            .Fort(kind) => p.fort(kind, q),
+            .Treasure => p.treasure(kit, q),
+            _ => {
+                if portal { p.spread(kit, q) }
+                p.template(kit, q, plan.dry)
+            },
+        }
+    }
+    if plan.founded { p.found(plan) }
+}
+
+// Wear.
+
+priv fn Kit.matches(k: Kit, what: Match, s: u16, mut r: Java) -> bool {
+    match what {
+        .Always => true,
+        .State(n) => s == n,
+        .Block { name, chance } => k.brick(s).name == name && (chance >= 1.0 || r.short() < chance),
+        .Tag(tag) => k.tagged(tag, k.brick(s).name),
+    }
+}
+
+/// What the rules make of the block `s`. The first that fits decides. `there` is the bare land and
+/// `high` how far up in its piece the block is.
+priv fn Kit.ruled(k: Kit, rules: [Rule], s: u16, there: u16, x: i32, y: i32, z: i32, high: i32) -> u16 {
+    let r = Java.at(x, y, z)
+    for rule in rules {
+        if !k.matches(rule.what, s, mut r) { continue }
+        if rule.over is .Some(name) && there != if name == k.brick(parts.ICE).name { BLOCK_ICE } else { BLOCK_WATER } { continue }
+        if rule.over_blocks > 0 {
+            let chance = rule.low + (rule.high - rule.low) * (high.to_f32() / rule.over_blocks.to_f32())
+            if r.short() > chance { continue }
+        }
+        return rule.to
+    }
+    s
+}
+
+/// What becomes of the block `s` at a place, or nothing. `common` is how many blocks of the piece
+/// could hide something, for the rules that say how many do.
+priv fn Kit.worn(k: Kit, steps: [Wearing], s: u16, there: u16, x: i32, y: i32, z: i32, high: i32, common: i32) -> Option<u16> {
+    let now = s
+    for i in 0..steps.len() {
+        match steps[i].step {
+            .Rules => { now = k.ruled(steps[i].rules, now, there, x, y, z, high) },
+            .Rot(kept) => {
+                let falls = if steps[i].tag is .Some(tag) { k.tagged(tag, k.brick(now).name) } else { true }
+                if falls {
+                    let r = Java.at(x, y, z)
+                    if r.short() > kept { return .None }
+                }
+            },
+            .Protect => { if there == BLOCK_BEDROCK { return .None } },
+            .Few(count) => {
+                if common == 0 { continue }
+                let r = Random.at(mix(i + 77), x, z, y.to_u64())
+                if r.below(common) < count { now = k.ruled(steps[i].rules, now, there, x, y, z, high) }
+            },
+        }
+    }
+    .Some(now)
+}
+
+/// How the blocks of ruins under water and of broken portals are worn.
+priv fn Kit.weathered(k: Kit, wear: Wear, s: u16, x: i32, y: i32, z: i32) -> u16 {
+    let r = Random.at(4711, x, z, y.to_u64())
+    match wear {
+        .None => s,
+        .ColdRuin => if s == parts.GRAVEL && r.one_in(10) { parts.SUSPICIOUS_GRAVEL } else { s },
+        .WarmRuin => if s == parts.SAND && r.one_in(10) { parts.SUSPICIOUS_SAND } else { s },
+        .Portal { moss, cold, deep } => {
+            let now = aged(mut r, moss, cold, s)
+            if deep && k.brick(now).darker != 0 { k.brick(now).darker } else { now }
+        },
+    }
+}
+
+/// A block of a broken portal. `moss` says how many of ten have some.
+priv fn aged(mut r: Random, moss: i32, cold: bool, s: u16) -> u16 {
+    let v = r.below(1000)
+    match s {
+        parts.GOLD_BLOCK => if v < 300 { parts.AIR } else { s },
+        parts.LAVA => if cold { parts.NETHERRACK } else if v < 200 { parts.MAGMA_BLOCK } else { s },
+        parts.NETHERRACK => if !cold && v < 70 { parts.MAGMA_BLOCK } else { s },
+        parts.OBSIDIAN => if v < 150 { parts.CRYING_OBSIDIAN } else { s },
+        parts.STONE_BRICKS | parts.CHISELED_STONE_BRICKS | parts.STONE => {
+            let mossy = r.below(10) < moss
+            if v >= 500 { return s }
+            if r.one_in(2) { return if mossy { parts.MOSSY_STONE_BRICKS } else { parts.CRACKED_STONE_BRICKS } }
+            let side = r.below(4)
+            if r.one_in(2) { return if mossy { parts.MOSSY_STONE_BRICK_SLAB } else { parts.STONE_BRICK_SLAB } }
+            if mossy { parts.MOSSY_STONE_BRICK_STAIRS_NORTH } else { parts.STONE_BRICK_STAIRS_NORTH + (side % 2).to_u16() }
+        },
+        _ => s,
+    }
+}
+
+// Templates.
+
+/// Puts a block at a place, and water around it where there was some.
+pub fn Plot.lay(mut p: Plot, b: Brick, mirror: bool, turn: i32, x: i32, y: i32, z: i32, dry: bool) {
+    let wet = !dry && (b.wet || b.soaks && p.water(p.bare(x, y, z)))
+    p.put(x, y, z, b.turned[turn.to_u64() + if mirror { 4 } else { 0 }] | if wet { WET } else { 0 })
+    if b.topic is .Some(topic) { p.note(x, y, z, topic, b.detail.to_u32()) }
+}
+
+/// Places the part of a template that is in the chunk.
+priv fn Plot.template(mut p: Plot, kit: Kit, q: Piece, dry: bool) {
+    let f = kit.form(q.value)
+    let ruled = q.rules != NO_WORD
+    let airless = q.part == .Legacy || q.airless
+    let palette = 0u64
+    if f.palettes.len() > 1 {
+        let r = Java.at(q.x, q.y, q.z)
+        palette = r.below(f.palettes.len().to_i32()).to_u64()
+    }
+    let states = f.palettes[palette]
+    let steps = if ruled { kit.wearings(q.rules) } else { [] }
+    let common = 0i32
+    if (steps.any { w => w.step is .Few(_) }) {
+        for (which, long) in f.runs { if which != SKIP && states[which.to_u64()] == parts.GRAVEL { common += long.to_i32() } }
+    }
+    let n = 0i32
+    for (which, long) in f.runs {
+        let from = n
+        n += long.to_i32()
+        if which == SKIP { continue }
+        let s = states[which.to_u64()]
+        let brick = kit.brick(s)
+        if airless && !ruled && brick.air { continue }
+        for i in from..n {
+            let (lx, ly, lz) = (i / f.depth % f.width, i / f.depth / f.width, i % f.depth)
+            let (dx, dz) = turned_step(if q.mirror { -lx } else { lx }, lz, q.turn)
+            let (x, z) = (q.x + dx, q.z + dz)
+            if !p.inside(x, z) { continue }
+            let y = ly + if q.follows { p.top(x, z) } else { q.y }
+            if y <= BOTTOM || y >= BOTTOM + HEIGHT { continue }
+            if q.left < 1000 {
+                let r = Java.at(x, y, z)
+                if (r.short() * 1000.0).to_i32() >= q.left { continue }
+            }
+            if !ruled && q.wear == .None {
+                p.lay(brick, q.mirror, q.turn, x, y, z, dry)
+                continue
+            }
+            let now = s
+            if ruled {
+                let .Some(left) = kit.worn(steps, s, p.bare(x, y, z), x, y, z, ly, common) else { continue }
+                now = left
+            }
+            let b = kit.brick(kit.weathered(q.wear, now, x, y, z))
+            if airless && b.air { continue }
+            p.lay(b, q.mirror, q.turn, x, y, z, dry)
+        }
+    }
+    for e in f.extras {
+        let (dx, dz) = turned_step(if q.mirror { -e.x } else { e.x }, e.z, q.turn)
+        let (x, z) = (q.x + dx, q.z + dz)
+        if !p.inside(x, z) { continue }
+        let y = e.y + if q.follows { p.top(x, z) } else { q.y }
+        // The block that it belongs to may have worn away.
+        if e.topic == .Lives || p.keeps_entity(p.get(x, y, z)) { p.note(x, y, z, e.topic, e.value.to_u32()) }
+    }
+}
+
+// What grows or lies around buildings.
+
+/// A heap of blocks on the ground, or what grows at a place that a pool names.
+priv fn Plot.feature(mut p: Plot, kit: Kit, q: Piece) {
+    if !p.near(q.x, q.z, TREE_REACH) { return }
+    let r = Random.at(p.seed, q.x, q.z, 31)
+    let tree: Option<Tree> = match q.value {
+        parts.WORD_OAK => .Some(.Oak),
+        parts.WORD_ACACIA => .Some(.Acacia),
+        parts.WORD_SPRUCE => .Some(.Spruce),
+        parts.WORD_PINE => .Some(.Pine),
+        _ => .None,
+    }
+    if tree is .Some(kind) {
+        if is_soil(p.bare(q.x, q.y - 1, q.z)) { p.tree(mut r, kind, q.x, q.y, q.z) }
+        return
+    }
+    match q.value {
+        parts.WORD_SCULK_PATCH_ANCIENT_CITY => p.sculk(r.next(), q.x, q.y, q.z),
+        parts.WORD_PILE_HAY | parts.WORD_PILE_ICE | parts.WORD_PILE_MELON | parts.WORD_PILE_PUMPKIN | parts.WORD_PILE_SNOW => {
+            let a = 2 + r.below(2)
+            let c = 2 + r.below(2)
+            for i in -a..a + 1 { for j in -c..c + 1 { p.heap(kit, mut r, q, i, j) } }
+        },
+        _ => { for i in -4i32..5 { for j in -4i32..5 { p.patch(mut r, q, i, j) } } },
+    }
+}
+
+/// The numbers that decide about one column of a heap or patch.
+priv fn draw_four(mut r: Random) -> (i32, i32, bool, i32) {
+    let first = r.below(1000) * 10
+    let second = r.below(1000) * 6
+    let odd = r.below(1000) < 31
+    (first, second, odd, r.below(20))
+}
+
+/// One column of a heap, which is up to two blocks high.
+priv fn Plot.heap(mut p: Plot, kit: Kit, mut r: Random, q: Piece, i: i32, j: i32) {
+    let below = true
+    for k in 0i32..2 {
+        let (first, second, odd, v) = draw_four(mut r)
+        let (x, y, z) = (q.x + i, q.y + k, q.z + j)
+        if !below || p.get(x, y, z) != AIR || (i * i + j * j) * 1000 > first - second && !odd || !p.opaque(p.get(x, y - 1, z)) {
+            below = false
+            continue
+        }
+        let s = match q.value {
+            parts.WORD_PILE_HAY => if v < 10 { parts.HAY_BLOCK } else { parts.HAY_BLOCK_X },
+            parts.WORD_PILE_ICE => if v < 3 { parts.BLUE_ICE } else { parts.PACKED_ICE },
+            parts.WORD_PILE_MELON => parts.MELON,
+            parts.WORD_PILE_SNOW => parts.SNOW_LAYER,
+            _ => if v < 1 { parts.JACK_O_LANTERN } else { parts.PUMPKIN },
+        }
+        p.put(x, y, z, kit.block(s, false, v & 3))
+    }
+}
+
+/// One column of a patch of plants.
+priv fn Plot.patch(mut p: Plot, mut r: Random, q: Piece, i: i32, j: i32) {
+    let (_, _, _, v) = draw_four(mut r)
+    let _ = draw_four(mut r)
+    let (x, z) = (q.x + i, q.z + j)
+    if v >= 6 || p.get(x, q.y, z) != AIR { return }
+    let ground = p.get(x, q.y - 1, z)
+    if q.value == parts.WORD_PATCH_CACTUS {
+        if ground == BLOCK_SAND && (i * i + j * j) % 3 == 1 { p.put(x, q.y, z, BLOCK_CACTUS) }
+        return
+    }
+    if !is_soil(ground) { return }
+    p.put(x, q.y, z, match q.value {
+        parts.WORD_FLOWER_PLAIN => if v < 2 { BLOCK_POPPY } else if v < 4 { BLOCK_DANDELION } else { BLOCK_CORNFLOWER },
+        parts.WORD_PATCH_BERRY_BUSH => STATE_BERRIES,
+        _ => if v < 1 { BLOCK_FERN } else { BLOCK_SHORT_GRASS },
+    })
+}
+
+/// Sculk that spread over the floor of an ancient city.
+priv fn Plot.sculk(mut p: Plot, salt: u64, x: i32, y: i32, z: i32) {
+    for i in -8i32..9 {
+        for j in -8i32..9 {
+            let (px, pz) = (x + i, z + j)
+            if !p.inside(px, pz) || (i * i + j * j).to_f64() / 64.0 + soft(salt, px, 0, pz, 4) > 1.1 { continue }
+            for k in -3i32..3 {
+                if p.get(px, y - k, pz) != AIR || !p.opaque(p.get(px, y - k - 1, pz)) { continue }
+                p.put(px, y - k - 1, pz, BLOCK_SCULK)
+                let r = Random.at(salt, px, pz, 3)
+                if r.one_in(90) { p.put(px, y - k, pz, BLOCK_SCULK_SENSOR) }
+                break
+            }
+        }
+    }
+}
+
+/// How many of a hundred columns have netherrack at a distance from a portal.
+priv const SPREADS: [i32; 11] = [100, 100, 100, 100, 90, 90, 80, 70, 60, 40, 20]
+
+/// Netherrack that spread from a broken portal.
+priv fn Plot.spread(mut p: Plot, kit: Kit, q: Piece) {
+    let cold = q.wear is .Portal { cold: true, .. }
+    let e = q.at
+    let wide = (e.x1 - e.x0 + e.z1 - e.z0 + 2) / 2
+    for n in 0i32..256 {
+        let (x, z) = (p.cx * 16 + (n >> 4), p.cz * 16 + (n & 15))
+        let far = (x - (e.x0 + e.x1) / 2).abs() + (z - (e.z0 + e.z1) / 2).abs() - wide / 2
+        if far > 10 { continue }
+        let r = Random.at(p.seed, x, z, 33)
+        if r.below(100) >= SPREADS[std.num.max(far, 0).to_u64()] { continue }
+        // The ground at about the height of the portal.
+        let y = e.y0 + 4
+        while y > e.y0 - 5 && (is_open(p.get(x, y, z)) || p.get(x, y, z) == OUTSIDE) { y -= 1 }
+        if y <= e.y0 - 5 || y > e.y0 + 2 { continue }
+        let there = p.get(x, y, z)
+        if there != p.bare(x, y, z) || there == BLOCK_BEDROCK { continue }
+        let hot = !cold && r.below(100) < 7
+        p.put(x, y, z, kit.block(if hot { parts.MAGMA_BLOCK } else { parts.NETHERRACK }, false, 0))
+        for k in 1..r.below(4) + 1 {
+            if p.bare(x, y - k, z) != BLOCK_BEDROCK && !is_open(p.get(x, y - k, z)) { p.put(x, y - k, z, kit.block(parts.NETHERRACK, false, 0)) }
+        }
+    }
+}
+
+/// The chest of buried treasure lies on the first firm ground.
+priv fn Plot.treasure(mut p: Plot, kit: Kit, q: Piece) {
+    if !p.inside(q.x, q.z) { return }
+    let y = p.floor(q.x, q.z)
+    while y > -60 {
+        let firm = match p.bare(q.x, y - 1, q.z) { BLOCK_SANDSTONE | BLOCK_STONE | BLOCK_ANDESITE | BLOCK_GRANITE | BLOCK_DIORITE => true, _ => false }
+        if firm { break }
+        y -= 1
+    }
+    p.put(q.x, y, q.z, kit.block(parts.CHEST_NORTH, false, 0))
+    p.note(q.x, y, q.z, .Loot, q.value)
+}

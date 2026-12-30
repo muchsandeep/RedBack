@@ -1,0 +1,166 @@
+/// Hashes, random numbers, keys and signatures.
+namespace redback.crypto
+
+priv const EC_KEY: i32 = 408
+priv const RSA_KEY: i32 = 6
+
+pub fn random(mut out: [u8]) needs { OpenSsl } {
+    let n = out.len().to_i32()
+    // Without random numbers nothing here is safe, so stop instead of going on with zeros.
+    assert OpenSsl.random(mut out, n) == 1
+}
+
+pub fn random_u32() -> u32 needs { OpenSsl } {
+    let b: [u8; 4] = [0; 4]
+    random(mut b)
+    std.bytes.load_u32_le(b, 0)
+}
+
+pub fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] needs { OpenSsl } {
+    let out: [u8; 20] = [0; 20]
+    let _ = OpenSsl.hmac(OpenSsl.sha1(), key, key.len().to_i32(), data, mut out, .None)
+    out
+}
+
+pub fn sha256(data: [u8]) -> [u8; 32] needs { OpenSsl } {
+    let out: [u8; 32] = [0; 32]
+    let _ = OpenSsl.digest(data, mut out, .None, OpenSsl.sha256(), .None)
+    out
+}
+
+/// Only used to derive identifiers.
+pub fn md5(data: [u8]) -> [u8; 16] needs { OpenSsl } {
+    let out: [u8; 16] = [0; 16]
+    let _ = OpenSsl.digest(data, mut out, .None, OpenSsl.md5(), .None)
+    out
+}
+
+/// A public or private key. Whoever holds one gives it back with `free`.
+pub struct Key { priv raw: Pkey }
+
+pub fn Key.free(move k: Key) needs { OpenSsl } {
+    let Key { raw } = move k
+    OpenSsl.key_free(raw)
+}
+
+pub fn Key.same(a: Key, b: Key) -> bool needs { OpenSsl } { OpenSsl.key_eq(a.raw, b.raw) == 1 }
+
+priv fn generate(curve: std.ffi.CStr) -> Option<Key> needs { OpenSsl } {
+    let ctx = OpenSsl.key_ctx(EC_KEY, .None)
+    let out = PkeyOut { key: 0 }
+    let ok = OpenSsl.keygen_init(ctx) == 1
+        && OpenSsl.key_ctx_set(ctx, c"ec_paramgen_curve", curve) == 1
+        && OpenSsl.keygen(ctx, mut out) == 1
+    OpenSsl.key_ctx_free(ctx)
+    if ok && out.key != 0 { .Some(Key { raw: Pkey { raw: out.key } }) } else { .None }
+}
+
+/// Fills a memory buffer of OpenSSL, runs `f` with it and frees it.
+priv fn with_bytes<R: ?Discard>(data: [u8], f: Bio -> R from { f }) -> R needs { OpenSsl } {
+    let bio = OpenSsl.bio_new(OpenSsl.bio_mem())
+    let _ = OpenSsl.bio_write(bio, data, data.len().to_i32())
+    let r = f(bio)
+    let _ = OpenSsl.bio_free(bio)
+    r
+}
+
+/// Reads a public key in DER form.
+priv fn read_key(der: [u8]) -> Option<Key> needs { OpenSsl } {
+    let found = with_bytes(der) { bio => OpenSsl.key_read(bio, .None) }
+    OpenSsl.clear_errors()
+    if found is .Some(raw) { .Some(Key { raw }) } else { .None }
+}
+
+/// Reads a P-384 public key from the base64 form that tokens carry.
+pub fn Key.p384(encoded: [u8]) -> Option<Key> needs { OpenSsl } {
+    if encoded.len() > 1024 { return .None }
+    let der = std.enc.base64_decode_vec(encoded, .Standard) catch { _ => { return .None } }
+    let .Some(key) = read_key(der) else { return .None }
+    if OpenSsl.key_kind(key.raw) == EC_KEY && OpenSsl.key_bits(key.raw) == 384 { return .Some(move key) }
+    key.free()
+    .None
+}
+
+/// Appends a DER value: its type, its size and its contents.
+priv fn push_der(mut out: Vec<u8>, kind: u8, value: [u8]) {
+    let n = value.len()
+    out.push(kind)
+    if n > 255 { out.push(0x82); out.push((n >> 8).to_u8()) } else if n > 127 { out.push(0x81) }
+    out.push(n.to_u8())
+    out.push_bytes(value)
+}
+
+/// Appends an unsigned big-endian number as a DER integer.
+priv fn push_der_number(mut out: Vec<u8>, v: [u8]) {
+    let from: u64 = 0
+    while from + 1 < v.len() && v[from] == 0 { from += 1 }
+    let value: Vec<u8> = if v[from] > 127 { [0] } else { [] }
+    value.push_bytes(v[from..])
+    push_der(mut out, 2, value)
+}
+
+/// Two numbers as a DER sequence.
+priv fn der_pair(a: [u8], b: [u8]) -> Vec<u8> {
+    let both: Vec<u8> = []
+    push_der_number(mut both, a)
+    push_der_number(mut both, b)
+    let out: Vec<u8> = []
+    push_der(mut out, 0x30, both)
+    out
+}
+
+/// The type of an RSA key as DER writes it.
+priv const RSA_TYPE: [u8; 15] = [0x30, 13, 6, 9, 0x2A, 0x86, 0x48, 0x86, 0xF7, 13, 1, 1, 1, 5, 0]
+
+/// Makes an RSA public key of at least 2048 bits from its modulus and exponent.
+pub fn Key.rsa(n: [u8], e: [u8]) -> Option<Key> needs { OpenSsl } {
+    if n.len() < 256 || n.len() > 1024 || e.len() == 0 || e.len() > 8 { return .None }
+    let bits: Vec<u8> = [0]
+    bits.push_bytes(der_pair(n, e))
+    let info: Vec<u8> = []
+    info.push_bytes(RSA_TYPE)
+    push_der(mut info, 3, bits)
+    let der: Vec<u8> = []
+    push_der(mut der, 0x30, info)
+    let .Some(key) = read_key(der) else { return .None }
+    if OpenSsl.key_bits(key.raw) >= 2048 { return .Some(move key) }
+    key.free()
+    .None
+}
+
+priv fn verify(key: Key, hash: Hash, signature: [u8], data: [u8]) -> bool needs { OpenSsl } {
+    let ctx = OpenSsl.hash_ctx()
+    let ok = OpenSsl.verify_init(ctx, .None, hash, .None, key.raw) == 1 && OpenSsl.verify(ctx, signature, data) == 1
+    OpenSsl.hash_ctx_free(ctx)
+    OpenSsl.clear_errors()
+    ok
+}
+
+pub fn Key.verify_rs256(key: Key, signature: [u8], data: [u8]) -> bool needs { OpenSsl } {
+    OpenSsl.key_kind(key.raw) == RSA_KEY && verify(key, OpenSsl.sha256(), signature, data)
+}
+
+/// `signature` is the 96-byte form of tokens.
+pub fn Key.verify_es384(key: Key, signature: [u8], data: [u8]) -> bool needs { OpenSsl } {
+    if signature.len() != 96 || OpenSsl.key_kind(key.raw) != EC_KEY { return false }
+    verify(key, OpenSsl.sha384(), der_pair(signature[..48], signature[48..]), data)
+}
+
+/// The 96-byte ES384 signature of `data`.
+pub fn Key.sign_es384(key: Key, data: [u8]) -> [u8; 96] needs { OpenSsl } {
+    let der: [u8; 200] = [0; 200]
+    let size: u64 = 200
+    let ctx = OpenSsl.hash_ctx()
+    assert OpenSsl.sign_init(ctx, .None, OpenSsl.sha384(), .None, key.raw) == 1 && OpenSsl.sign(ctx, mut der, mut size, data) == 1
+    OpenSsl.hash_ctx_free(ctx)
+    // DER holds two signed integers of varying size; tokens want fixed ones of 48 bytes.
+    let out: [u8; 96] = [0; 96]
+    let at: u64 = 2
+    for i in 0..2u64 {
+        let end = at + 2 + der[at + 1].to_u64()
+        let len = std.num.min(end - at - 2, 48)
+        for k in 0..len { out[i * 48 + 48 - len + k] = der[end - len + k] }
+        at = end
+    }
+    out
+}

@@ -1,0 +1,188 @@
+namespace redback.net
+
+fn packet_with(tag: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push_u16_be(5000)
+    p.push_u16_be(5000)
+    p.push_u32_be(tag)
+    p.push_u32_be(0)
+    p
+}
+
+fn data_chunk(mut p: Vec<u8>, tsn: u32, flags: u8, ppid: u32, body: [u8]) {
+    p.push(DATA)
+    p.push(flags)
+    p.push_u16_be((16 + body.len()).to_u16())
+    p.push_u32_be(tsn)
+    p.push_u32_be(0)
+    p.push_u32_be(ppid)
+    p.push_bytes(body)
+    while p.len() % 4 != 0 { p.push(0) }
+}
+
+/// Connects a client whose first TSN is 100 and opens the reliable channel.
+fn connected(mut pool: Pool) -> Assoc {
+    let a = Assoc.new(0xABCDEF01, 0xFFFFFFF0)
+    let out: Vec<u8> = []
+    let hello = packet_with(0)
+    hello.push_bytes([INIT, 0, 0, 20, 0, 0, 0, 9, 0, 16, 0, 0, 0, 2, 0, 2, 0, 0, 0, 100])
+    a.input(mut pool, hello, 1000)
+    assert a.transmit(pool, mut out, 1000)
+    assert out[12] == INIT_ACK && std.bytes.load_u32_be(out, 4) == 9
+    let tag = std.bytes.load_u32_be(out, 16)
+    let echo = packet_with(tag)
+    echo.push_bytes([COOKIE_ECHO, 0, 0, 4])
+    a.input(mut pool, echo, 1000)
+    assert a.established && a.transmit(pool, mut out, 1000) && out[12] == COOKIE_ACK
+    let open: Vec<u8> = [3, 0, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0]
+    open.push_bytes("ReliableDataChannel")
+    let p = packet_with(tag)
+    data_chunk(mut p, 100, 3, PPID_CONTROL, open)
+    a.input(mut pool, p, 1000)
+    assert a.ready
+    a
+}
+
+/// A SACK for every chunk whose TSN is in `got`, which counts from `first`.
+fn report(tag: u32, first: u32, got: Vec<bool>) -> Vec<u8> {
+    let n: u64 = 0
+    while n < got.len() && got[n] { n += 1 }
+    let gaps: Vec<(u16, u16)> = []
+    let i = n
+    while i < got.len() {
+        if got[i] {
+            let from = i
+            while i < got.len() && got[i] { i += 1 }
+            gaps.push(((from + 1 - n).to_u16(), (i - n).to_u16()))
+        }
+        i += 1
+    }
+    let p = packet_with(tag)
+    p.push_bytes([SACK, 0])
+    p.push_u16_be((16 + gaps.len() * 4).to_u16())
+    p.push_u32_be(first.wrapping_add(n.to_u32()).wrapping_sub(1))
+    p.push_u32_be(1000000)
+    p.push_u16_be(gaps.len().to_u16())
+    p.push_u16_be(0)
+    for g in gaps {
+        p.push_u16_be(g.0)
+        p.push_u16_be(g.1)
+    }
+    p
+}
+
+test "everything arrives, whatever the network loses" {
+    let pool = Pool.new()
+    let a = connected(mut pool)
+    let tag = a.my_tag
+    let first = 0xFFFFFFF0u32
+    let sent: Vec<u8> = []
+    for i in 0..300000u64 { sent.push((i * 7 + i / 251).to_u8()) }
+    let h = pool.add_game(sent)
+    a.send(mut pool, h)
+    pool.release(h)
+    let got: Vec<bool> = []
+    let pieces: Vec<Vec<u8>> = []
+    let out: Vec<u8> = []
+    let now: u64 = 1000
+    let dice: u32 = 12345
+    let rounds: u64 = 0
+    while a.backlog > 0 {
+        rounds += 1
+        assert rounds < 5000 && !a.dead
+        now += 20
+        a.check_timer(now)
+        while a.transmit(pool, mut out, now) {
+            let at: u64 = 12
+            dice = dice.wrapping_mul(1664525).wrapping_add(1013904223)
+            if dice >> 16 & 7 == 0 { continue }
+            while at < out.len() {
+                let size = std.bytes.load_u16_be(out, at + 2).to_u64()
+                if out[at] == DATA {
+                    let n = std.bytes.load_u32_be(out, at + 4).wrapping_sub(first).to_u64()
+                    while got.len() <= n {
+                        got.push(false)
+                        pieces.push([])
+                    }
+                    got[n] = true
+                    pieces[n] = out[at + 16..at + size].to_vec()
+                }
+                at += padded(size)
+            }
+        }
+        a.input(mut pool, report(tag, first, got), now)
+    }
+    // The first chunk confirms the channel. The rest are two segments that begin with a count.
+    let all: Vec<u8> = []
+    for n in 1..got.len() { all.push_bytes(pieces[n]) }
+    assert all.len() == sent.len() + 2
+    assert all[0] == 1 && all[SEGMENT + 1] == 0
+    assert std.bytes.cmp(all[1..SEGMENT + 1], sent[..SEGMENT]) == .Equal
+    assert std.bytes.cmp(all[SEGMENT + 2..], sent[SEGMENT..]) == .Equal
+    assert pool.used() == 0
+}
+
+test "chunks that arrive in the wrong order make the right message" {
+    let pool = Pool.new()
+    let a = connected(mut pool)
+    let tag = a.my_tag
+    for step in [(103u32, 1u8, 7u8), (102, 0, 6), (101, 2, 0)] {
+        let p = packet_with(tag)
+        data_chunk(mut p, step.0, step.1, PPID_BINARY, [step.2, step.2])
+        a.input(mut pool, p, 1000)
+    }
+    assert a.inbox.len() == 1
+    assert std.bytes.cmp(a.inbox[0], [0, 6, 6, 7, 7]) == .Equal
+}
+
+fn arrives(mut a: Assoc, mut pool: Pool, tsn: u32, now: u64) {
+    let p = packet_with(a.my_tag)
+    data_chunk(mut p, tsn, 3, PPID_BINARY, [0, 1])
+    a.input(mut pool, p, now)
+}
+
+test "acknowledgements travel with data or wait a little" {
+    let pool = Pool.new()
+    let a = connected(mut pool)
+    let tag = a.my_tag
+    let out: Vec<u8> = []
+    while a.transmit(pool, mut out, 1000) {}
+    a.input(mut pool, report(tag, 0xFFFFFFF0, [true]), 1000)
+    arrives(mut a, mut pool, 101, 1000)
+    assert !a.transmit(pool, mut out, 1050)
+    assert a.transmit(pool, mut out, 1100) && out[12] == SACK && std.bytes.load_u32_be(out, 16) == 101
+    arrives(mut a, mut pool, 102, 1100)
+    arrives(mut a, mut pool, 103, 1100)
+    assert a.transmit(pool, mut out, 1100) && std.bytes.load_u32_be(out, 16) == 103
+    // A gap and a repetition are reported at once.
+    arrives(mut a, mut pool, 105, 1200)
+    assert a.transmit(pool, mut out, 1200) && std.bytes.load_u32_be(out, 16) == 103
+    arrives(mut a, mut pool, 103, 1210)
+    assert a.transmit(pool, mut out, 1210)
+    arrives(mut a, mut pool, 104, 1300)
+    let h = pool.add_game([1, 2, 3])
+    a.send(mut pool, h)
+    pool.release(h)
+    assert a.transmit(pool, mut out, 1300) && out[12] == SACK && std.bytes.load_u32_be(out, 16) == 105 && out[28] == DATA
+    assert !a.transmit(pool, mut out, 1300)
+    a.release(mut pool)
+}
+
+test "broken packets do no harm" {
+    let pool = Pool.new()
+    let a = connected(mut pool)
+    let tag = a.my_tag
+    let dice: u32 = 99
+    for _ in 0..20000 {
+        let p = packet_with(tag)
+        dice = dice.wrapping_mul(1664525).wrapping_add(1013904223)
+        let size = dice >> 20 & 63
+        for _ in 0..size {
+            dice = dice.wrapping_mul(1664525).wrapping_add(1013904223)
+            p.push((dice >> 24).to_u8() & (if dice & 4096 == 0 { 15 } else { 255 }))
+        }
+        a.input(mut pool, p, 1000)
+        a.dead = false
+        a.inbox.clear()
+    }
+}

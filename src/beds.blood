@@ -1,0 +1,151 @@
+/// Beds: sleeping, waking up and where players come back after a death.
+namespace redback
+
+/// Ticks after which everybody has slept enough.
+priv const SLEEP_TICKS: u64 = 100
+/// The square of the distance from which a player can lie down.
+priv const BED_REACH: f32 = 12.0
+
+/// The place of the head of a bed.
+priv fn Game.bed_head(mut g: Game, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+    let d = g.gadgets.of(g.world.peek(x, y, z))
+    if d.kind != .Bed { return .None }
+    if d.level != 0 { return .Some((x, y, z)) }
+    let (hx, hy, hz) = beside(x, y, z, d.side)
+    if g.gadgets.kind(g.world.peek(hx, hy, hz)) == .Bed { .Some((hx, hy, hz)) } else { .None }
+}
+
+pub fn Game.lie_down(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    if realm.of(y) == realm.NETHER {
+        g.destroy(x, y, z, .None, Stack.default(), false)
+        g.explode(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, 5.0, true, g.world.level.rules.on(RULE_GRIEFING), .None)
+        return
+    }
+    let .Some((hx, hy, hz)) = g.bed_head(x, y, z) else { return }
+    if square(hx.to_f32() + 0.5 - g.players[i].x, hy.to_f32() + 0.5 - g.players[i].feet(), hz.to_f32() + 0.5 - g.players[i].z) > BED_REACH {
+        g.tell(i, "§7You may not rest now; the bed is too far away")
+        return
+    }
+    if g.players[i].home != .Some((hx, hy, hz)) {
+        g.players[i].home = .Some((hx, hy, hz))
+        g.tell(i, "§7Respawn point set")
+    }
+    let time = g.world.level.time % 24000
+    let dark = g.world.level.thunder || (if g.world.level.rain { time > 12010 && time < 23991 } else { time > 12542 && time < 23459 })
+    if !dark {
+        g.tell(i, "§7You can only sleep at night and during thunderstorms")
+        return
+    }
+    if g.gadgets.of(g.world.peek(hx, hy, hz)).power != 0 {
+        g.tell(i, "§7This bed is occupied")
+        return
+    }
+    if g.players[i].mode == .Survival && g.monsters_near(hx, hy, hz) {
+        g.tell(i, "§7You may not rest now; there are monsters nearby")
+        return
+    }
+    g.players[i].bed = .Some((hx, hy, hz))
+    g.players[i].asleep_since = g.ticks
+    g.make_bed(hx, hy, hz, true)
+    g.players[i].x = hx.to_f32() + 0.5
+    g.players[i].y = hy.to_f32() + 0.5625 + EYES
+    g.players[i].z = hz.to_f32() + 0.5
+    g.players[i].fall_from = g.players[i].y
+    g.players[i].moved = true
+    g.show_rest(i)
+    g.say_who_sleeps()
+}
+priv fn Game.monsters_near(g: Game, x: i32, y: i32, z: i32) -> bool {
+    for m in 0..g.mobs.len() {
+        if g.mobs[m].health <= 0.0 || g.kind_of(m).category != .Monster || g.mobs[m].mind == .Neutral { continue }
+        if (g.mobs[m].x - x.to_f32()).abs() < 8.0 && (g.mobs[m].z - z.to_f32()).abs() < 8.0 && (g.mobs[m].y - y.to_f32()).abs() < 5.0 { return true }
+    }
+    false
+}
+
+/// Notes on both halves of a bed whether somebody is in it.
+priv fn Game.make_bed(mut g: Game, x: i32, y: i32, z: i32, taken: bool) {
+    let d = g.gadgets.of(g.world.peek(x, y, z))
+    if d.kind != .Bed { return }
+    let to: u64 = if taken { 1 } else { 0 }
+    g.alter(x, y, z, d.links[to])
+    let (fx, fy, fz) = beside(x, y, z, d.side ^ 1)
+    let foot = g.gadgets.of(g.world.peek(fx, fy, fz))
+    if foot.kind == .Bed && foot.level == 0 { g.alter(fx, fy, fz, foot.links[to]) }
+}
+
+pub fn Game.wake_up(mut g: Game, i: u64) {
+    let .Some((x, y, z)) = g.players[i].bed else { return }
+    g.players[i].bed = .None
+    g.make_bed(x, y, z, false)
+    g.show_rest(i)
+    g.players[i].out.get_up(SELF)
+    let b = Buf.new()
+    b.get_up(entity_of(i))
+    g.show(i, b)
+    if g.players[i].stage == .Playing { g.say_who_sleeps() }
+}
+/// Tells a client and the others whether a player lies in bed.
+priv fn Game.show_rest(mut g: Game, i: u64) {
+    g.players[i].out.rest(SELF, g.players[i].bed)
+    let b = Buf.new()
+    b.rest(entity_of(i), g.players[i].bed)
+    g.show(i, b)
+}
+
+/// The players who sleep, and those who would have to.
+priv fn Game.sleepers(g: Game) -> (i32, i32) {
+    let asleep: i32 = 0
+    let all: i32 = 0
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing || g.players[i].mode == .Spectator || g.players[i].realm() != realm.OVERWORLD { continue }
+        all += 1
+        if g.players[i].bed.is_some() { asleep += 1 }
+    }
+    (asleep, all)
+}
+priv fn Game.say_who_sleeps(mut g: Game) {
+    let (asleep, all) = g.sleepers()
+    g.shared.sleeping(asleep, all)
+}
+
+/// Lets the night pass when everybody sleeps, and wakes those whose bed is gone.
+pub fn Game.sleep(mut g: Game) {
+    let rested = true
+    let any = false
+    for i in 0..g.players.len() {
+        let .Some((x, y, z)) = g.players[i].bed else { continue }
+        any = true
+        if g.gadgets.kind(g.world.peek(x, y, z)) != .Bed || g.players[i].dead { g.wake_up(i) } else if g.ticks - g.players[i].asleep_since < SLEEP_TICKS { rested = false }
+    }
+    if !any || !rested { return }
+    let (asleep, all) = g.sleepers()
+    if asleep < all || asleep == 0 { return }
+    if g.world.level.rules.on(RULE_DAYLIGHT) {
+        g.world.level.time = (g.world.level.time / 24000 + 1) * 24000
+        g.shared.set_time(g.world.level.time)
+    }
+    if g.world.level.rain || g.world.level.thunder { g.set_weather(false, false, 0) }
+    for i in 0..g.players.len() { g.wake_up(i) }
+}
+
+/// Where a player comes back after a death: beside the bed, if it is still there and there is room.
+pub fn Game.homecoming(mut g: Game, i: u64) -> Option<(f32, f32, f32)> {
+    let .Some((x, y, z)) = g.players[i].home else { return .None }
+    let _ = g.world.block(x, y, z)
+    if g.bed_head(x, y, z).is_some() {
+        for dy in [0i32, 1, -1] {
+            for dx in [1i32, 0, -1, 2, -2] {
+                for dz in [0i32, 1, -1, 2, -2] {
+                    let (px, py, pz) = (x + dx, y + dy, z + dz)
+                    if !realm.inside(py - 1) || !g.world.kind(px, py - 1, pz).solid || g.world.kind(px, py, pz).solid || g.world.kind(px, py + 1, pz).solid { continue }
+                    if g.world.kind(px, py, pz).liquid() || is_fire(g.world.block(px, py, pz)) { continue }
+                    return .Some((px.to_f32() + 0.5, py.to_f32() + EYES, pz.to_f32() + 0.5))
+                }
+            }
+        }
+    }
+    g.players[i].home = .None
+    g.tell(i, "§7Your home bed was missing or obstructed")
+    .None
+}

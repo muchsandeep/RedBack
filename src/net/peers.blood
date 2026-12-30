@@ -1,0 +1,274 @@
+/// NetherNet peers: WebRTC data channels on one UDP port.
+///
+/// A client posts an SDP offer over HTTP (see `Signal`). `Peers.offer` reserves a peer and returns
+/// the answer. The client then proves that it saw the answer with an ICE check, after which both
+/// sides set up DTLS and SCTP. The server acts as an "ICE lite" agent: it has a public address,
+/// answers checks and never sends its own.
+namespace redback.net
+
+priv const DATAGRAM: u64 = 2048
+priv const RECORD: u64 = 16640
+/// The largest DTLS handshake datagram.
+priv const DTLS_MTU: i64 = 1200
+/// Milliseconds without any packet before a peer counts as gone, and to finish connecting.
+priv const SILENCE: u64 = 15000
+priv const PATIENCE: u64 = 15000
+/// Milliseconds to deliver what is left before hanging up.
+priv const FAREWELL: u64 = 1000
+priv const MAX_ADDRESSES: u64 = 8
+
+@derive(Copy, Eq) priv enum State {
+    Free,
+    /// Until the client's first ICE check.
+    Waiting,
+    /// Setting up or using DTLS and SCTP.
+    Running,
+    /// Delivering what is left, but not after `until`.
+    Leaving { until: u64 },
+}
+
+pub struct Peer {
+    priv state: State = .Free,
+    pub address: Option<std.sys.SocketAddr> = .None,
+    pub assoc: Assoc,
+    priv dtls: Option<redback.crypto.Session> = .None,
+    priv name: str = "",
+    priv password: str = "",
+    /// SHA-256 of the client's certificate.
+    priv fingerprint: [u8; 32] = [0; 32],
+    /// The public key that signed the fingerprint.
+    pub key: Option<redback.crypto.Key> = .None,
+    priv heard: u64 = 0,
+    priv since: u64 = 0,
+    priv touched: bool = false,
+}
+
+pub linear struct Peers {
+    priv socket: std.os.Fd,
+    priv port: u16,
+    /// Addresses to offer to every client, besides the one it already used.
+    priv addresses: Vec<std.sys.Ipv4Addr>,
+    /// Whether clients have to prove which key they own.
+    priv strict: bool,
+    priv identity: redback.crypto.Identity,
+    priv dtls: redback.crypto.Dtls,
+    pub peers: Vec<Peer>,
+    priv by_address: Map<std.sys.SocketAddr, u64>,
+    pub pool: Pool,
+    /// Peers that received something in this round.
+    pub touched: Vec<u64>,
+    priv incoming: std.bytes.Bytes,
+    priv packet: Vec<u8>,
+    priv record: Vec<u8>,
+    priv now: u64,
+}
+
+pub fn Peers.new(
+    move socket: std.os.Fd, port: u16, capacity: u64, move addresses: Vec<std.sys.Ipv4Addr>, strict: bool, move identity: redback.crypto.Identity,
+) -> Peers needs { redback.crypto.OpenSsl } {
+    let peers: Vec<Peer> = []
+    for _ in 0..capacity { peers.push(Peer { assoc: Assoc.new(0, 0) }) }
+    Peers {
+        socket: move socket, port, addresses: move addresses, strict, identity: move identity, dtls: redback.crypto.Dtls.new(),
+        peers: move peers, by_address: Map.new(), pool: Pool.new(), touched: [], incoming: std.bytes.Bytes.new(), packet: [],
+        record: Vec.filled(RECORD, 0), now: 0,
+    }
+}
+
+/// Ends all connections at once.
+pub fn Peers.free(move n: Peers) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    for i in 0..n.peers.len() { n.close(i) }
+    let Peers { socket, identity, dtls, .. } = move n
+    identity.free()
+    dtls.free()
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn Peers.tick(mut n: Peers, now: u64) { n.now = now }
+
+/// Whether a peer can exchange messages, which it no longer can while it is leaving.
+pub fn Peers.serving(n: Peers, i: u64) -> bool { n.peers[i].state == .Running && n.peers[i].assoc.ready }
+
+/// Whether the connection of a peer has ended, after which `close` should be called.
+pub fn Peers.gone(n: Peers, i: u64) -> bool { n.peers[i].state == .Running && n.peers[i].assoc.dead }
+
+/// Reserves a peer for an SDP offer and returns the answer, unless the offer is unusable or there
+/// is no room. `reached` is an address the client is known to reach this server at.
+pub fn Peers.offer(mut n: Peers, sdp: str, reached: Option<std.sys.Ipv4Addr>, time: i64) -> Option<str> needs { redback.crypto.OpenSsl } {
+    let offer = Offer.parse(sdp) catch { _ => { return .None } }
+    let .Some(i) = n.peers.find_index { p => p.state == .Free } else { return .None }
+    let key: Option<redback.crypto.Key> = if n.strict { offer.owner() } else { .None }
+    if n.strict && key.is_none() { return .None }
+
+    let secret: [u8; 24] = [0; 24]
+    redback.crypto.random(mut secret)
+    // The name starts with the number of the peer, so a check leads straight to it.
+    let name = ""
+    for shift in [12u64, 8, 4, 0] { name.push_byte(std.enc.hex_digit_lower(i >> shift & 15)) }
+    name.push(std.enc.hex_str(secret[..2]))
+    let password = std.enc.hex_str(secret[2..14])
+    let tag = std.bytes.load_u32_le(secret, 14)
+    let first = std.bytes.load_u32_le(secret, 18)
+
+    let addresses: Vec<std.sys.Ipv4Addr> = []
+    if reached is .Some(a) { addresses.push(a) }
+    for a in n.addresses { if !addresses.contains(a) && addresses.len() < MAX_ADDRESSES { addresses.push(a) } }
+    let answer = Answer { mid: offer.mid.clone(), name: name.clone(), password: password.clone(), port: n.port, session: tag >> 1, addresses: move addresses }
+    n.peers[i] = Peer {
+        state: .Waiting, assoc: Assoc.new(tag, first), name: move name, password: move password, fingerprint: offer.fingerprint,
+        key: move key, heard: n.now, since: n.now,
+    }
+    .Some(answer.write(n.identity.assertion(n.dtls.fingerprint, time), n.dtls.fingerprint))
+}
+
+// Receiving.
+
+/// Handles one datagram. Returns whether there was one.
+pub fn Peers.receive(mut n: Peers) -> bool needs { redback.crypto.OpenSsl, std.sys.Net } {
+    n.incoming.clear()
+    let from = std.sys.Net.recv_from(n.socket, mut n.incoming, DATAGRAM) catch {
+        // Everything else concerns a single datagram, such as one that is too large.
+        std.sys.IoError { kind, .. } => { return kind != .WouldBlock },
+    }
+    if from.len < 13 { return true }
+    let packet = std.mem.take(mut n.incoming)
+    match packet.view_of()[0] {
+        0 | 1 | 2 | 3 => check(mut n, packet, from.addr),
+        b if b >= 20 && b < 64 => if n.by_address.lookup(from.addr) is .Some(i) { dtls_input(mut n, i, packet) },
+        _ => {},
+    }
+    n.incoming = packet
+    true
+}
+
+/// Answers an ICE connectivity check.
+priv fn check(mut n: Peers, packet: [u8], from: std.sys.SocketAddr) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    let .Some(c) = Check.parse(packet) else { return }
+    let i: u64 = 0
+    for k in 0..4u64 { i = i << 4 | (std.enc.hex_nibble(c.name[k]) ?? 0).to_u64() }
+    if i >= n.peers.len() || n.peers[i].state == .Free || std.bytes.cmp(c.name[..8], n.peers[i].name) != .Equal { return }
+    if !c.proves(packet, n.peers[i].password) { return }
+    let std.sys.IpAddr.V4(ip) = from.ip() else { return }
+
+    n.peers[i].heard = n.now
+    send(n, from, response(packet, ip.bits(), from.port(), n.peers[i].password))
+    if !c.nominated { return }
+    if n.peers[i].address != .Some(from) {
+        unlink(mut n, i)
+        n.peers[i].address = .Some(from)
+        n.by_address.insert(from, i)
+    }
+    if n.peers[i].state == .Waiting {
+        n.peers[i].state = .Running
+        let session = n.dtls.start(DTLS_MTU)
+        let _ = session.handshake()
+        n.peers[i].dtls = .Some(move session)
+        drain(mut n, i)
+    }
+}
+
+priv fn unlink(mut n: Peers, i: u64) {
+    if n.peers[i].address is .Some(a) && n.by_address.lookup(a) == .Some(i) { let _ = n.by_address.remove(a) }
+    n.peers[i].address = .None
+}
+
+priv fn dtls_input(mut n: Peers, i: u64, packet: [u8]) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    if n.peers[i].assoc.dead { return }
+    let .Some(session) = std.mem.replace(mut n.peers[i].dtls, .None) else { return }
+    n.peers[i].heard = n.now
+    session.feed(packet)
+    let greeting = !session.open
+    // Asking whether there is a second record costs almost as much as reading one.
+    let single = !greeting && 13 + std.bytes.load_u16_be(packet, 11).to_u64() == packet.len()
+    if greeting && (!session.handshake() || (session.open && !session.peer_is(n.peers[i].fingerprint))) { n.peers[i].assoc.dead = true }
+    while session.open && !n.peers[i].assoc.dead {
+        match session.read(mut n.record) {
+            .Nothing => break,
+            .Closed => { n.peers[i].assoc.dead = true },
+            .Record(len) => n.peers[i].assoc.input(mut n.pool, n.record[..len], n.now),
+        }
+        if single { break }
+    }
+    n.peers[i].dtls = .Some(move session)
+    if greeting { drain(mut n, i) }
+    if !n.peers[i].touched {
+        n.peers[i].touched = true
+        n.touched.push(i)
+    }
+}
+
+// Sending.
+
+/// Sends one datagram. When the socket is full it is lost, like any other packet that the network
+/// drops: SCTP repeats it.
+priv fn send(n: Peers, to: std.sys.SocketAddr, data: [u8]) needs { std.sys.Net } { let _ = std.sys.Net.send_to(n.socket, to, data) ?? 0 }
+
+/// Sends the records that the DTLS session of a peer has produced.
+priv fn drain(mut n: Peers, i: u64) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    let .Some(to) = n.peers[i].address else { return }
+    while n.peers[i].dtls is .Some(session) {
+        let len = session.output(mut n.record)
+        if len == 0 { return }
+        send(n, to, n.record[..len])
+    }
+}
+
+/// Sends whatever the association of a peer has ready.
+pub fn Peers.pump(mut n: Peers, i: u64) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    n.peers[i].touched = false
+    if n.peers[i].assoc.dead { return }
+    while n.peers[i].dtls is .Some(session) && session.open && n.peers[i].assoc.transmit(n.pool, mut n.packet, n.now) {
+        session.write(n.packet)
+        drain(mut n, i)
+    }
+}
+
+/// Queues a message for a peer. The caller keeps the message.
+pub fn Peers.send(mut n: Peers, i: u64, h: Handle) { n.peers[i].assoc.send(mut n.pool, h) }
+
+// Timers and closing.
+
+/// Runs the timers of a peer. Call it once per tick.
+pub fn Peers.tend(mut n: Peers, i: u64) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    let waited = n.now - n.peers[i].since
+    match n.peers[i].state {
+        .Free => return,
+        .Waiting => {
+            if waited > PATIENCE { n.close(i) }
+            return
+        },
+        .Leaving { until } => if n.peers[i].assoc.backlog == 0 || n.peers[i].assoc.dead || n.now >= until {
+            n.close(i)
+            return
+        },
+        .Running => {},
+    }
+    if n.now - n.peers[i].heard > SILENCE || (!n.peers[i].assoc.ready && waited > PATIENCE) { n.peers[i].assoc.dead = true }
+    if n.peers[i].assoc.dead { return }
+    if n.peers[i].dtls is .Some(session) && !session.open {
+        session.timeout()
+        drain(mut n, i)
+        return
+    }
+    n.peers[i].assoc.check_timer(n.now)
+    n.pump(i)
+}
+
+/// Hangs up as soon as the peer has received everything, but does not wait long for that.
+pub fn Peers.leave(mut n: Peers, i: u64) { n.peers[i].state = .Leaving { until: n.now + FAREWELL } }
+
+/// Ends the connection now and frees the peer.
+pub fn Peers.close(mut n: Peers, i: u64) needs { redback.crypto.OpenSsl, std.sys.Net } {
+    if n.peers[i].state == .Free { return }
+    if n.peers[i].dtls is .Some(session) && session.open {
+        n.peers[i].assoc.abort(mut n.packet)
+        session.write(n.packet)
+        session.shutdown()
+        drain(mut n, i)
+    }
+    unlink(mut n, i)
+    if std.mem.replace(mut n.peers[i].dtls, .None) is .Some(session) { session.free() }
+    if std.mem.replace(mut n.peers[i].key, .None) is .Some(key) { key.free() }
+    n.peers[i].assoc.release(mut n.pool)
+    n.peers[i] = Peer { assoc: Assoc.new(0, 0) }
+}

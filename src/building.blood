@@ -1,0 +1,382 @@
+/// What players do to blocks: breaking, placing and using them.
+namespace redback
+
+/// Whether a block has what it is attached to, if it needs that. Plants such as sugar cane also stand
+/// on themselves.
+pub fn Game.supported(mut g: Game, block: u16, x: i32, y: i32, z: i32) -> bool {
+    if is_fire(block) { return g.world.blocks.of(g.world.peek(x, y - 1, z)).solid || g.tinder_beside(x, y, z) > 0 }
+    let .Some(side) = g.world.blocks.of(block).support_side else { return true }
+    let (bx, by, bz) = beside(x, y, z, side)
+    let base = g.world.peek(bx, by, bz)
+    match g.world.life.of(block).growth {
+        .Crop | .Stem => { return g.world.life.of(base).growth == .Farmland },
+        .Wart => { return base == BLOCK_SOUL_SAND },
+        _ => {},
+    }
+    if g.world.blocks.of(base).solid { return true }
+    let item = g.items.for_block(block)
+    item != 0 && g.items.for_block(base) == item && g.world.blocks.of(block).mate_side.is_none()
+}
+
+/// How easily fire comes to a place because of what is next to it.
+pub fn Game.tinder_beside(mut g: Game, x: i32, y: i32, z: i32) -> i32 {
+    let most: i32 = 0
+    for s in SIDES { most = std.num.max(most, g.world.life.of(g.world.peek(x + s.0, y + s.1, z + s.2)).tinder.to_i32()) }
+    most
+}
+
+/// Removes the other half of a door, bed or tall plant.
+priv fn Game.remove_mate(mut g: Game, b: Block, x: i32, y: i32, z: i32) {
+    let .Some(side) = b.mate_side else { return }
+    let (mx, my, mz) = beside(x, y, z, side)
+    if g.world.peek(mx, my, mz) == b.mate { g.change_block(mx, my, mz, AIR) }
+}
+
+/// Breaks a block in an explosion.
+pub fn Game.blow(mut g: Game, x: i32, y: i32, z: i32, drops: bool) {
+    let b = g.world.kind(x, y, z)
+    let block = g.world.peek(x, y, z)
+    if b.on_use.holds_items() { g.empty_container(x, y, z, b.on_use) }
+    g.remove_mate(b, x, y, z)
+    g.change_block(x, y, z, AIR)
+    g.part_piston(x, y, z, block)
+    if drops && g.world.level.rules.on(RULE_TILE_DROPS) { let _ = g.drop_from(b, x, y, z, 0) }
+}
+
+/// Whether a tool gets something out of a block.
+priv fn Game.harvests(g: Game, b: Block, tool: u16) -> bool {
+    b.needed_tool == 0 || (tool != 0 && g.items.of(tool).tool == b.needed_tool && g.items.of(tool).tool_level >= b.needed_level)
+}
+
+/// The ticks it takes a player to break a block, unless that is impossible.
+priv fn Game.mining_ticks(g: Game, i: u64, b: Block) -> Option<i32> {
+    if b.hardness < 0.0 { return .None }
+    let held = g.players[i].items.held_stack()
+    let tool = held.item
+    let speed: f32 = 1.0
+    if tool != 0 && g.items.of(tool).tool != 0 && g.items.of(tool).tool == b.effective_tool {
+        let quick = held.charm(EFFICIENCY)
+        speed = std.num.max(g.items.of(tool).mining_speed, 1.0) + if quick > 0 { (quick * quick + 1).to_f32() } else { 0.0 }
+    }
+    speed *= 1.0 + g.players[i].under(HASTE).to_f32() * 0.2
+    for _ in 0..std.num.min(g.players[i].under(FATIGUE), 4) { speed *= 0.3 }
+    .Some((b.hardness * if g.harvests(b, tool) { 30.0 } else { 100.0 } / speed).ceil().to_i32())
+}
+
+/// Drops what a block leaves behind, more of some things with `fortune`. Returns whether there can be
+/// anything.
+pub fn Game.drop_from(mut g: Game, b: Block, x: i32, y: i32, z: i32, fortune: i32) -> bool {
+    let any = false
+    for d in b.drops {
+        if d.item == 0 { continue }
+        any = true
+        if g.random.below(255) >= d.chance.to_i32() { continue }
+        let count = g.random.between(d.min.to_i32(), d.max.to_i32())
+        if fortune > 0 {
+            match g.items.of(d.item).plenty {
+                0 => {},
+                1 => { count *= std.num.max(g.random.below(fortune + 2), 1) },
+                2 => { count += g.random.below(fortune + 1) },
+                most => { count = std.num.min(count + g.random.below(fortune + 1), most.to_i32()) },
+            }
+        }
+        g.drop_at(g.items.stack(d.item, count.to_u32(), 0), x, y, z)
+    }
+    any
+}
+
+/// Drops what is in a container and forgets it.
+priv fn Game.empty_container(mut g: Game, x: i32, y: i32, z: i32, kind: Use) {
+    for i in 0..g.players.len() {
+        if g.players[i].looks_into(x, y, z) { g.close_window(i, true) }
+    }
+    let c = g.container(x, y, z, kind)
+    for s in g.containers.destroy(mut g.world, c) { g.drop_at(s, x, y, z) }
+}
+
+/// Whether a block can be had as it is with silk touch.
+priv fn Game.stays_whole(g: Game, b: Block, item: u16) -> bool {
+    if item == 0 || b.hardness < 0.0 || b.entity != 0 || b.on_use != .Nothing || b.mate_side.is_some() { return false }
+    match g.items.of(item).name { "budding_amethyst" | "farmland" | "grass_path" => false, _ => true }
+}
+
+/// Removes a block with everything that belongs to it. `by` is the player who does it, and who sees
+/// the effects already.
+pub fn Game.destroy(mut g: Game, x: i32, y: i32, z: i32, by: Option<u64>, tool: Stack, drops: bool) {
+    let block = g.world.block(x, y, z)
+    let b = g.world.blocks.of(block)
+    if b.on_use.holds_items() { g.empty_container(x, y, z, b.on_use) }
+    // Plants and ice that hold water leave it behind.
+    let item = g.items.for_block(block)
+    let wet = (item != 0 && item == g.items.for_block(BLOCK_SEAGRASS)) || sunken(block) || g.world.wet(x, y, z)
+    let below = g.world.blocks.of(g.world.peek(x, y - 1, z))
+    let whole = drops && tool.magic != 0 && tool.charm(SILK_TOUCH) > 0 && g.stays_whole(b, item)
+    let melts = !whole && block == BLOCK_ICE && ((drops && below.solid) || below.water)
+    let e = Buf.new()
+    e.break_effect(x, y, z, block)
+    g.show_at(x, y, z, by, e)
+    g.change_block(x, y, z, if (wet || melts) && realm.of(y) != realm.NETHER { BLOCK_WATER } else { AIR })
+    g.remove_mate(b, x, y, z)
+    g.part_piston(x, y, z, block)
+    if !drops || !g.world.level.rules.on(RULE_TILE_DROPS) || !g.harvests(b, tool.item) { return }
+    if whole {
+        g.drop_at(g.items.stack(item, 1, 0), x, y, z)
+        return
+    }
+    let fortune = tool.charm(FORTUNE)
+    // Only one half of a door or bed knows what it drops.
+    if !g.drop_from(b, x, y, z, fortune) && b.mate_side.is_some() { let _ = g.drop_from(g.world.blocks.of(b.mate), x, y, z, 0) }
+}
+
+/// Clients show their own changes at once, so a refused change has to be taken back.
+pub fn Game.restore(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    if realm.inside(y) { g.players[i].out.update_block(x, y, z, g.world.peek(x, y, z)) }
+}
+
+/// A survival player starts to break a block.
+pub fn Game.start_mining(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    g.players[i].mine_x = x
+    g.players[i].mine_y = y
+    g.players[i].mine_z = z
+    g.players[i].mining_since = g.ticks
+    let block = g.world.blocks.of(g.world.peek(x, y, z))
+    if g.mining_ticks(i, block) is .Some(ticks) && ticks > 0 { g.show_cracks(x, y, z, ticks) }
+}
+
+pub fn Game.stop_mining(mut g: Game, i: u64) {
+    if g.players[i].mining_since == 0 { return }
+    g.players[i].mining_since = 0
+    g.show_cracks(g.players[i].mine_x, g.players[i].mine_y, g.players[i].mine_z, 0)
+}
+
+priv fn Game.show_cracks(mut g: Game, x: i32, y: i32, z: i32, ticks: i32) {
+    let b = Buf.new()
+    b.crack(x, y, z, ticks)
+    g.show_at(x, y, z, .None, b)
+}
+
+/// Breaks a block for a player, if that is possible.
+pub fn Game.mine(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    let block = g.world.peek(x, y, z)
+    let b = g.world.blocks.of(block)
+    let mode = g.players[i].mode
+    let held = g.players[i].items.held_stack()
+    let tool = held.item
+    let ticks = g.mining_ticks(i, b)
+    let ok = (mode == .Creative || (mode == .Survival && ticks.is_some())) && block != AIR && !b.liquid()
+    if ok && mode == .Survival && ticks is .Some(needed) && needed > 1 {
+        // The time the server saw may be shorter than that of the client, but not by much.
+        let p = g.players[i]
+        let same = p.mining_since != 0 && p.mine_x == x && p.mine_y == y && p.mine_z == z
+        ok = same && (g.ticks - p.mining_since).to_i32() + 8 >= needed * 7 / 10
+    }
+    g.stop_mining(i)
+    if !ok {
+        g.restore(i, x, y, z)
+        return
+    }
+    g.destroy(x, y, z, .Some(i), held, mode == .Survival)
+    if mode != .Survival { return }
+    let n = g.world.life.of(block)
+    if n.most_points > 0 && held.charm(SILK_TOUCH) == 0 && g.harvests(b, tool) { g.reward(g.random.between(n.least_points.to_i32(), n.most_points.to_i32()), x.to_f32() + 0.5, y.to_f32() + 0.25, z.to_f32() + 0.5) }
+    g.players[i].tire(0.005)
+    if b.hardness > 0.0 && tool != 0 { g.wear(i, if g.items.of(tool).tool == SWORD { 2 } else { 1 }) }
+}
+
+/// Wears the held tool of a player who is not in creative mode.
+pub fn Game.wear(mut g: Game, i: u64, amount: u32) {
+    if g.players[i].mode != .Survival { return }
+    let held = g.players[i].items.held
+    let firm = g.players[i].items.held_stack().charm(UNBREAKING)
+    if firm > 0 && !g.random.one_in(firm + 1) { return }
+    if !g.players[i].items.wear(held, amount, mut g.players[i].out, g.items) { return }
+    g.sound("break", g.players[i].x, g.players[i].y, g.players[i].z, .None, .None)
+    g.show_held(i)
+}
+
+/// Uses up one of the held items, unless the player is in creative mode. `leftover` takes its place.
+pub fn Game.spend(mut g: Game, i: u64, leftover: u16) {
+    if g.players[i].mode != .Survival { return }
+    let before = g.players[i].items.held_stack().item
+    g.players[i].items.consume_held(leftover, mut g.players[i].out, g.items)
+    if g.players[i].items.held_stack().item != before { g.show_held(i) }
+}
+
+/// Whether somebody stands where a solid block would be.
+priv fn Game.occupied(g: Game, x: i32, y: i32, z: i32) -> bool {
+    for p in g.players {
+        if p.stage != .Playing || p.mode == .Spectator || p.dead { continue }
+        let near = (p.x - x.to_f32() - 0.5).abs() < 0.75 && (p.z - z.to_f32() - 0.5).abs() < 0.75
+        if near && p.feet() < y.to_f32() + 0.875 && p.feet() + 1.75 > y.to_f32() { return true }
+    }
+    false
+}
+
+/// Uses a block that reacts to that. Returns whether it did.
+priv fn Game.activate(mut g: Game, i: u64, x: i32, y: i32, z: i32) -> bool {
+    let b = g.world.kind(x, y, z)
+    match b.on_use {
+        .Nothing => false,
+        .Door => {
+            g.swing_open(x, y, z, g.gadgets.of(g.world.peek(x, y, z)))
+            true
+        },
+        .Lever | .Button => {
+            g.press(x, y, z)
+            true
+        },
+        .Dial => {
+            g.turn_dial(x, y, z)
+            true
+        },
+        .Detector => {
+            let d = g.gadgets.of(g.world.peek(x, y, z))
+            let other = g.items.of(g.items.find("daylight_detector")).block.to_u16()
+            g.change_block(x, y, z, if d.flags == 0 { g.gadgets.inverted } else { other })
+            true
+        },
+        .Note => {
+            g.tune(x, y, z)
+            true
+        },
+        .Bed => {
+            if g.players[i].bed.is_none() { g.lie_down(i, x, y, z) }
+            true
+        },
+        .Sign => {
+            if g.players[i].mode == .Adventure { return false }
+            g.open_sign(i, x, y, z)
+            true
+        },
+        .Cake => g.eat_cake(i, x, y, z),
+        kind => {
+            g.open_window(i, x, y, z, kind)
+            true
+        },
+    }
+}
+
+/// Eats a piece of a cake.
+priv fn Game.eat_cake(mut g: Game, i: u64, x: i32, y: i32, z: i32) -> bool {
+    if g.players[i].mode == .Survival && g.players[i].food >= FULL_FOOD { return false }
+    let d = g.gadgets.of(g.world.peek(x, y, z))
+    g.players[i].food = std.num.min(g.players[i].food + 2, FULL_FOOD)
+    g.players[i].saturation = std.num.min(g.players[i].saturation + 0.4, g.players[i].food.to_f32())
+    g.players[i].stats_changed = true
+    if d.level >= 6 { g.change_block(x, y, z, AIR) } else { g.change_block(x, y, z, d.links[0]) }
+    true
+}
+/// Sets the delay of a repeater or the mode of a comparator.
+priv fn Game.turn_dial(mut g: Game, x: i32, y: i32, z: i32) {
+    let d = g.gadgets.of(g.world.peek(x, y, z))
+    g.flip(x, y, z, d.links[2])
+    if d.kind == .Comparator { g.sound_at("block.click", x, y, z) }
+}
+
+/// Fills a bucket. Returns whether anything happened.
+priv fn Game.fill_bucket(mut g: Game, i: u64, x: i32, y: i32, z: i32) -> bool {
+    let there = g.world.kind(x, y, z)
+    if !there.liquid() || there.depth != 0 { return false }
+    g.change_block(x, y, z, AIR)
+    g.spend(i, g.items.special(if there.water { .WaterBucket } else { .LavaBucket }))
+    true
+}
+
+/// Empties a bucket onto a side of a block.
+priv fn Game.empty_bucket(mut g: Game, i: u64, x: i32, y: i32, z: i32, face: u8, water: bool) -> bool {
+    let inside = g.world.kind(x, y, z).replaceable && g.world.block(x, y, z) != AIR
+    let (tx, ty, tz) = if inside { (x, y, z) } else { beside(x, y, z, face) }
+    if !realm.inside(ty) || !g.world.kind(tx, ty, tz).replaceable { return false }
+    if water && realm.of(ty) == realm.NETHER {
+        // It is too hot for water there.
+        g.sound_at("fizz", tx, ty, tz)
+        g.restore(i, tx, ty, tz)
+    } else { g.change_block(tx, ty, tz, if water { BLOCK_WATER } else { BLOCK_LAVA }) }
+    g.spend(i, g.items.special(.Bucket))
+    true
+}
+
+/// Lights a portal, TNT or a fire with flint and steel, or with a fire charge.
+priv fn Game.ignite(mut g: Game, i: u64, x: i32, y: i32, z: i32, face: u8, flint: bool) -> bool {
+    let (tx, ty, tz) = beside(x, y, z, face)
+    if !realm.inside(ty) || g.world.block(tx, ty, tz) != AIR { return false }
+    let below = g.world.peek(tx, ty - 1, tz)
+    if g.world.nature(x, y, z).growth == .Tnt {
+        g.change_block(x, y, z, AIR)
+        g.prime(x, y, z, 80)
+    } else if !g.light_portal(tx, ty, tz) {
+        if !g.world.blocks.of(below).solid && g.tinder_beside(tx, ty, tz) == 0 { return false }
+        g.change_block(tx, ty, tz, if below == BLOCK_SOUL_SAND || below == BLOCK_SOUL_SOIL { BLOCK_SOUL_FIRE } else { BLOCK_FIRE })
+        g.kindle(tx, ty, tz)
+    }
+    g.sound_at("ignite", tx, ty, tz)
+    if flint { g.wear(i, 1) } else { g.spend(i, 0) }
+    true
+}
+
+/// Puts out the fire on a side of a block that a player hits. Returns whether there was one.
+pub fn Game.put_out(mut g: Game, i: u64, x: i32, y: i32, z: i32, face: i32) -> bool {
+    let mode = g.players[i].mode
+    if face < 0 || face > 5 || (mode != .Survival && mode != .Creative) { return false }
+    let (fx, fy, fz) = beside(x, y, z, face.to_u8())
+    if !realm.inside(fy) || !is_fire(g.world.peek(fx, fy, fz)) { return false }
+    g.change_block(fx, fy, fz, AIR)
+    g.sound_at("extinguish.fire", fx, fy, fz)
+    true
+}
+
+/// Places the held block. Returns whether that was possible.
+pub fn Game.place(mut g: Game, i: u64, x: i32, y: i32, z: i32, face: u8, high: bool) -> bool {
+    let item = g.players[i].items.held_stack().item
+    let clicked = g.world.block(x, y, z)
+    if item == 0 || clicked == AIR { return false }
+    let whole = g.items.complete_slab(item, clicked, face)
+    let here = whole.is_some() || (g.world.blocks.of(clicked).replaceable && g.items.for_block(clicked) != item)
+    let (tx, ty, tz) = if here { (x, y, z) } else { beside(x, y, z, face) }
+    let block = whole ?? 0
+    if whole.is_none() {
+        if !realm.inside(ty) || !g.world.kind(tx, ty, tz).replaceable { return false }
+        let .Some(turned) = g.items.place(item, face, g.players[i].yaw, high) else { return false }
+        if !g.supported(turned, tx, ty, tz) { return false }
+        block = g.gadgets.turn(turned, face, g.players[i].pitch, g.players[i].yaw)
+        if block != turned && !g.supported(block, tx, ty, tz) { return false }
+    }
+    let b = g.world.blocks.of(block)
+    if b.solid && g.occupied(tx, ty, tz) { return false }
+    if b.mate_side is .Some(side) {
+        let (ox, oy, oz) = beside(tx, ty, tz, side)
+        if !realm.inside(oy) || !g.world.blocks.of(g.world.peek(ox, oy, oz)).replaceable { return false }
+        g.change_block(ox, oy, oz, b.mate)
+    }
+    g.change_block(tx, ty, tz, block)
+    if is_rail(g.gadgets.kind(block)) { g.lay_rail(tx, ty, tz) }
+    if b.on_use == .Chest { g.pair_chest(tx, ty, tz, block) }
+    if b.on_use == .Sign { g.open_sign(i, tx, ty, tz) }
+    g.sound("place", tx.to_f32() + 0.5, ty.to_f32() + 0.5, tz.to_f32() + 0.5, .Some(block), .Some(i))
+    g.spend(i, 0)
+    true
+}
+
+/// A player uses the held item on a block.
+pub fn Game.use_on(mut g: Game, i: u64, x: i32, y: i32, z: i32, face: u8, high: bool) {
+    let item = g.players[i].items.held_stack().item
+    let sneaking = g.players[i].flags & SNEAKING != 0
+    let mode = g.players[i].mode
+    if !(sneaking && item != 0) && mode != .Spectator && g.activate(i, x, y, z) { return }
+    if mode == .Survival || mode == .Creative {
+        let done = match if item == 0 { Special.None } else { g.items.of(item).special } {
+            .None => g.place(i, x, y, z, face, high),
+            .Bucket => g.fill_bucket(i, x, y, z),
+            .WaterBucket => g.empty_bucket(i, x, y, z, face, true),
+            .LavaBucket => g.empty_bucket(i, x, y, z, face, false),
+            .Flint => g.ignite(i, x, y, z, face, true),
+            .FireCharge => g.ignite(i, x, y, z, face, false),
+            _ => false,
+        }
+        if done { return }
+    }
+    let (bx, by, bz) = beside(x, y, z, face)
+    g.restore(i, x, y, z)
+    g.restore(i, bx, by, bz)
+    g.players[i].send_held(g.items)
+}

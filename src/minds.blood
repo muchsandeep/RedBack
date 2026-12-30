@@ -1,0 +1,687 @@
+/// What creatures do by themselves: they stroll, hunt, flee, breed, burn and blow up.
+///
+/// Every creature moves in each tick, but it thinks only now and then, and only a few may look for a
+/// way in the same tick. Those far from all players stand still. So hundreds of them cost little.
+namespace redback
+
+/// Searches for ways in one tick.
+priv const SEARCHES: i32 = 10
+/// Ticks between two thoughts.
+priv const THINKING: u64 = 5
+/// Squares of distances to the nearest player: where creatures stand still, where those that do not
+/// stay may vanish, and where they do.
+priv const ASLEEP: f32 = 5184.0
+priv const MAY_VANISH: f32 = 1024.0
+priv const VANISHES: f32 = 16384.0
+/// Ticks of the fuse of a creeper.
+priv const CREEPER_FUSE: i32 = 30
+/// The number of the event when a creature likes something, and when a sheep eats.
+priv const GRAZES: u8 = 10
+
+pub fn Game.move_mobs(mut g: Game) {
+    let searches = SEARCHES
+    let m: u64 = 0
+    while m < g.mobs.len() {
+        if !g.still_there(m) { continue }
+        if g.mobs[m].near < ASLEEP {
+            if g.mobs[m].health > 0.0 {
+                if g.mobs[m].turn(g.ticks, THINKING) { g.think(m) }
+                g.suffer(m)
+                if g.act(m, mut searches) { continue }
+            }
+            g.travel(m)
+            g.show_mood(m)
+        }
+        m += 1
+    }
+}
+
+/// Whether it is the turn of a creature for something that happens every so many ticks.
+priv fn Mob.turn(c: Mob, now: u64, every: u64) -> bool { (now + c.id.to_u64()) % every == 0 }
+priv fn Mob.rest(mut c: Mob) {
+    c.doing = .Resting
+    c.path.clear()
+}
+
+/// Finds the nearest player, and removes bodies and what nobody needs. Returns false when the
+/// creature is gone, so that another one has its index.
+priv fn Game.still_there(mut g: Game, m: u64) -> bool {
+    if g.mobs[m].health <= 0.0 {
+        g.mobs[m].fuse -= 1
+        if g.mobs[m].fuse > 0 { return true }
+        g.split_slime(m)
+        g.remove_mob(m)
+        return false
+    }
+    if g.mobs[m].nearest.is_some() && !g.mobs[m].turn(g.ticks, 10) { return true }
+    let best: Option<u64> = .None
+    let least: f32 = 1000000000.0
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing { continue }
+        let d = g.mobs[m].far_from(g.players[i].x, g.players[i].y, g.players[i].z)
+        if d >= least { continue }
+        least = d
+        best = .Some(i)
+    }
+    g.mobs[m].nearest = best
+    g.mobs[m].near = least
+    let unwanted = !g.mobs[m].stays && (least > VANISHES || (least > MAY_VANISH && g.ticks - g.mobs[m].since > 600 && g.random.one_in(80)))
+    if !unwanted && !realm.lost(block_of(g.mobs[m].y)) { return true }
+    g.remove_mob(m)
+    false
+}
+
+// The body.
+
+/// What the place a creature is at does to it.
+priv fn Game.suffer(mut g: Game, m: u64) {
+    let (x, y, z) = (block_of(g.mobs[m].x), block_of(g.mobs[m].y + 0.125), block_of(g.mobs[m].z))
+    let feet = g.world.peek(x, y, z)
+    let head = g.world.peek(x, block_of(g.mobs[m].y + g.mobs[m].height() * 0.875), z)
+    let deep = g.world.blocks.of(head).water
+    let wet = deep || g.world.blocks.of(feet).water
+    let slow = g.mobs[m].turn(g.ticks, 10)
+    g.mobs[m].wet = g.world.blocks.of(feet).liquid()
+    if !g.kind_of(m).fireproof {
+        if g.world.blocks.of(feet).lava {
+            g.mobs[m].burning = 300
+            if slow { let _ = g.hurt_mob(m, 4.0, .None, 0) }
+        } else if is_fire(feet) {
+            g.mobs[m].burning = 160
+            if slow { let _ = g.hurt_mob(m, 1.0, .None, 0) }
+        }
+    }
+    if slow { g.feel_place(m, x, y, z, wet, deep) }
+    if g.gadgets.kind(feet) == .Plate { g.tread(x, y, z) }
+    if g.mobs[m].poison > 0 {
+        g.mobs[m].poison -= 1
+        if g.mobs[m].poison % 25 == 0 && g.mobs[m].health > 1.0 { let _ = g.hurt_mob(m, 1.0, .None, 0) }
+    }
+    if g.mobs[m].burning > 0 {
+        g.mobs[m].burning -= 1
+        if g.mobs[m].burning % 20 == 19 { let _ = g.hurt_mob(m, 1.0, .None, 0) }
+    }
+    // Growing up, and love.
+    if g.mobs[m].age < 0 {
+        g.mobs[m].age += 1
+        if g.mobs[m].age == 0 { g.dress(m) }
+    } else if g.mobs[m].age > 0 { g.mobs[m].age -= 1 }
+    if g.mobs[m].love > 0 { g.mobs[m].love -= 1 }
+    if !g.kind_of(m).lays_eggs || g.mobs[m].young() { return }
+    g.mobs[m].egg_in -= 1
+    if g.mobs[m].egg_in > 0 { return }
+    g.mobs[m].egg_in = g.random.between(6000, 12000)
+    g.cast(g.items.stack(g.items.special(.Egg), 1, 0), g.mobs[m].x, g.mobs[m].y + 0.25, g.mobs[m].z, 0.0, 0.125, 0.0, 10)
+    g.cry(m, "plop")
+}
+
+/// Sun, water, thorns and the lack of air.
+priv fn Game.feel_place(mut g: Game, m: u64, x: i32, y: i32, z: i32, wet: bool, deep: bool) {
+    let rain = !wet && g.wet_by_rain(g.mobs[m].x, g.mobs[m].y + g.mobs[m].height(), g.mobs[m].z)
+    if g.kind_of(m).burns && !g.mobs[m].young() && !wet && !rain && g.in_daylight(x, y + 1, z) { g.mobs[m].burning = 160 }
+    if wet || rain {
+        g.mobs[m].burning = 0
+        if g.kind_of(m).hates_water {
+            let _ = g.hurt_mob(m, 1.0, .None, 0)
+            if g.kind_of(m).teleports && g.mobs[m].health > 0.0 { let _ = g.blink(m) }
+        }
+    }
+    if g.world.life.of(g.world.peek(x, y, z)).growth == .Cactus { let _ = g.hurt_mob(m, 1.0, .None, 0) }
+    let drowns = deep && !g.kind_of(m).swims && g.kind_of(m).category != .Monster
+    if !drowns && (g.mobs[m].mind != .Swimmer || wet) {
+        g.mobs[m].air = FULL_AIR
+        return
+    }
+    g.mobs[m].air -= 10
+    if g.mobs[m].air > -20 { return }
+    g.mobs[m].air = 0
+    let _ = g.hurt_mob(m, 2.0, .None, 0)
+}
+priv fn Game.in_daylight(mut g: Game, x: i32, y: i32, z: i32) -> bool { g.world.dusk() < 4 && g.world.under_sky(x, y, z) }
+
+// Decisions.
+
+priv fn Player.prey(p: Player) -> bool { p.stage == .Playing && !p.dead && p.mortal() }
+
+priv fn Game.mob_sees(mut g: Game, m: u64, i: u64) -> bool {
+    g.open_between((g.mobs[m].x, g.mobs[m].y + g.mobs[m].height() * 0.875, g.mobs[m].z), (g.players[i].x, g.players[i].y, g.players[i].z))
+}
+
+/// Whether a player wears gold, which piglins respect.
+priv fn Game.wears_gold(g: Game, i: u64) -> bool {
+    for s in g.players[i].items.armour() { if s.item != 0 && g.items.of(s.item).golden { return true } }
+    false
+}
+
+/// Whether a creature attacks without having been hurt.
+priv fn Game.hostile(mut g: Game, m: u64) -> bool {
+    if g.kind_of(m).category != .Monster { return false }
+    match g.mobs[m].mind {
+        .Passive | .Neutral | .Bat | .Guard => { return false },
+        .Hopper => if g.mobs[m].size == 1 && !g.kind_of(m).fireproof { return false },
+        _ => {},
+    }
+    // Spiders are peaceful in the light.
+    !g.kind_of(m).climbs || !g.in_daylight(block_of(g.mobs[m].x), block_of(g.mobs[m].y) + 1, block_of(g.mobs[m].z))
+}
+
+/// The square of the distance from which a creature notices players, and from which it loses them.
+priv fn Mind.notices(k: Mind) -> f32 { match k { .Ghast => 4096.0, .Blaze => 1024.0, _ => 256.0 } }
+priv fn Mind.loses(k: Mind) -> f32 { if k == .Ghast { 4096.0 } else { 1600.0 } }
+
+priv fn Game.think(mut g: Game, m: u64) {
+    if g.random.one_in(80) { g.cry(m, "ambient") }
+    if g.mobs[m].shop.open {
+        g.seek_job(m)
+        if g.trading(m) is .Some(i) {
+            g.mobs[m].look_at(g.players[i].x, g.players[i].z)
+            return g.mobs[m].rest()
+        }
+    }
+    let angry = g.ticks < g.mobs[m].angry_until
+    let mind = g.mobs[m].mind
+    match mind {
+        .Passive => { return g.live_calmly(m, angry) },
+        .Neutral => if !angry { return g.live_calmly(m, false) },
+        .Bat => { return },
+        .Guard => { return g.guard(m, angry) },
+        _ => {},
+    }
+    // Lose a prey that is gone, or look for one.
+    if g.mobs[m].prey is .Some(p) {
+        let far = g.mobs[m].far_from(g.players[p].x, g.players[p].y, g.players[p].z)
+        if !g.players[p].prey() || far > mind.loses() || (!angry && !g.hostile(m)) {
+            g.mobs[m].prey = .None
+            g.mobs[m].rest()
+        }
+    }
+    if g.mobs[m].prey.is_none() && g.hostile(m) { g.look_for_prey(m) }
+    if g.mobs[m].prey.is_some() { g.mobs[m].doing = .Chasing } else { g.stroll(m, if mind == .Hopper { 8 } else { 24 }) }
+}
+
+priv fn Game.look_for_prey(mut g: Game, m: u64) {
+    let greedy = g.kind_of(m).name == "piglin"
+    let least = g.mobs[m].mind.notices()
+    let best: Option<u64> = .None
+    for i in 0..g.players.len() {
+        if !g.players[i].prey() { continue }
+        let d = g.mobs[m].far_from(g.players[i].x, g.players[i].y, g.players[i].z)
+        if d >= least || (greedy && g.wears_gold(i)) { continue }
+        least = d
+        best = .Some(i)
+    }
+    if best is .Some(i) && g.mob_sees(m, i) { g.mobs[m].prey = best }
+}
+
+/// What peaceful creatures think about: danger, food, love and grass.
+priv fn Game.live_calmly(mut g: Game, m: u64, angry: bool) {
+    if g.mobs[m].doing == .Fleeing {
+        if angry {
+            if g.mobs[m].path.len() == 0 || g.random.one_in(10) { g.wander(m, 8) }
+            return
+        }
+        g.mobs[m].rest()
+    }
+    if g.kind_of(m).breeds && ((g.mobs[m].love > 0 && g.mobs[m].age == 0 && g.court(m)) || g.follow_food(m)) { return }
+    if g.mobs[m].doing == .Coming { g.mobs[m].rest() }
+    if g.mobs[m].wool && g.mobs[m].ground && g.random.one_in(if g.mobs[m].young() { 10 } else { 200 }) { g.graze(m) }
+    g.stroll(m, 24)
+}
+
+/// Follows somebody who holds what it likes. Returns whether there is one.
+priv fn Game.follow_food(mut g: Game, m: u64) -> bool {
+    let i = g.mobs[m].nearest ?? { return false }
+    if g.players[i].stage != .Playing || !g.likes(g.mobs[m].kind, g.players[i].items.held_stack().item) { return false }
+    let (x, y, z) = (g.players[i].x, g.players[i].feet(), g.players[i].z)
+    let d = g.mobs[m].far_from(x, y, z)
+    if d >= 100.0 { return false }
+    g.mobs[m].look_at(x, z)
+    if d > 6.25 {
+        g.mobs[m].head_for(x, y, z, g.ticks)
+        g.mobs[m].doing = .Coming
+    } else { g.mobs[m].rest() }
+    true
+}
+
+/// Sheep eat grass and get their wool back.
+priv fn Game.graze(mut g: Game, m: u64) {
+    let (x, y, z) = (block_of(g.mobs[m].x), block_of(g.mobs[m].y + 0.125), block_of(g.mobs[m].z))
+    let griefs = g.world.level.rules.on(RULE_GRIEFING)
+    if g.world.peek(x, y, z) == BLOCK_SHORT_GRASS {
+        if griefs { g.change_block(x, y, z, AIR) }
+    } else if g.world.peek(x, y - 1, z) == BLOCK_GRASS_BLOCK {
+        if griefs { g.change_block(x, y - 1, z, BLOCK_DIRT) }
+    } else { return }
+    g.mob_event(m, GRAZES)
+    if g.mobs[m].young() { g.mobs[m].age = std.num.min(g.mobs[m].age + 1200, -1) }
+    g.mobs[m].sheared = false
+}
+
+/// Goes to another one in love, and has young with it. Returns whether there is one.
+priv fn Game.court(mut g: Game, m: u64) -> bool {
+    let (kind, x, y, z) = (g.mobs[m].kind, g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+    let least: f32 = 64.0
+    let other: Option<u64> = .None
+    for o in 0..g.mobs.len() {
+        if o == m || g.mobs[o].kind != kind || g.mobs[o].love == 0 || g.mobs[o].health <= 0.0 { continue }
+        let d = g.mobs[o].far_from(x, y, z)
+        if d >= least { continue }
+        least = d
+        other = .Some(o)
+    }
+    let o = other ?? { return false }
+    let (ox, oy, oz) = (g.mobs[o].x, g.mobs[o].y, g.mobs[o].z)
+    g.mobs[m].look_at(ox, oz)
+    if least > 4.0 {
+        g.mobs[m].head_for(ox, oy, oz, g.ticks)
+        g.mobs[m].doing = .Coming
+        return true
+    }
+    for parent in [m, o] {
+        g.mobs[parent].love = 0
+        g.mobs[parent].age = 6000
+    }
+    let colour = if g.random.one_in(2) { g.mobs[m].colour } else { g.mobs[o].colour }
+    let n = g.appear(kind, x, y, z)
+    g.mobs[n].age = -CHILDHOOD
+    g.mobs[n].colour = colour
+    g.dress(n)
+    g.cry(n, "born")
+    g.reward(g.random.between(1, 7), x, y, z)
+    true
+}
+
+/// Golems go for monsters nearby, and for players who hurt them.
+priv fn Game.guard(mut g: Game, m: u64, angry: bool) {
+    if g.mobs[m].prey is .Some(p) {
+        if angry && g.players[p].prey() {
+            g.mobs[m].doing = .Chasing
+            return
+        }
+        g.mobs[m].prey = .None
+    }
+    let least: f32 = 256.0
+    let foe: i64 = 0
+    for o in 0..g.mobs.len() {
+        let c = g.mobs[o]
+        if c.health <= 0.0 || c.mind == .Creeper || c.mind == .Neutral || g.kind_of(o).category != .Monster { continue }
+        let d = c.far_from(g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+        if d >= least { continue }
+        least = d
+        foe = c.id
+    }
+    g.mobs[m].foe = foe
+    if foe != 0 {
+        g.mobs[m].doing = .Chasing
+        return
+    }
+    if g.mobs[m].doing == .Chasing { g.mobs[m].rest() }
+    g.stroll(m, 24)
+}
+
+/// Goes somewhere now and then, and looks around otherwise.
+priv fn Game.stroll(mut g: Game, m: u64, rarely: i32) {
+    if g.mobs[m].doing == .Chasing { g.mobs[m].doing = .Resting }
+    if g.mobs[m].path.len() > 0 || g.mobs[m].goal_at > g.ticks { return }
+    g.mobs[m].doing = .Resting
+    if g.random.one_in(rarely) {
+        g.wander(m, 10)
+        g.mobs[m].doing = .Strolling
+    } else if g.random.one_in(12) { g.mobs[m].head = g.mobs[m].yaw + (g.random.unit() * 120.0 - 60.0).to_f32() }
+}
+
+priv fn Game.wander(mut g: Game, m: u64, reach: i32) {
+    let x = block_of(g.mobs[m].x) + g.random.between(-reach, reach)
+    let z = block_of(g.mobs[m].z) + g.random.between(-reach, reach)
+    let y = block_of(g.mobs[m].y) + 2
+    for _ in 0..6 { if g.top_at(x, y - 1, z) == 0 { y -= 1 } }
+    if g.top_at(x, y - 1, z) == 0 || (g.world.blocks.of(g.world.peek(x, y, z)).liquid() && !g.kind_of(m).swims) { return }
+    g.mobs[m].head_for(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5, g.ticks)
+}
+
+/// Decides to go to a place. `act` finds the way when there is time for it.
+priv fn Mob.head_for(mut c: Mob, x: f32, y: f32, z: f32, now: u64) {
+    c.goal_x = x
+    c.goal_y = y
+    c.goal_z = z
+    c.goal_at = now + 200
+}
+priv fn Mob.look_at(mut c: Mob, x: f32, z: f32) { c.head = heading(x - c.x, z - c.z) }
+priv fn heading(dx: f32, dz: f32) -> f32 { (-dx).atan2(dz) * 57.29578 }
+
+// Deeds.
+
+/// Does what a creature has decided. Returns whether it is gone, so that another one has its index.
+priv fn Game.act(mut g: Game, m: u64, mut searches: i32) -> bool {
+    let mind = g.mobs[m].mind
+    match mind {
+        .Bat | .Ghast | .Blaze => {
+            g.fly_about(m, mind)
+            return false
+        },
+        .Swimmer => {
+            g.swim(m)
+            return false
+        },
+        .Hopper => {
+            g.hop(m)
+            return false
+        },
+        _ => {},
+    }
+    if g.mobs[m].doing == .Chasing {
+        let .Some((x, y, z, half)) = g.quarry(m) else { return false }
+        g.mobs[m].look_at(x, z)
+        let d = g.mobs[m].far_from(x, y, z)
+        if g.mobs[m].prey is .Some(i) {
+            if mind == .Creeper { return g.creep(m, i, d, x, y, z) }
+            if (mind == .Archer || mind == .Witch) && d < if mind == .Archer { 225.0 } else { 100.0 } && g.mob_sees(m, i) {
+                g.mobs[m].path.clear()
+                g.mobs[m].goal_at = 0
+                g.take_aim(m, mind, x, y, z)
+                g.seek(m, mut searches)
+                g.walk(m)
+                return false
+            }
+        }
+        g.mobs[m].head_for(x, y, z, g.ticks)
+        if g.mobs[m].reaches(x, y, z, half + 1.0) && g.ticks >= g.mobs[m].ready_at { g.mob_strikes(m, x, z) }
+    }
+    g.seek(m, mut searches)
+    g.walk(m)
+    false
+}
+/// Whether somebody with the feet at a place is close enough to be hit.
+priv fn Mob.reaches(c: Mob, x: f32, y: f32, z: f32, more: f32) -> bool {
+    let reach = c.width() * 0.5 + more
+    square(x - c.x, 0.0, z - c.z) < reach * reach && y - c.y < c.height() && y - c.y > -1.875
+}
+
+/// Where the feet of the one that a creature is after are, and half its width.
+priv fn Game.quarry(mut g: Game, m: u64) -> Option<(f32, f32, f32, f32)> {
+    if g.mobs[m].prey is .Some(i) {
+        // Players leave in the middle of a tick.
+        if g.players[i].stage == .Playing && !g.players[i].dead { return .Some((g.players[i].x, g.players[i].feet(), g.players[i].z, 0.3125)) }
+        g.mobs[m].prey = .None
+        return .None
+    }
+    if g.mob_with(g.mobs[m].foe) is .Some(f) && g.mobs[f].health > 0.0 { return .Some((g.mobs[f].x, g.mobs[f].y, g.mobs[f].z, g.mobs[f].width() * 0.5)) }
+    g.mobs[m].foe = 0
+    g.mobs[m].doing = .Resting
+    .None
+}
+
+/// Finds a way to the goal, if there is time and the old one has aged.
+priv fn Game.seek(mut g: Game, m: u64, mut searches: i32) {
+    let c = g.mobs[m]
+    if c.goal_at <= g.ticks || g.ticks < c.search_at || searches <= 0 || !(c.ground || c.wet) { return }
+    let chasing = c.doing == .Chasing || c.doing == .Coming
+    if c.path.len() > 0 && !chasing { return }
+    searches -= 1
+    let far = c.far_from(c.goal_x, c.goal_y, c.goal_z)
+    let (x, y, z) = (block_of(c.goal_x), block_of(c.goal_y), block_of(c.goal_z))
+    let fireproof = g.kind_of(m).fireproof
+    // Far away, the way does not need to be new all the time.
+    g.mobs[m].search_at = g.ticks + if !chasing { 40 } else if far > 144.0 { 20 } else { 8 }
+    g.mobs[m].step_at = g.ticks
+    let found = g.ways.find(mut g.world, mut g.mobs[m], fireproof, x, y, z)
+    if !found || !chasing { g.mobs[m].goal_at = 0 }
+}
+
+/// Takes the next step of the way.
+priv fn Game.walk(mut g: Game, m: u64) { g.mobs[m].take_step(g.ticks, g.kind_of(m).speed) }
+priv fn Mob.take_step(mut c: Mob, now: u64, speed: f32) {
+    if c.step >= c.path.len() {
+        // The last bit to somebody goes straight.
+        let (dx, dz) = (c.goal_x - c.x, c.goal_z - c.z)
+        let far = square(dx, 0.0, dz)
+        if c.doing == .Chasing && c.goal_at > now && far < 6.25 && far > 0.5 { c.press(dx, dz, speed) }
+        return
+    }
+    let (px, py, pz) = c.path[c.step]
+    let (dx, dz) = (px.to_f32() + 0.5 - c.x, pz.to_f32() + 0.5 - c.z)
+    if square(dx, 0.0, dz) < 0.125 {
+        c.step += 1
+        c.step_at = now
+        if c.step >= c.path.len() { c.path.clear() }
+        return
+    }
+    if now - c.step_at > 40 {
+        c.path.clear()
+        return
+    }
+    if py > block_of(c.y + 0.0625) && c.ground && c.stopped { c.jump() }
+    c.press(dx, dz, speed * match c.doing { .Chasing => 1.0, .Fleeing => 1.25, .Coming => 0.75, _ => 0.5 })
+}
+priv fn Mob.jump(mut c: Mob) {
+    c.vy = 0.421875
+    c.ground = false
+}
+
+/// Presses forward into a direction.
+priv fn Mob.press(mut c: Mob, dx: f32, dz: f32, speed: f32) {
+    let far = dx.hypot(dz)
+    if far < 0.01 { return }
+    // On the ground, speed goes down by almost a half in each tick, and in the air by a tenth.
+    let force = speed * if c.wet { 0.1 } else if c.ground { 0.453125 } else { 0.08984375 }
+    c.vx += dx / far * force
+    c.vz += dz / far * force
+    c.yaw = heading(dx, dz)
+    if c.doing != .Chasing { c.head = c.yaw }
+}
+
+/// Hits somebody next to it.
+priv fn Game.mob_strikes(mut g: Game, m: u64, x: f32, z: f32) {
+    g.mobs[m].ready_at = g.ticks + 20
+    let id = g.mobs[m].id
+    let (dx, dz) = (x - g.mobs[m].x, z - g.mobs[m].z)
+    let far = dx.hypot(dz) + 0.01
+    let b = Buf.new()
+    b.swing(id)
+    g.show_from_mob(m, b)
+    g.mob_event(m, ATTACKS)
+    let strong = g.mobs[m].mind == .Guard
+    let damage = if strong { g.random.between(7, 21).to_f32() } else { g.kind_of(m).damage }
+    if g.mobs[m].prey is .Some(i) {
+        if !g.slay(m, i, damage) || g.players[i].dead { return }
+        if g.mobs[m].burning > 0 && g.random.one_in(3) { g.singe(i, 80) }
+        g.players[i].out.motion(SELF, dx / far * 0.4, if strong { 0.75 } else { 0.359375 }, dz / far * 0.4)
+    } else if g.mob_with(g.mobs[m].foe) is .Some(f) && g.hurt_mob(f, damage, .None, id) { g.push_mob(f, dx / far * 0.4, if strong { 0.5 } else { 0.359375 }, dz / far * 0.4) }
+}
+/// Hurts a player, who dies by the name of the creature if it is too much.
+priv fn Game.slay(mut g: Game, m: u64, i: u64, damage: f32) -> bool {
+    if !g.hurt(i, damage, "was slain by ${display_name(g.kind_of(m).name)}", .Blow) { return false }
+    let thorns = g.thorns_of(i)
+    if thorns > 0.0 { let _ = g.hurt_mob(m, thorns, .Some(i), 0) }
+    true
+}
+
+/// Shoots arrows or throws bottles.
+priv fn Game.take_aim(mut g: Game, m: u64, mind: Mind, x: f32, y: f32, z: f32) {
+    if g.ticks < g.mobs[m].ready_at { return }
+    let first = g.mobs[m].ready_at == 0
+    g.mobs[m].ready_at = g.ticks + if mind == .Witch { 60 } else { 40 }
+    if first { return }
+    let from = (g.mobs[m].x, g.mobs[m].y + g.mobs[m].height() * 0.875, g.mobs[m].z)
+    let id = g.mobs[m].id
+    if mind == .Witch {
+        // It slows down first, then poisons and then hurts.
+        let bottle: f32 = if g.random.one_in(4) { 17.0 } else if g.random.one_in(3) { 25.0 } else { 23.0 }
+        g.aim(.Potion, from, (x, y + 0.5, z), 0.75, 0.03, bottle, id)
+    } else { g.aim(.Arrow, from, (x, y + 1.0, z), 1.6, 0.045, 2.0, id) }
+    g.sound(if mind == .Witch { "throw" } else { "bow" }, from.0, from.1, from.2, .None, .None)
+}
+
+/// A creeper comes near, hisses and explodes. Returns whether it did.
+priv fn Game.creep(mut g: Game, m: u64, i: u64, d: f32, x: f32, y: f32, z: f32) -> bool {
+    let lit = g.mobs[m].fuse > 0
+    if d < if lit { 49.0 } else { 9.0 } && g.mob_sees(m, i) {
+        if !lit { g.cry(m, "fuse") }
+        g.mobs[m].fuse += 1
+        g.mobs[m].path.clear()
+        if g.mobs[m].fuse < CREEPER_FUSE { return false }
+        let (mx, my, mz) = (g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+        g.remove_mob(m)
+        g.explode(mx, my + 0.5, mz, 3.0, false, g.world.level.rules.on(RULE_GRIEFING), .None)
+        return true
+    }
+    if lit {
+        g.mobs[m].fuse -= 1
+        return false
+    }
+    g.mobs[m].head_for(x, y, z, g.ticks)
+    let one: i32 = if g.ticks % 4 == 0 { 1 } else { 0 }
+    g.seek(m, mut one)
+    g.walk(m)
+    false
+}
+
+/// Slimes go by jumps.
+priv fn Game.hop(mut g: Game, m: u64) {
+    if g.mobs[m].doing == .Chasing && g.mobs[m].prey is .Some(i) && g.players[i].prey() {
+        let (x, y, z) = (g.players[i].x, g.players[i].feet(), g.players[i].z)
+        g.mobs[m].look_at(x, z)
+        g.mobs[m].yaw = g.mobs[m].head
+        if g.mobs[m].reaches(x, y, z, 0.5) && g.ticks >= g.mobs[m].ready_at {
+            g.mobs[m].ready_at = g.ticks + 10
+            let _ = g.slay(m, i, g.mobs[m].size.to_f32() + if g.kind_of(m).fireproof { 2.0 } else { 0.0 })
+        }
+    } else if g.random.one_in(60) {
+        g.mobs[m].yaw = (g.random.unit() * 360.0).to_f32()
+        g.mobs[m].head = g.mobs[m].yaw
+    }
+    if !g.mobs[m].ground { return }
+    g.mobs[m].vx = 0.0
+    g.mobs[m].vz = 0.0
+    if g.ticks < g.mobs[m].search_at { return }
+    let wait = g.random.between(10, 30).to_u64()
+    g.mobs[m].search_at = g.ticks + if g.mobs[m].doing == .Chasing { wait / 3 } else { wait }
+    let angle = g.mobs[m].yaw * 0.017453292
+    let speed = 0.15 + g.mobs[m].size.to_f32() * 0.03
+    g.mobs[m].vx = -angle.sin() * speed
+    g.mobs[m].vz = angle.cos() * speed
+    g.mobs[m].jump()
+    g.cry(m, if g.mobs[m].size > 1 { "squish.big" } else { "squish.small" })
+}
+
+/// Speeds up towards somewhere in the air or in water.
+priv fn Mob.glide(mut c: Mob, speed: f32) {
+    let (dx, dy, dz) = (c.goal_x - c.x, c.goal_y - c.y, c.goal_z - c.z)
+    let force = speed * 0.1 / (square(dx, dy, dz).sqrt() + 0.01)
+    c.vx += dx * force
+    c.vy += dy * force
+    c.vz += dz * force
+    c.yaw = heading(c.vx, c.vz)
+    c.head = c.yaw
+}
+/// Whether it is time for a new goal.
+priv fn Mob.arrived(c: Mob, now: u64) -> bool { c.goal_at <= now || c.stopped || c.far_from(c.goal_x, c.goal_y, c.goal_z) < 1.0 }
+
+/// Flies about, and shoots at somebody.
+priv fn Game.fly_about(mut g: Game, m: u64, mind: Mind) {
+    if g.mobs[m].arrived(g.ticks) {
+        let reach: i32 = if mind == .Ghast { 16 } else { 6 }
+        let x = g.mobs[m].x + g.random.between(-reach, reach).to_f32()
+        let y = g.mobs[m].y + g.random.between(-reach / 2, reach / 2).to_f32()
+        let z = g.mobs[m].z + g.random.between(-reach, reach).to_f32()
+        if mind == .Blaze && g.mobs[m].prey is .Some(i) { y = g.players[i].y + 1.0 }
+        // Do not rise above everything.
+        if mind != .Ghast && y > g.mobs[m].fall_from + 12.0 { y = g.mobs[m].fall_from }
+        g.mobs[m].head_for(x, y, z, g.ticks)
+        g.mobs[m].goal_at = g.ticks + g.random.between(20, 100).to_u64()
+    }
+    let speed = g.kind_of(m).speed
+    g.mobs[m].glide(speed)
+    if g.mobs[m].doing != .Chasing { return }
+    let i = g.mobs[m].prey ?? { return }
+    if !g.players[i].prey() {
+        g.mobs[m].prey = .None
+        return
+    }
+    let to = (g.players[i].x, g.players[i].y - 0.5, g.players[i].z)
+    g.mobs[m].look_at(to.0, to.2)
+    g.mobs[m].yaw = g.mobs[m].head
+    if g.ticks < g.mobs[m].ready_at { return }
+    if g.mobs[m].ready_at == 0 {
+        g.mobs[m].ready_at = g.ticks + 40
+        return
+    }
+    if !g.mob_sees(m, i) {
+        g.mobs[m].ready_at = g.ticks + 10
+        return
+    }
+    let id = g.mobs[m].id
+    let from = (g.mobs[m].x, g.mobs[m].y + g.mobs[m].height() * 0.5, g.mobs[m].z)
+    g.cry(m, "shoot")
+    if mind == .Ghast {
+        g.mobs[m].ready_at = g.ticks + 60
+        g.aim(.Fireball, from, to, 1.0, 0.0, 6.0, id)
+        return
+    }
+    // Three small ones, then a pause.
+    let shot = g.mobs[m].fuse
+    g.mobs[m].fuse = (shot + 1) % 3
+    g.mobs[m].ready_at = g.ticks + if shot == 2 { 100 } else { 6 }
+    g.aim(.SmallFireball, from, to, 1.0, 0.05, 5.0, id)
+}
+
+/// Swims to one place after the other. Guardians hurt who comes near.
+priv fn Game.swim(mut g: Game, m: u64) {
+    if !g.mobs[m].wet {
+        if g.mobs[m].ground && g.random.one_in(10) {
+            g.mobs[m].vx = g.jitter()
+            g.mobs[m].vy = 0.3125
+            g.mobs[m].vz = g.jitter()
+        }
+        return
+    }
+    if g.mobs[m].arrived(g.ticks) {
+        let x = g.mobs[m].x + g.random.between(-8, 8).to_f32()
+        let y = g.mobs[m].y + g.random.between(-3, 3).to_f32()
+        let z = g.mobs[m].z + g.random.between(-8, 8).to_f32()
+        for up in [0.0f32, 1.0] { if !g.world.blocks.of(g.world.peek(block_of(x), block_of(y + up), block_of(z))).water { return } }
+        g.mobs[m].head_for(x, y, z, g.ticks)
+    }
+    let speed = g.kind_of(m).speed
+    g.mobs[m].glide(speed)
+    if g.kind_of(m).category != .Monster || g.mobs[m].doing != .Chasing || g.ticks < g.mobs[m].ready_at { return }
+    let i = g.mobs[m].prey ?? { return }
+    if !g.players[i].prey() || g.mobs[m].far_from(g.players[i].x, g.players[i].y, g.players[i].z) > 196.0 || !g.mob_sees(m, i) { return }
+    // Its beam takes a while.
+    let first = g.mobs[m].ready_at == 0
+    g.mobs[m].ready_at = g.ticks + 80
+    if !first { let _ = g.slay(m, i, g.kind_of(m).damage) }
+}
+
+/// Tells clients where a creature is now and what they can see of its mood.
+priv fn Game.show_mood(mut g: Game, m: u64) {
+    let climbs = g.kind_of(m).climbs
+    let c = g.mobs[m]
+    let flags: u64 = 0
+    if c.burning > 0 { flags = flags | ON_FIRE }
+    if c.young() { flags = flags | BABY }
+    if c.love > 0 { flags = flags | IN_LOVE }
+    if c.sheared { flags = flags | SHEARED }
+    if c.mind == .Creeper && c.fuse > 0 && c.health > 0.0 { flags = flags | IGNITED }
+    if climbs && c.stopped { flags = flags | CLIMBING }
+    if c.mind == .Neutral && g.ticks < c.angry_until { flags = flags | ANGRY }
+    if flags != c.flags {
+        g.mobs[m].flags = flags
+        g.dress(m)
+    }
+    // Clients smooth it out, so every other tick is enough.
+    if !g.mobs[m].turn(g.ticks, 2) || !g.mobs[m].moved_on() { return }
+    let b = Buf.new()
+    b.walk_actor(g.mobs[m].id, g.mobs[m].x, g.mobs[m].y, g.mobs[m].z, 0.0, g.mobs[m].yaw, g.mobs[m].head, g.mobs[m].ground)
+    g.show_from_mob(m, b)
+}
+/// Whether clients have to hear where it is, which they will.
+priv fn Mob.moved_on(mut c: Mob) -> bool {
+    let far = std.num.max(std.num.max((c.x - c.sent_x).abs(), (c.y - c.sent_y).abs()), (c.z - c.sent_z).abs())
+    if far <= 0.015625 && (c.head - c.sent_yaw).abs() <= 4.0 { return false }
+    c.sent_x = c.x
+    c.sent_y = c.y
+    c.sent_z = c.z
+    c.sent_yaw = c.head
+    true
+}

@@ -1,0 +1,46 @@
+/// The answers to requests for sections. Players near each other ask for the same chunks, so every
+/// answer is kept for a while, already compressed, until its chunk changes.
+namespace redback
+
+priv const REPLIES: u64 = 2048
+/// Ticks until an answer that nobody asks for is forgotten.
+priv const REPLY_TICKS: u64 = 600
+/// Places looked at per tick to find those.
+priv const REPLIES_SWEPT: u64 = 8
+
+@derive(Copy) priv struct KeptReply { key: u64 = 0, version: u64 = 0, used: u64 = 0, message: Option<redback.net.Handle> = .None }
+
+pub struct Replies { all: Vec<KeptReply>, next: u64 = 0 }
+
+pub fn Replies.new() -> Replies { Replies { all: Vec.filled(REPLIES, KeptReply {}) } }
+
+/// What a request for sections of a single chunk asks for.
+pub fn reply_key(x: i32, y: i32, z: i32, offsets: [u8]) -> u64 { std.hash.xxh64(offsets, mix(mix(place_key(x, z)) ^ y.to_u32().to_u64())) }
+
+/// The answer to a request, if it still holds for this version of the chunk.
+pub fn Replies.find(mut r: Replies, key: u64, version: u64, now: u64) -> Option<redback.net.Handle> {
+    let i = key % REPLIES
+    if r.all[i].key != key || r.all[i].version != version { return .None }
+    r.all[i].used = now
+    r.all[i].message
+}
+
+/// Keeps an answer, in the place of an older one.
+pub fn Replies.keep(mut r: Replies, mut pool: redback.net.Pool, key: u64, version: u64, now: u64, message: redback.net.Handle) {
+    let i = key % REPLIES
+    r.drop(mut pool, i)
+    r.all[i] = KeptReply { key, version, used: now, message: .Some(message) }
+}
+
+priv fn Replies.drop(mut r: Replies, mut pool: redback.net.Pool, i: u64) {
+    if r.all[i].message is .Some(m) { pool.release(m) }
+    r.all[i] = KeptReply {}
+}
+
+/// Forgets some of the answers that were not needed for long.
+pub fn Replies.sweep(mut r: Replies, mut pool: redback.net.Pool, now: u64) {
+    for _ in 0..REPLIES_SWEPT {
+        r.next = (r.next + 1) % REPLIES
+        if now - r.all[r.next].used > REPLY_TICKS { r.drop(mut pool, r.next) }
+    }
+}

@@ -1,0 +1,476 @@
+/// Redstone: how signals get from levers, torches and plates to what they work.
+///
+/// A change notes its place as a spark. Sparks are looked at once a tick: what is around them
+/// reacts, at once or a few ticks later. Wires are worked out as whole nets, so a long line costs
+/// one walk along it however its power changes.
+namespace redback
+
+/// Sparks and wires that are looked at in one tick. The rest waits.
+priv const MOST_SPARKS: u64 = 16384
+priv const LONGEST_NET: u64 = 8192
+
+@derive(Copy, std.Eq, std.Hash) pub struct At { pub x: i32, pub y: i32, pub z: i32 }
+/// `wire` is for changes that only concern what is not a wire.
+@derive(Copy) priv struct Spark { at: At, wire: bool }
+
+pub struct Signals {
+    sparks: Vec<Spark>,
+    /// Wires whose nets have to be worked out again.
+    dirty: Vec<At>,
+    /// What gets a signal right now, of the blocks whose state does not tell it.
+    live: Map<At, bool>,
+    /// What comparators give.
+    strengths: Map<At, u8>,
+}
+pub fn Signals.new() -> Signals { Signals { sparks: [], dirty: [], live: Map.new(), strengths: Map.new() } }
+
+pub fn Game.spark(mut g: Game, x: i32, y: i32, z: i32, wire: bool) { g.signals.sparks.push(Spark { at: At { x, y, z }, wire }) }
+
+/// Whether signals pass through a block.
+priv fn Game.conducts(g: Game, block: u16) -> bool {
+    let b = g.world.blocks.of(block)
+    if !b.opaque || !b.solid { return false }
+    match g.gadgets.kind(block) { .None | .Lamp | .Note | .Dispenser | .Dropper => true, _ => false }
+}
+
+/// The sides on which a wire gives power, as bits.
+priv fn wire_sides(flags: u8) -> u32 {
+    let sides: u32 = 0
+    for s in 0..4u32 { if flags.to_u32() >> (s * 2) & 3 != 0 { sides = sides | 4u32 << s } }
+    match sides {
+        0 => 0b111101,
+        0b100 | 0b1000 => 0b1101,
+        0b10000 | 0b100000 => 0b110001,
+        _ => sides | 1,
+    }
+}
+
+/// The signal that a gadget gives on one of its sides. `strong` is what passes through a block there,
+/// with that of wires only if `wires`.
+priv fn Game.gives(g: Game, x: i32, y: i32, z: i32, block: u16, side: u8, strong: bool, wires: bool) -> i32 {
+    let d = g.gadgets.of(block)
+    if d.power == 0 { return 0 }
+    let on = match d.kind {
+        .Wire => wires && wire_sides(d.flags) >> side.to_u32() & 1 != 0,
+        .Torch => if strong { side == 1 } else { side != d.side },
+        .Lever | .Button => !strong || side == d.side,
+        .Plate | .DetectorRail => !strong || side == 0,
+        .Source | .Daylight => !strong,
+        .Repeater | .Observer => side == d.side ^ 1,
+        .Comparator => { return if side == d.side ^ 1 { (g.signals.strengths.lookup(At { x, y, z }) ?? 15).to_i32() } else { 0 } },
+        _ => false,
+    }
+    if on { d.power.to_i32() } else { 0 }
+}
+
+/// The signal that comes to a place from one side, directly or through a block.
+priv fn Game.signal_from(mut g: Game, x: i32, y: i32, z: i32, side: u8, wires: bool) -> i32 {
+    let (nx, ny, nz) = beside(x, y, z, side)
+    let block = g.world.peek(nx, ny, nz)
+    if !g.conducts(block) { return if g.gadgets.any(block) { g.gives(nx, ny, nz, block, side ^ 1, false, wires) } else { 0 } }
+    let most: i32 = 0
+    for t in 0..6u8 {
+        if t == side ^ 1 { continue }
+        let (mx, my, mz) = beside(nx, ny, nz, t)
+        let there = g.world.peek(mx, my, mz)
+        if g.gadgets.any(there) { most = std.num.max(most, g.gives(mx, my, mz, there, t ^ 1, true, wires)) }
+    }
+    most
+}
+/// The strongest signal at a place, but not from side `except`.
+pub fn Game.signal_at(mut g: Game, x: i32, y: i32, z: i32, except: u8, wires: bool) -> i32 {
+    let most: i32 = 0
+    for side in 0..6u8 { if side != except && most < 15 { most = std.num.max(most, g.signal_from(x, y, z, side, wires)) } }
+    most
+}
+
+// Sparks.
+
+pub fn Game.settle_signals(mut g: Game) {
+    let left = MOST_SPARKS
+    while (g.signals.sparks.len() > 0 || g.signals.dirty.len() > 0) && left > 0 {
+        let sparks = std.mem.take(mut g.signals.sparks)
+        for k in 0..sparks.len() {
+            if left == 0 {
+                // The others go on in the next tick.
+                for rest in sparks[k..] { g.signals.sparks.push(rest) }
+                break
+            }
+            left -= 1
+            g.spread_spark(sparks[k].at, sparks[k].wire)
+        }
+        let done: Map<At, bool> = Map.new()
+        for at in std.mem.take(mut g.signals.dirty) {
+            if done.contains(at) { continue }
+            let size = g.work_out_net(at, mut done)
+            left = if left > size { left - size } else { 0 }
+        }
+    }
+}
+
+priv fn Game.spread_spark(mut g: Game, at: At, wire: bool) {
+    g.react(at.x, at.y, at.z, wire)
+    for side in 0..6u8 {
+        let (nx, ny, nz) = beside(at.x, at.y, at.z, side)
+        let block = g.world.peek(nx, ny, nz)
+        if g.gadgets.any(block) || g.world.life.of(block).growth == .Tnt { g.react(nx, ny, nz, wire) }
+        if g.conducts(block) {
+            for t in 0..6u8 {
+                if t == side ^ 1 { continue }
+                let (mx, my, mz) = beside(nx, ny, nz, t)
+                g.react(mx, my, mz, wire)
+            }
+        }
+        if wire || side < 2 { continue }
+        // Wires go up and down by one block.
+        for dy in [-1i32, 1] { if g.gadgets.kind(g.world.peek(nx, ny + dy, nz)) == .Wire { g.signals.dirty.push(At { x: nx, y: ny + dy, z: nz }) } }
+    }
+}
+
+/// Lets a block see whether its signal has changed.
+priv fn Game.react(mut g: Game, x: i32, y: i32, z: i32, wire: bool) {
+    let block = g.world.peek(x, y, z)
+    let d = g.gadgets.of(block)
+    match d.kind {
+        .None => if g.world.life.of(block).growth == .Tnt && g.signal_at(x, y, z, NO_SIDE, true) > 0 {
+            g.change_block(x, y, z, AIR)
+            g.prime(x, y, z, 80)
+        },
+        .Wire => if !wire { g.signals.dirty.push(At { x, y, z }) },
+        .Torch => if (g.signal_from(x, y, z, d.side, true) == 0) != (d.power > 0) { g.updates.add(.Second, x, y, z, g.ticks) },
+        .Repeater => {
+            let locked = g.lock_of(x, y, z, d)
+            if locked != (d.flags != 0) {
+                g.alter(x, y, z, d.links[3])
+                d = g.gadgets.of(d.links[3])
+            }
+            if !locked && (g.signal_from(x, y, z, d.side, true) > 0) != (d.power > 0) { g.delay(x, y, z, d) }
+        },
+        .Comparator => {
+            let now = if d.power == 0 { 0 } else { (g.signals.strengths.lookup(At { x, y, z }) ?? 15).to_i32() }
+            if g.compare(x, y, z, d) != now { g.updates.add(.Second, x, y, z, g.ticks) }
+        },
+        .Lamp => {
+            let on = g.signal_at(x, y, z, NO_SIDE, true) > 0
+            if on && d.power == 0 { g.alter(x, y, z, d.links[1]) } else if !on && d.power > 0 { g.updates.add(.Fourth, x, y, z, g.ticks) }
+        },
+        .Opening => g.pull_open(x, y, z, d),
+        .Piston => if g.pressed(x, y, z, d) != g.stretched(x, y, z, d) { g.updates.add(.Second, x, y, z, g.ticks) },
+        .Arm => {
+            let (bx, by, bz) = beside(x, y, z, d.side ^ 1)
+            let base = g.gadgets.of(g.world.peek(bx, by, bz))
+            if base.kind != .Piston || base.side != d.side { g.change_block(x, y, z, AIR) }
+        },
+        .Note => {
+            let on = g.signal_at(x, y, z, NO_SIDE, true) > 0
+            if g.now_live(x, y, z, on) && on { g.play_note(x, y, z) }
+        },
+        .PoweredRail | .ActivatorRail => {
+            let on = g.rail_powered(x, y, z, d.kind)
+            if on != (d.power > 0) { g.switch_rail(x, y, z, d, on) }
+        },
+        .Dispenser | .Dropper | .Hopper => {
+            let on = g.signal_at(x, y, z, NO_SIDE, true) > 0
+            if on == (d.power > 0) { return }
+            g.alter(x, y, z, d.links[if on { 1 } else { 0 }])
+            if on && d.kind != .Hopper { g.updates.add(.Fourth, x, y, z, g.ticks) }
+        },
+        _ => {},
+    }
+}
+
+/// Notes whether a block gets a signal. Returns whether that is new.
+priv fn Game.now_live(mut g: Game, x: i32, y: i32, z: i32, on: bool) -> bool {
+    let at = At { x, y, z }
+    if on == g.signals.live.contains(at) { return false }
+    if on { g.signals.live.insert(at, true) } else { let _ = g.signals.live.remove(at) ?? false }
+    true
+}
+
+/// Doors, trapdoors and gates open when a signal comes and close when it goes.
+priv fn Game.pull_open(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    let on = g.signal_at(x, y, z, NO_SIDE, true) > 0
+    // Either half of a door will do.
+    if !on && d.level != 0 {
+        let (ox, oy, oz) = beside(x, y, z, if d.level == 1 { 1 } else { 0 })
+        on = g.signal_at(ox, oy, oz, NO_SIDE, true) > 0
+    }
+    // Iron does not stay open by itself.
+    let new = g.now_live(x, y, z, on) || d.flags != 0
+    if !new || on == (d.power > 0) { return }
+    g.swing_open(x, y, z, d)
+}
+/// Opens or closes a door, trapdoor or gate.
+pub fn Game.swing_open(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    let to = if d.power > 0 { 0 } else { 1 }
+    g.alter(x, y, z, d.links[to])
+    if d.level != 0 {
+        let (ox, oy, oz) = beside(x, y, z, if d.level == 1 { 1 } else { 0 })
+        if g.gadgets.kind(g.world.peek(ox, oy, oz)) == .Opening { g.alter(ox, oy, oz, d.links[2 + to]) }
+    }
+    g.sound(if to == 1 { "door.open" } else { "door.close" }, x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, .Some(d.links[to]), .None)
+}
+
+/// Changes only the state of a block, which nothing around it falls or flows for.
+pub fn Game.alter(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    g.world.alter(x, y, z, block)
+    let b = Buf.new()
+    b.update_block(x, y, z, block)
+    g.show_at(x, y, z, .None, b)
+    for side in 0..6u8 {
+        let (nx, ny, nz) = beside(x, y, z, side)
+        let there = g.world.peek(nx, ny, nz)
+        if g.gadgets.any(there) { g.nudge(nx, ny, nz, there, side) }
+    }
+}
+/// Tells observers that the block on the other side of their face has changed. `side` is where they
+/// are, seen from there.
+pub fn Game.nudge(mut g: Game, x: i32, y: i32, z: i32, block: u16, side: u8) {
+    let d = g.gadgets.of(block)
+    if d.kind == .Observer && d.side == side ^ 1 && d.power == 0 { g.updates.add(.Second, x, y, z, g.ticks) }
+}
+
+// Repeaters and comparators. Their side is where the signal comes from.
+
+priv fn Game.delay(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    g.updates.add(match d.level { 0 => .Second, 1 => .Fourth, 2 => .Sixth, _ => .Eighth }, x, y, z, g.ticks)
+}
+priv fn flanks(side: u8) -> [u8; 2] { if side < 4 { [4, 5] } else { [2, 3] } }
+
+/// Whether another repeater or comparator holds a repeater as it is.
+priv fn Game.lock_of(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) -> bool {
+    for side in flanks(d.side) {
+        let (nx, ny, nz) = beside(x, y, z, side)
+        let n = g.gadgets.of(g.world.peek(nx, ny, nz))
+        if (n.kind == .Repeater || n.kind == .Comparator) && n.power > 0 && n.side == side { return true }
+    }
+    false
+}
+
+/// What a comparator should give.
+priv fn Game.compare(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) -> i32 {
+    let (bx, by, bz) = beside(x, y, z, d.side)
+    let behind = g.world.peek(bx, by, bz)
+    let input = g.signal_from(x, y, z, d.side, true)
+    if g.fullness(bx, by, bz, behind) is .Some(full) { input = full } else if g.conducts(behind) && input < 15 {
+        let (fx, fy, fz) = beside(bx, by, bz, d.side)
+        let far = g.world.peek(fx, fy, fz)
+        if g.fullness(fx, fy, fz, far) is .Some(full) { input = full }
+    }
+    let beside_it: i32 = 0
+    for side in flanks(d.side) {
+        let (nx, ny, nz) = beside(x, y, z, side)
+        let there = g.world.peek(nx, ny, nz)
+        match g.gadgets.kind(there) {
+            .Wire => { beside_it = std.num.max(beside_it, g.gadgets.of(there).power.to_i32()) },
+            .Repeater | .Comparator | .Source => { beside_it = std.num.max(beside_it, g.gives(nx, ny, nz, there, side ^ 1, false, true)) },
+            _ => {},
+        }
+    }
+    if d.flags != 0 { std.num.max(input - beside_it, 0) } else if beside_it > input { 0 } else { input }
+}
+
+/// The signal for how full a container is, or how much of a cake is left.
+priv fn Game.fullness(mut g: Game, x: i32, y: i32, z: i32, block: u16) -> Option<i32> {
+    let b = g.world.blocks.of(block)
+    if b.on_use == .Cake { return .Some(14 - g.gadgets.of(block).level.to_i32() * 2) }
+    if !b.on_use.holds_items() { return .None }
+    let c = g.container(x, y, z, b.on_use)
+    let sum: f32 = 0.0
+    let any = false
+    for s in g.containers.open[c].shown() {
+        if s.count == 0 { continue }
+        any = true
+        sum += s.count.to_f32() / g.items.of(s.item).max_stack.to_f32()
+    }
+    .Some(if any { 1 + (sum / b.on_use.slots().to_f32() * 14.0).to_i32() } else { 0 })
+}
+
+// What happens some ticks later.
+
+pub fn Game.trigger(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let d = g.gadgets.of(block)
+    match d.kind {
+        .Torch => {
+            let on = g.signal_from(x, y, z, d.side, true) == 0
+            if on != (d.power > 0) { g.flip(x, y, z, d.links[if on { 1 } else { 0 }]) }
+        },
+        .Repeater => {
+            if d.flags != 0 { return }
+            let on = g.signal_from(x, y, z, d.side, true) > 0
+            if d.power > 0 {
+                if !on { g.flip(x, y, z, d.links[0]) }
+                return
+            }
+            // A signal that has gone already still passes, as a short one.
+            g.flip(x, y, z, d.links[1])
+            if !on { g.delay(x, y, z, d) }
+        },
+        .Comparator => {
+            let v = g.compare(x, y, z, d)
+            g.signals.strengths.insert(At { x, y, z }, v.to_u8())
+            g.alter(x, y, z, d.links[if v > 0 { 1 } else { 0 }])
+            g.spark(x, y, z, false)
+        },
+        .Lamp => if d.power > 0 && g.signal_at(x, y, z, NO_SIDE, true) == 0 { g.alter(x, y, z, d.links[0]) },
+        .Button => if d.power > 0 {
+            g.flip(x, y, z, d.links[0])
+            g.click(x, y, z, false)
+        },
+        .Plate => g.weigh(x, y, z, d),
+        .Observer => {
+            if d.power == 0 { g.updates.add(.Second, x, y, z, g.ticks) }
+            g.flip(x, y, z, d.links[if d.power == 0 { 1 } else { 0 }])
+        },
+        .Dispenser | .Dropper => g.dispense(x, y, z, d),
+        .Piston => g.move_piston(x, y, z, d),
+        .Hopper => g.run_hopper(x, y, z, d),
+        .Daylight => g.watch_sky(x, y, z, d),
+        .DetectorRail => g.watch_rail(x, y, z, d),
+        _ => {},
+    }
+}
+/// Changes the state of a gadget that gives a signal.
+pub fn Game.flip(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    g.alter(x, y, z, block)
+    g.spark(x, y, z, false)
+}
+
+priv fn Game.click(mut g: Game, x: i32, y: i32, z: i32, on: bool) { g.sound_at(if on { "power.on" } else { "power.off" }, x, y, z) }
+
+/// A player pulls a lever or presses a button.
+pub fn Game.press(mut g: Game, x: i32, y: i32, z: i32) {
+    let d = g.gadgets.of(g.world.peek(x, y, z))
+    if d.kind == .Button {
+        if d.power > 0 { return }
+        g.updates.add(if d.level == 20 { .Soon } else { .Late }, x, y, z, g.ticks)
+    }
+    g.flip(x, y, z, d.links[if d.power > 0 { 0 } else { 1 }])
+    g.click(x, y, z, d.power == 0)
+}
+
+/// Somebody or something is on a plate.
+pub fn Game.tread(mut g: Game, x: i32, y: i32, z: i32) {
+    let d = g.gadgets.of(g.world.peek(x, y, z))
+    if d.kind == .Plate && d.power == 0 { g.weigh(x, y, z, d) }
+}
+
+/// Whether something at a place weighs on the plate here.
+priv fn At.under(at: At, x: f32, y: f32, z: f32) -> bool {
+    (x - at.x.to_f32() - 0.5).abs() < 0.75 && (z - at.z.to_f32() - 0.5).abs() < 0.75 && y > at.y.to_f32() - 0.25 && y < at.y.to_f32() + 0.5
+}
+/// Finds out what is on a plate.
+priv fn Game.weigh(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    let at = At { x, y, z }
+    let count: i32 = 0
+    for p in g.players { if p.stage == .Playing && !p.dead && p.mode != .Spectator && at.under(p.x, p.feet(), p.z) { count += 1 } }
+    for m in g.mobs { if m.health > 0.0 && at.under(m.x, m.y, m.z) { count += 1 } }
+    if d.flags == 0 { for t in g.things { if at.under(t.x, t.y, t.z) { count += 1 } } }
+    let power = if d.level == 0 { if count > 0 { 15 } else { 0 } } else { std.num.min((count + d.level.to_i32() - 1) / d.level.to_i32(), 15) }
+    if power > 0 { g.updates.add(.Soon, x, y, z, g.ticks) }
+    if power == d.power.to_i32() { return }
+    g.flip(x, y, z, d.links[power.to_u64()])
+    if (power > 0) != (d.power > 0) { g.click(x, y, z, power > 0) }
+}
+
+/// Starts what has to go on by itself, which then keeps itself going.
+pub fn Game.start_machine(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    match g.gadgets.kind(block) {
+        .Hopper => g.updates.add(.Eighth, x, y, z, g.ticks),
+        .Daylight => g.updates.add(.Second, x, y, z, g.ticks),
+        .DetectorRail => g.updates.add(.Soon, x, y, z, g.ticks),
+        _ => {},
+    }
+}
+
+/// A daylight detector looks at the sky, again and again.
+pub fn Game.watch_sky(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    g.updates.add(.Soon, x, y, z, g.ticks)
+    let light = if g.world.under_sky(x, y, z) { std.num.max(15 - g.world.dusk() * 15 / 11, 0) } else { 0 }
+    let power = if d.flags != 0 { 15 - light } else { light }
+    if power != d.power.to_i32() { g.flip(x, y, z, d.links[power.to_u64()]) }
+}
+
+// Wires.
+
+/// A wire of a net, with the wires it leads to.
+@derive(Copy) priv struct WireNode { at: At, block: u16, shape: u8, power: i32, next: [u32; 8], count: u64 }
+
+/// The way a wire goes to one side: 0 not at all, 1 along the ground, 2 up. Also says which wires it
+/// leads to there, above, beside and below.
+priv fn Game.wire_way(mut g: Game, x: i32, y: i32, z: i32, side: u8, open_above: bool) -> (u8, Option<i32>, Option<i32>) {
+    let (nx, _, nz) = beside(x, y, z, side)
+    let block = g.world.peek(nx, y, nz)
+    let d = g.gadgets.of(block)
+    match d.kind {
+        .Wire => { return (1, .Some(y), .None) },
+        .Torch | .Lever | .Button | .Plate | .DetectorRail | .Source | .Daylight | .Comparator => { return (1, .None, .None) },
+        .Repeater => { return (if d.side == side || d.side == side ^ 1 { 1 } else { 0 }, .None, .None) },
+        .Observer => { return (if d.side == side { 1 } else { 0 }, .None, .None) },
+        _ => {},
+    }
+    let up: Option<i32> = .None
+    let down: Option<i32> = .None
+    if open_above && g.world.blocks.of(block).solid && g.gadgets.kind(g.world.peek(nx, y + 1, nz)) == .Wire { up = .Some(y + 1) }
+    if !g.conducts(block) && g.gadgets.kind(g.world.peek(nx, y - 1, nz)) == .Wire { down = .Some(y - 1) }
+    (if up.is_some() { 2 } else if down.is_some() { 1 } else { 0 }, up, down)
+}
+
+/// Works out the power of all wires that hang together with one, and changes those that are wrong.
+/// Returns how many there are.
+priv fn Game.work_out_net(mut g: Game, start: At, mut done: Map<At, bool>) -> u64 {
+    if g.gadgets.kind(g.world.peek(start.x, start.y, start.z)) != .Wire { return 1 }
+    let index: Map<At, u32> = Map.new()
+    let net: Vec<WireNode> = [WireNode { at: start, block: 0, shape: 0, power: 0, next: [0; 8], count: 0 }]
+    index.insert(start, 0)
+    let n: u64 = 0
+    while n < net.len() {
+        let At { x, y, z } = net[n].at
+        done.insert(net[n].at, true)
+        net[n].block = g.world.peek(x, y, z)
+        let open_above = !g.conducts(g.world.peek(x, y + 1, z))
+        for side in 2..6u8 {
+            let (way, a, b) = g.wire_way(x, y, z, side, open_above)
+            net[n].shape = net[n].shape | (way.to_u32() << ((side - 2) * 2).to_u32()).to_u8()
+            for to in [a, b] {
+                let .Some(ny) = to else { continue }
+                let (nx, _, nz) = beside(x, y, z, side)
+                let there = At { x: nx, y: ny, z: nz }
+                let k = index.lookup(there) ?? {
+                    if net.len() >= LONGEST_NET { continue }
+                    index.insert(there, net.len().to_u32())
+                    net.push(WireNode { at: there, block: 0, shape: 0, power: 0, next: [0; 8], count: 0 })
+                    net.len().to_u32() - 1
+                }
+                let c = net[n].count
+                net[n].next[c] = k
+                net[n].count += 1
+            }
+        }
+        net[n].power = g.signal_at(x, y, z, NO_SIDE, false)
+        n += 1
+    }
+    // The strongest first: every wire passes on one less than it has.
+    let levels: Vec<Vec<u32>> = []
+    for _ in 0..16u32 { levels.push([]) }
+    for k in 0..net.len() { levels[net[k].power.to_u64()].push(k.to_u32()) }
+    for p in 1..16i32 {
+        let power = 16 - p
+        for k in std.mem.take(mut levels[power.to_u64()]) {
+            if net[k.to_u64()].power != power { continue }
+            for c in 0..net[k.to_u64()].count {
+                let to = net[k.to_u64()].next[c].to_u64()
+                if net[to].power >= power - 1 { continue }
+                net[to].power = power - 1
+                levels[(power - 1).to_u64()].push(to.to_u32())
+            }
+        }
+    }
+    for s in net {
+        let block = g.gadgets.wire(s.power.to_u8(), s.shape)
+        if block == s.block { continue }
+        g.alter(s.at.x, s.at.y, s.at.z, block)
+        g.spark(s.at.x, s.at.y, s.at.z, true)
+    }
+    net.len()
+}

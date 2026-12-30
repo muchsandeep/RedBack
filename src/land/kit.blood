@@ -1,0 +1,329 @@
+/// What data/buildings.bin contains: the parts that buildings consist of and how they are put
+/// together. tools/buildgen makes it.
+namespace redback
+
+/// A block of Java Edition, which is what the rules speak of.
+@derive(Copy) pub struct Brick {
+    /// The block after each number of quarter turns, first as it is and then mirrored.
+    pub turned: [u16; 8],
+    pub name: u16,
+    /// Whether it has water in it.
+    pub wet: bool,
+    pub air: bool,
+    pub liquid: bool,
+    /// Whether water around it fills it too.
+    pub soaks: bool,
+    /// What its block entity needs to know, if anything.
+    pub topic: Option<Topic>,
+    pub detail: u16,
+    /// The state that the Nether has in its place, or 0.
+    pub darker: u16,
+}
+
+/// Where a template joins others.
+@derive(Copy) pub struct Joint {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    /// The side it faces, the side that is its top and whether the other may have another top.
+    pub front: u8,
+    pub top: u8,
+    pub rolls: bool,
+    /// Higher ones are tried first, and what they joined goes on first.
+    pub select: i32,
+    pub place: i32,
+    /// Its name, the name it looks for and the pool it takes from.
+    pub name: u16,
+    pub target: u16,
+    pub pool: u16,
+}
+
+/// A creature, a spawner or the loot of a chest in a template.
+@derive(Copy) pub struct Extra { pub x: i32, pub y: i32, pub z: i32, pub topic: Topic, pub value: u16 }
+
+/// A template. Its blocks are runs of numbers in one of its palettes, in the order y, x, z.
+pub struct Form {
+    pub width: i32,
+    pub height: i32,
+    pub depth: i32,
+    pub joints: Vec<Joint>,
+    pub extras: Vec<Extra>,
+    /// Runs of `SKIP` leave what is there.
+    pub runs: Vec<(u16, u16)>,
+    pub palettes: Vec<Vec<u16>>,
+}
+pub const SKIP: u16 = 0xFFFF
+
+/// Pieces to choose from.
+@derive(Copy) pub struct Pool {
+    pub fallback: Option<u16>,
+    /// The number of elements when each counts as often as its weight says.
+    pub total: i32,
+    pub first: u32,
+    pub count: u32,
+    /// The height of its tallest element.
+    pub tall: i32,
+}
+/// The pool with nothing in it, which stands for no pool.
+pub const EMPTY_POOL: u16 = 0
+
+@derive(Copy) pub struct Element {
+    pub part: Part,
+    /// Whether each column of it follows the ground.
+    pub follows: bool,
+    /// Whether the next element belongs to this one.
+    pub more: bool,
+    pub weight: i32,
+    pub value: u16,
+    pub rules: u16,
+}
+
+@derive(Copy, std.Eq) pub enum Match {
+    Always,
+    /// This block, with a chance.
+    Block { name: u16, chance: f32 },
+    State(u16),
+    Tag(u16),
+}
+@derive(Copy) pub struct Rule {
+    pub what: Match,
+    /// The block that must have been there: ice or water.
+    pub over: Option<u16>,
+    /// A chance that goes from one to the other over so many blocks upwards, or 0 blocks.
+    pub low: f32,
+    pub high: f32,
+    pub over_blocks: i32,
+    pub to: u16,
+}
+
+/// How a step wears a building.
+@derive(Copy, std.Eq) pub enum Step {
+    Rules,
+    /// Leaves only this share of the blocks.
+    Rot(f32),
+    /// Leaves bedrock alone.
+    Protect,
+    /// The rules for only so many blocks.
+    Few(i32),
+}
+pub struct Wearing { pub step: Step, pub tag: Option<u16>, pub rules: Vec<Rule> }
+
+/// How a building that is put together from pools begins.
+pub struct Outline {
+    pub pool: u16,
+    /// The joint of the first piece that is put at the start, or its corner.
+    pub joint: Option<u16>,
+    pub depth: i32,
+    pub far: i32,
+    pub lowest: i32,
+    pub highest: i32,
+    pub padding: i32,
+    pub on_ground: bool,
+    /// Whether pieces leave room for what stands on top of them.
+    pub expand: bool,
+    pub adapt: Adapt,
+    pub dry: bool,
+    /// Pools that stand for others: groups of choices, each with its weight.
+    pub aliases: Vec<Vec<(i32, Vec<(u16, u16)>)>>,
+}
+
+pub struct Kit {
+    pub bricks: Vec<Brick>,
+    pub forms: Vec<Form>,
+    pools: Vec<Pool>,
+    elements: Vec<Element>,
+    wearings: Vec<Vec<Wearing>>,
+    outlines: Vec<Outline>,
+    tags: Vec<Vec<u16>>,
+}
+
+// Little-endian numbers.
+@inline priv fn n8(d: [u8], at: u64) -> i32 { d[at].to_i32() }
+@inline priv fn n16(d: [u8], at: u64) -> u16 { std.bytes.load_u16_le(d, at) }
+@inline priv fn n32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+@inline priv fn i32_of(d: [u8], at: u64) -> i32 { std.bytes.load_u32_le(d, at).to_i32() }
+@inline priv fn f32_of(d: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d, at)) }
+priv fn word_of(v: u16) -> Option<u16> { if v == 0xFFFF { .None } else { .Some(v) } }
+
+/// Where a table is, and how many entries it has.
+priv fn kit_table(d: [u8], t: u64) -> (u64, u64) { (n32(d, t * 8).to_u64(), n32(d, t * 8 + 4).to_u64()) }
+/// Where an entry is, in a table whose entries have different sizes.
+pub fn kit_entry(d: [u8], t: u64, i: u64) -> u64 { n32(d, kit_table(d, t).0 + i * 4).to_u64() }
+pub fn kit_count(d: [u8], t: u64) -> u64 { kit_table(d, t).1 }
+
+/// `d` is what data/buildings.bin contains.
+pub fn Kit.parse(d: [u8]) -> Kit {
+    let bricks: Vec<Brick> = []
+    let (states, count) = kit_table(d, 0)
+    for i in 0..count { bricks.push(brick_of(d[states + i * 24..states + i * 24 + 24])) }
+    let forms: Vec<Form> = []
+    for i in 0..kit_count(d, 1) { forms.push(form_of(d, kit_entry(d, 1, i))) }
+    let pools: Vec<Pool> = []
+    for i in 0..kit_count(d, 2) {
+        let p = kit_entry(d, 2, i)
+        pools.push(Pool { fallback: word_of(n16(d, p)), total: n16(d, p + 2).to_i32(), first: n32(d, p + 4), count: n32(d, p + 8), tall: 0 })
+    }
+    let elements: Vec<Element> = []
+    let (first, many) = kit_table(d, 3)
+    for i in 0..many {
+        let e = first + i * 12
+        let part: Part = match d[e] { 1 => .Single, 2 => .Legacy, 3 => .Feature, _ => .Empty }
+        elements.push(Element { part, follows: d[e + 1] != 0, more: d[e + 2] != 0, weight: n16(d, e + 4).to_i32(), value: n16(d, e + 6), rules: n16(d, e + 8) })
+    }
+    let wearings: Vec<Vec<Wearing>> = []
+    for i in 0..kit_count(d, 4) { wearings.push(wearings_of(d, kit_entry(d, 4, i))) }
+    let outlines: Vec<Outline> = []
+    for i in 0..kit_count(d, 5) { outlines.push(outline_of(d, kit_entry(d, 5, i))) }
+    let tags: Vec<Vec<u16>> = []
+    for i in 0..kit_count(d, 8) {
+        let p = kit_entry(d, 8, i)
+        let names: Vec<u16> = []
+        for k in 0..n32(d, p).to_u64() { names.push(n16(d, p + 4 + k * 2)) }
+        tags.push(move names)
+    }
+    let k = Kit { bricks: move bricks, forms: move forms, pools: move pools, elements: move elements, wearings: move wearings, outlines: move outlines, tags: move tags }
+    for i in 0..k.pools.len() { k.pools[i].tall = k.tallest(k.pools[i]) }
+    k
+}
+
+priv fn brick_of(r: [u8]) -> Brick {
+    let turned: [u16; 8] = [0; 8]
+    for i in 0..8u64 { turned[i] = n16(r, i * 2) }
+    Brick {
+        turned, name: n16(r, 16), wet: r[18] & 1 != 0, air: r[18] & 2 != 0, liquid: r[18] & 4 != 0, soaks: r[18] & 8 != 0,
+        topic: match r[19] { 1 => .Some(.Bed), 2 => .Some(.Pot), 3 => .Some(.Banner), _ => .None }, detail: n16(r, 20), darker: n16(r, 22),
+    }
+}
+
+priv fn form_of(d: [u8], f: u64) -> Form {
+    let locals = n32(d, f + 8).to_u64()
+    let at = f + 24
+    let joints: Vec<Joint> = []
+    for _ in 0..n32(d, f + 12) {
+        joints.push(Joint {
+            x: n8(d, at), y: n8(d, at + 1), z: n8(d, at + 2), front: d[at + 3], top: d[at + 4], rolls: d[at + 5] != 0,
+            select: d[at + 6].to_i8().to_i32(), place: d[at + 7].to_i8().to_i32(), name: n16(d, at + 8), target: n16(d, at + 10), pool: n16(d, at + 12),
+        })
+        at += 16
+    }
+    let extras: Vec<Extra> = []
+    for _ in 0..n32(d, f + 16) {
+        let topic: Topic = match d[at + 3] { 2 => .Lives, 3 => .Spawns, _ => .Loot }
+        extras.push(Extra { x: n8(d, at), y: n8(d, at + 1), z: n8(d, at + 2), topic, value: n16(d, at + 4) })
+        at += 8
+    }
+    let runs: Vec<(u16, u16)> = []
+    for _ in 0..n32(d, f + 20) {
+        runs.push((n16(d, at), n16(d, at + 2)))
+        at += 4
+    }
+    let palettes: Vec<Vec<u16>> = []
+    for _ in 0..n16(d, f + 6) {
+        let states: Vec<u16> = []
+        for _ in 0..locals {
+            states.push(n16(d, at))
+            at += 2
+        }
+        palettes.push(move states)
+    }
+    Form {
+        width: n16(d, f).to_i32(), height: n16(d, f + 2).to_i32(), depth: n16(d, f + 4).to_i32(),
+        joints: move joints, extras: move extras, runs: move runs, palettes: move palettes,
+    }
+}
+
+priv fn wearings_of(d: [u8], from: u64) -> Vec<Wearing> {
+    let all: Vec<Wearing> = []
+    let p = from + 4
+    for _ in 0..n32(d, from) {
+        let rules: Vec<Rule> = []
+        let many = n16(d, p + 2).to_u64()
+        for i in 0..many {
+            let r = p + 12 + i * 36
+            let name = n16(d, r + 2)
+            let what: Match = match n16(d, r) { 0 => .Always, 1 => .Block { name, chance: f32_of(d, r + 4) }, 2 => .State(name), _ => .Tag(name) }
+            rules.push(Rule {
+                what, over: if n16(d, r + 8) == 0 { .None } else { .Some(n16(d, r + 10)) }, to: n16(d, r + 16),
+                low: f32_of(d, r + 20), high: f32_of(d, r + 24), over_blocks: i32_of(d, r + 32),
+            })
+        }
+        let step: Step = match n16(d, p) { 0 => .Rules, 1 => .Rot(f32_of(d, p + 8)), 2 => .Protect, _ => .Few(n16(d, p + 6).to_i32()) }
+        all.push(Wearing { step, tag: word_of(n16(d, p + 4)), rules: move rules })
+        p += 12 + many * 36
+    }
+    all
+}
+
+priv const ADAPTS: [Adapt; 5] = [.Not, .Thin, .Box, .Bury, .Encapsulate]
+
+priv fn outline_of(d: [u8], p: u64) -> Outline {
+    let aliases: Vec<Vec<(i32, Vec<(u16, u16)>)>> = []
+    let at = p + 32
+    for _ in 0..n32(d, p + 28) {
+        let choices: Vec<(i32, Vec<(u16, u16)>)> = []
+        let many = n32(d, at)
+        at += 8
+        for _ in 0..many {
+            let pairs: Vec<(u16, u16)> = []
+            for k in 0..n32(d, at + 4).to_u64() { pairs.push((n16(d, at + 8 + k * 4), n16(d, at + 10 + k * 4))) }
+            let weight = i32_of(d, at)
+            at += 8 + pairs.len() * 4
+            choices.push((weight, move pairs))
+        }
+        aliases.push(move choices)
+    }
+    Outline {
+        pool: n16(d, p), joint: word_of(n16(d, p + 2)), depth: i32_of(d, p + 4), far: i32_of(d, p + 8), lowest: i32_of(d, p + 12), highest: i32_of(d, p + 16),
+        padding: i32_of(d, p + 20), on_ground: d[p + 24] != 0, expand: d[p + 25] != 0, adapt: ADAPTS[d[p + 26].to_u64()], dry: d[p + 27] != 0, aliases: move aliases,
+    }
+}
+
+@inline pub fn Kit.brick(k: Kit, s: u16) -> Brick { k.bricks[s.to_u64()] }
+/// The block after a turn by `turn` times 90 degrees, before which it may be mirrored.
+@inline pub fn Kit.block(k: Kit, s: u16, mirror: bool, turn: i32) -> u16 { k.bricks[s.to_u64()].turned[turn.to_u64() + (if mirror { 4 } else { 0 })] }
+pub fn Kit.form(k: Kit, n: u32) -> view Form from { k } { k.forms[n.to_u64()] }
+pub fn Kit.pool(k: Kit, n: u16) -> Pool { k.pools[n.to_u64()] }
+pub fn Kit.element(k: Kit, n: u32) -> Element { k.elements[n.to_u64()] }
+pub fn Kit.outline(k: Kit, n: u32) -> view Outline from { k } { k.outlines[n.to_u64()] }
+pub fn Kit.wearings(k: Kit, n: u32) -> [Wearing] from { k } { k.wearings[n.to_u64()] }
+/// Whether the block with a name belongs to a tag.
+pub fn Kit.tagged(k: Kit, tag: u16, name: u16) -> bool { k.tags[tag.to_u64()].any { n => n == name } }
+
+// Turning things around. The sides are 0 down, 1 up, 2 north, 3 south, 4 west and 5 east.
+
+pub const NORTH: u8 = 2
+pub const SOUTH: u8 = 3
+pub const WEST: u8 = 4
+pub const EAST: u8 = 5
+
+/// The steps to the six sides.
+pub const SIDE_X: [i32; 6] = [0, 0, 0, 0, -1, 1]
+pub const SIDE_Y: [i32; 6] = [-1, 1, 0, 0, 0, 0]
+pub const SIDE_Z: [i32; 6] = [0, 0, -1, 1, 0, 0]
+
+/// A side after a number of quarter turns to the right.
+pub fn turned_side(side: u8, turn: i32) -> u8 {
+    let s = side
+    for _ in 0..turn { s = match s { NORTH => EAST, EAST => SOUTH, SOUTH => WEST, WEST => NORTH, _ => s } }
+    s
+}
+/// A step along x and z after a turn.
+@inline pub fn turned_step(x: i32, z: i32, turn: i32) -> (i32, i32) { match turn { 0 => (x, z), 1 => (-z, x), 2 => (-x, -z), _ => (z, -x) } }
+
+/// Whether a template that follows the ground changes any block above or below a place.
+pub fn Kit.covers(k: Kit, p: Piece, x: i32, z: i32) -> bool {
+    let f = k.form(p.value)
+    let (lx, lz) = turned_step(x - p.x, z - p.z, 4 - p.turn & 3)
+    if lx < 0 || lx >= f.width || lz < 0 || lz >= f.depth { return false }
+    let layer = f.width * f.depth
+    let spot = lx * f.depth + lz
+    let n = 0i32
+    for (which, long) in f.runs {
+        let end = n + long.to_i32()
+        // The first place at or after the start of the run that is in this column.
+        if which != SKIP && n + (spot - n % layer + layer) % layer < end { return true }
+        n = end
+    }
+    false
+}
+

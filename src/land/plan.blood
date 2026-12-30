@@ -1,0 +1,147 @@
+/// The plans of buildings: their pieces and where they stand. Everything about a building is settled
+/// before any of its blocks are placed, so all chunks agree about it.
+namespace redback
+
+/// The first and the last block along each axis.
+@derive(Copy, std.Eq) pub struct Extent { pub x0: i32 = 0, pub y0: i32 = 0, pub z0: i32 = 0, pub x1: i32 = 0, pub y1: i32 = 0, pub z1: i32 = 0 }
+
+pub fn Extent.touches(a: Extent, b: Extent) -> bool {
+    a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0 && a.z0 <= b.z1 && a.z1 >= b.z0
+}
+pub fn Extent.holds(e: Extent, x: i32, y: i32, z: i32) -> bool { x >= e.x0 && x <= e.x1 && y >= e.y0 && y <= e.y1 && z >= e.z0 && z <= e.z1 }
+/// Whether it is at most `reach` blocks away from a chunk.
+pub fn Extent.near(e: Extent, cx: i32, cz: i32, reach: i32) -> bool {
+    e.x1 >= cx * 16 - reach && e.x0 <= cx * 16 + 15 + reach && e.z1 >= cz * 16 - reach && e.z0 <= cz * 16 + 15 + reach
+}
+/// The smallest box around two.
+pub fn Extent.joined(a: Extent, b: Extent) -> Extent {
+    Extent {
+        x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), z0: std.num.min(a.z0, b.z0),
+        x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1), z1: std.num.max(a.z1, b.z1),
+    }
+}
+pub fn Extent.shifted(e: Extent, dy: i32) -> Extent { Extent { y0: e.y0 + dy, y1: e.y1 + dy, ..e } }
+
+/// What a piece is, which says how it is put up.
+@derive(Copy, std.Eq) pub enum Part {
+    /// Nothing that could take part in a building.
+    Empty,
+    /// A template from a pool. Air in the second kind changes nothing.
+    Single,
+    Legacy,
+    /// Something that grows or a heap of blocks, by its name.
+    Feature,
+    /// A template that is not from a pool.
+    Form,
+    /// A chest in the sand. The value is its table of loot.
+    Treasure,
+    // The rest is drawn block by block.
+    Temple(Temple),
+    Mine(Mine),
+    /// Rooms of strongholds.
+    Hold(Hold),
+    /// Parts of ocean monuments.
+    Sea(Sea),
+    /// Parts of the fortresses in the Nether.
+    Fort(Fort),
+}
+
+/// How a template that is not from a pool is worn by age.
+@derive(Copy, std.Eq) pub enum Wear {
+    None,
+    ColdRuin,
+    WarmRuin,
+    /// A portal with so many tenths of moss, somewhere cold or in the Nether.
+    Portal { moss: i32, cold: bool, deep: bool },
+}
+
+/// The number of no list of rules and of no name.
+pub const NO_WORD: u32 = 0xFFFF
+
+@derive(Copy) pub struct Piece {
+    pub part: Part,
+    pub value: u32 = 0,
+    /// Where the corner of the template goes, and how it is turned and mirrored.
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub z: i32 = 0,
+    /// A number of turns to the right.
+    pub turn: i32 = 0,
+    /// The side that the front of a piece faces that is drawn block by block.
+    pub front: u8 = NORTH,
+    pub mirror: bool = false,
+    /// The rules that wear it.
+    pub rules: u32 = NO_WORD,
+    pub at: Extent = Extent {},
+    /// How far above its lowest block the ground is.
+    pub ground: i32 = 0,
+    /// Each of its columns follows the ground.
+    pub follows: bool = false,
+    /// The element of a pool it came from.
+    pub element: u32 = 0,
+    /// Air of the template is left out.
+    pub airless: bool = false,
+    pub wear: Wear = .None,
+    /// How many of a thousand blocks are left.
+    pub left: i32 = 1000,
+    /// More that only its kind knows about.
+    pub more: i32 = 0,
+    pub flags: i32 = 0,
+    pub depth: i32 = 0,
+}
+
+pub fn Piece.shift(mut p: Piece, dy: i32) {
+    p.y += dy
+    p.at = p.at.shifted(dy)
+}
+
+/// Where a piece joins another, with the height of the ground there.
+@derive(Copy) pub struct Junction { pub x: i32, pub y: i32, pub z: i32, pub piece: u64 }
+
+/// How the ground adapts to a building.
+@derive(Copy, std.Eq) pub enum Adapt { Not, Thin, Box, Bury, Encapsulate }
+
+pub struct Plan {
+    pub adapt: Adapt = .Not,
+    /// Whether what stands in water is dry.
+    pub dry: bool = false,
+    /// Whether it is a mansion, which stands on a foundation.
+    pub founded: bool = false,
+    pub pieces: Vec<Piece> = [],
+    pub junctions: Vec<Junction> = [],
+}
+
+/// The number of the first piece that touches a box.
+pub fn Plan.hit(p: Plan, e: Extent) -> Option<u64> {
+    for i in 0..p.pieces.len() { if p.pieces[i].at.touches(e) { return .Some(i) } }
+    .None
+}
+
+/// Moves everything up or down.
+pub fn Plan.shift(mut p: Plan, dy: i32) { for i in 0..p.pieces.len() { p.pieces[i].shift(dy) } }
+
+/// The lowest and the highest block.
+pub fn Plan.span(p: Plan) -> (i32, i32) {
+    let (low, high) = (1000i32, -1000i32)
+    for q in p.pieces {
+        low = std.num.min(low, q.at.y0)
+        high = std.num.max(high, q.at.y1)
+    }
+    (low, high)
+}
+
+/// Lowers something that belongs below the ground to a random height below the sea.
+pub fn Plan.bury(mut p: Plan, mut r: Java) {
+    let (low, high) = p.span()
+    let top = high - low + 2 + BOTTOM
+    if top < 53 { top += r.below(53 - top) }
+    p.shift(top - high)
+}
+
+/// Whether a piece stands on the ground of a place, which is at `y`.
+pub fn Plan.stands_at(p: Plan, kit: Kit, x: i32, y: i32, z: i32) -> bool {
+    p.pieces.any { q =>
+        q.part != .Feature && x >= q.at.x0 && x <= q.at.x1 && z >= q.at.z0 && z <= q.at.z1
+            && if q.follows { kit.covers(q, x, z) } else { q.at.y1 >= y - 1 && q.at.y0 <= y + 12 }
+    }
+}

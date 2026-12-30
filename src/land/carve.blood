@@ -1,0 +1,273 @@
+/// Caves and canyons that wind through the land from chunk to chunk.
+namespace redback
+
+/// How many chunks away a cave can start.
+priv const CAVE_REACH: i32 = 8
+priv const LONGEST: i32 = 112
+/// The lava at the bottom of the caves in the Nether.
+priv const DEEP_LAVA: i32 = 31
+priv const PI32: f32 = 3.1415927
+priv const QUARTER_TURN: f32 = 1.5707964
+
+/// What a task needs: the sines the game uses, a bit for each block that is carved already, and the
+/// widths of a canyon.
+pub struct Carver { sines: Vec<f32>, done: Vec<u32>, widths: Vec<f32>, cx: i32 = 0, cz: i32 = 0 }
+
+pub fn Carver.new() -> Carver {
+    let sines: Vec<f32> = []
+    for i in 0..65536i32 { sines.push((i.to_f64() * 3.141592653589793 * 2.0 / 65536.0).sin().to_f32()) }
+    Carver { sines: move sines, done: Vec.filled(3072, 0), widths: Vec.filled(384, 0.0f32) }
+}
+
+priv fn Carver.sine(c: Carver, v: f32) -> f32 { c.sines[((v * 10430.378).to_i32() & 65535).to_u64()] }
+priv fn Carver.cosine(c: Carver, v: f32) -> f32 { c.sines[((v * 10430.378 + 16384.0).to_i32() & 65535).to_u64()] }
+
+/// Whether caves cut through a block.
+priv fn is_carvable(b: u16) -> bool {
+    match b {
+        BLOCK_STONE | BLOCK_DEEPSLATE | BLOCK_WATER | BLOCK_DIRT | BLOCK_GRASS_BLOCK | BLOCK_SAND | BLOCK_SANDSTONE | BLOCK_GRAVEL
+            | BLOCK_TUFF | BLOCK_GRANITE | BLOCK_COARSE_DIRT | BLOCK_PODZOL | BLOCK_MYCELIUM | BLOCK_MUD | BLOCK_RED_SAND
+            | BLOCK_RED_SANDSTONE | BLOCK_CALCITE | BLOCK_SNOW | BLOCK_POWDER_SNOW | BLOCK_PACKED_ICE | BLOCK_HARDENED_CLAY
+            | BLOCK_WHITE_TERRACOTTA | BLOCK_ORANGE_TERRACOTTA | BLOCK_YELLOW_TERRACOTTA | BLOCK_BROWN_TERRACOTTA | BLOCK_RED_TERRACOTTA
+            | BLOCK_LIGHT_GRAY_TERRACOTTA | BLOCK_NETHERRACK | BLOCK_BASALT | BLOCK_BLACKSTONE | BLOCK_SOUL_SAND | BLOCK_SOUL_SOIL
+            | BLOCK_CRIMSON_NYLIUM | BLOCK_WARPED_NYLIUM | BLOCK_NETHER_WART_BLOCK | BLOCK_WARPED_WART_BLOCK | BLOCK_COPPER_ORE
+            | BLOCK_DEEPSLATE_IRON_ORE | BLOCK_RAW_COPPER_BLOCK | BLOCK_RAW_IRON_BLOCK => true,
+        _ => false,
+    }
+}
+
+/// The random numbers of what starts in a chunk.
+@overflow(wrap) pub fn Java.of_chunk(seed: u64, x: i32, z: i32) -> Java {
+    let r = Java.new(seed)
+    let a = x.to_u64() * r.long()
+    let b = z.to_u64() * r.long()
+    Java.new(a ^ b ^ seed)
+}
+
+/// Carves all caves and canyons that reach the chunk of `s`.
+pub fn Carver.run(mut c: Carver, g: Ground, mut m: Memory, mut water: Aquifer, mut s: Surface, seed: u64) {
+    for i in 0..c.done.len() { c.done[i] = 0 }
+    c.cx = s.cx
+    c.cz = s.cz
+    for x in c.cx - CAVE_REACH..c.cx + CAVE_REACH + 1 {
+        for z in c.cz - CAVE_REACH..c.cz + CAVE_REACH + 1 {
+            if s.deep {
+                c.deep_caves(g, mut m, mut water, mut s, seed, x, z)
+                continue
+            }
+            for kind in 0u64..3 {
+                let r = Java.of_chunk(seed.wrapping_add(kind), x, z)
+                let chance = r.short().to_f64()
+                if kind == 0 && chance <= 0.15000000596046448 { c.caves(g, mut m, mut water, mut s, mut r, x * 16, z * 16, 180) }
+                if kind == 1 && chance <= 0.07000000029802322 { c.caves(g, mut m, mut water, mut s, mut r, x * 16, z * 16, 47) }
+                if kind == 2 && chance <= 0.009999999776482582 { c.canyon(g, mut m, mut water, mut s, mut r, x * 16, z * 16) }
+            }
+        }
+    }
+}
+
+/// How a tunnel continues.
+@derive(Copy) priv struct Way { x: f64, y: f64, z: f64, yaw: f32, pitch: f32, bend: f32 = 0.0, climb: f32 = 0.0 }
+/// How a tunnel is shaped: its width and height, how thick it is, and where its floor is.
+@derive(Copy) priv struct Bore { wide: f64, tall: f64, stretch: f64, thick: f32, floor: f64 }
+
+/// The caves that start in a chunk of the Nether.
+priv fn Carver.deep_caves(mut c: Carver, g: Ground, mut m: Memory, mut water: Aquifer, mut s: Surface, seed: u64, cx: i32, cz: i32) {
+    let r = Java.of_chunk(seed, cx, cz)
+    if r.short().to_f64() > 0.20000000298023224 { return }
+    let most = r.below(10) + 1
+    let some = r.below(most) + 1
+    for _ in 0..r.below(some) {
+        let x = (cx * 16 + r.below(16)).to_f64()
+        let y = r.between(0, 126).to_f64()
+        let z = (cz * 16 + r.below(16)).to_f64()
+        let floor = -(0.7f32.to_f64())
+        let arms = 1i32
+        if r.below(4) == 0 {
+            let size = 1.0 + r.short() * 6.0
+            let radius = 1.5 + (c.sine(QUARTER_TURN) * size).to_f64()
+            c.hollow(g, mut m, mut water, mut s, x + 1.0, y, z, radius, radius * 0.5, floor, false)
+            arms += r.below(4)
+        }
+        for _ in 0..arms {
+            let yaw = r.short() * (PI32 * 2.0)
+            let pitch = (r.short() - 0.5) / 4.0
+            let wide = r.short() * 2.0
+            let thick = (wide + r.short()) * 2.0
+            let end = LONGEST - r.below(28)
+            c.tunnel(g, mut m, mut water, mut s, r.long(), Way { x, y, z, yaw, pitch }, Bore { wide: 1.0, tall: 1.0, stretch: 5.0, thick, floor }, 0, end)
+        }
+    }
+}
+
+priv fn Carver.caves(mut c: Carver, g: Ground, mut m: Memory, mut water: Aquifer, mut s: Surface, mut r: Java, bx: i32, bz: i32, high: i32) {
+    let most = r.below(15) + 1
+    let some = r.below(most) + 1
+    for _ in 0..r.below(some) {
+        let x = (bx + r.below(16)).to_f64()
+        let y = r.between(-56, high).to_f64()
+        let z = (bz + r.below(16)).to_f64()
+        let wide = r.span(0.7, 1.4).to_f64()
+        let tall = r.span(0.8, 1.3).to_f64()
+        let floor = r.span(-1.0, -0.4).to_f64()
+        let arms = 1i32
+        if r.below(4) == 0 {
+            let flat = r.span(0.1, 0.9).to_f64()
+            let size = 1.0 + r.short() * 6.0
+            let radius = 1.5 + (c.sine(QUARTER_TURN) * size).to_f64()
+            c.hollow(g, mut m, mut water, mut s, x + 1.0, y, z, radius, radius * flat, floor, false)
+            arms += r.below(4)
+        }
+        for _ in 0..arms {
+            let yaw = r.short() * (PI32 * 2.0)
+            let pitch = (r.short() - 0.5) / 4.0
+            let thick = r.short() * 2.0
+            thick += r.short()
+            if r.below(10) == 0 {
+                let more = r.short()
+                thick *= more * r.short() * 3.0 + 1.0
+            }
+            let end = LONGEST - r.below(28)
+            c.tunnel(g, mut m, mut water, mut s, r.long(), Way { x, y, z, yaw, pitch }, Bore { wide, tall, stretch: 1.0, thick, floor }, 0, end)
+        }
+    }
+}
+
+/// Goes one step ahead.
+priv fn Carver.step(c: Carver, mut w: Way) {
+    let flat = c.cosine(w.pitch)
+    w.x += (c.cosine(w.yaw) * flat).to_f64()
+    w.y += c.sine(w.pitch).to_f64()
+    w.z += (c.sine(w.yaw) * flat).to_f64()
+}
+/// Changes the direction at random.
+priv fn Way.bend(mut w: Way, mut r: Java) {
+    let (c1, c2) = (r.short(), r.short())
+    w.climb += (c1 - c2) * r.short() * 2.0
+    let (b1, b2) = (r.short(), r.short())
+    w.bend += (b1 - b2) * r.short() * 4.0
+}
+
+priv fn Carver.tunnel(mut c: Carver, g: Ground, mut m: Memory, mut water: Aquifer, mut s: Surface, seed: u64, start: Way, b: Bore, from: i32, to: i32) {
+    let r = Java.new(seed)
+    let fork_at = r.below(to / 2) + to / 4
+    let steady = r.below(6) == 0
+    let w = start
+    for i in from..to {
+        let radius = 1.5 + (c.sine(PI32 * i.to_f32() / to.to_f32()) * b.thick).to_f64()
+        c.step(mut w)
+        w.pitch *= if steady { 0.92 } else { 0.7 }
+        w.pitch += w.climb * 0.1
+        w.yaw += w.bend * 0.1
+        w.climb *= 0.9
+        w.bend *= 0.75
+        w.bend(mut r)
+        if i == fork_at && b.thick > 1.0 {
+            for turn in [-QUARTER_TURN, QUARTER_TURN] {
+                let own = r.long()
+                let thick = r.short() * 0.5 + 0.5
+                c.tunnel(g, mut m, mut water, mut s, own, Way { x: w.x, y: w.y, z: w.z, yaw: w.yaw + turn, pitch: w.pitch / 3.0 }, Bore { stretch: 1.0, thick, ..b }, i, to)
+            }
+            return
+        }
+        if r.below(4) == 0 { continue }
+        if !c.reaches(w, i, to, b.thick) { return }
+        c.hollow(g, mut m, mut water, mut s, w.x, w.y, w.z, radius * b.wide, radius * b.stretch * b.tall, b.floor, false)
+    }
+}
+
+priv fn Carver.canyon(mut c: Carver, g: Ground, mut m: Memory, mut water: Aquifer, mut s: Surface, mut first: Java, bx: i32, bz: i32) {
+    let x = (bx + first.below(16)).to_f64()
+    let y = first.between(10, 67).to_f64()
+    let z = (bz + first.below(16)).to_f64()
+    let yaw = first.short() * (PI32 * 2.0)
+    let pitch = first.span(-0.125, 0.125)
+    let w = Way { x, y, z, yaw, pitch }
+    let wide = first.short() * 4.0
+    let thick = wide + first.short() * 2.0
+    let end = (LONGEST.to_f32() * first.span(0.75, 1.0)).to_i32()
+    let r = Java.new(first.long())
+    let width = 1.0f32
+    for i in 0..384u64 {
+        if i == 0 || r.below(3) == 0 {
+            let v = r.short()
+            width = 1.0 + v * r.short()
+        }
+        c.widths[i] = width * width
+    }
+    for i in 0..end {
+        let radius = 1.5 + (c.sine(i.to_f32() * PI32 / end.to_f32()) * thick).to_f64()
+        let across = radius * r.span(0.75, 1.0).to_f64()
+        let up = radius * 3.0 * r.span(0.75, 1.0).to_f64()
+        c.step(mut w)
+        w.pitch *= 0.7
+        w.pitch += w.climb * 0.05
+        w.yaw += w.bend * 0.05
+        w.climb *= 0.8
+        w.bend *= 0.5
+        w.bend(mut r)
+        if r.below(4) == 0 { continue }
+        if !c.reaches(w, i, end, thick) { return }
+        c.hollow(g, mut m, mut water, mut s, w.x, w.y, w.z, across, up, 0.0, true)
+    }
+}
+
+/// Whether the rest of a tunnel can still get to the chunk.
+priv fn Carver.reaches(c: Carver, w: Way, step: i32, to: i32, thick: f32) -> bool {
+    let dx = w.x - (c.cx * 16 + 8).to_f64()
+    let dz = w.z - (c.cz * 16 + 8).to_f64()
+    let left = (to - step).to_f64()
+    let far = (thick + 2.0 + 16.0).to_f64()
+    dx * dx + dz * dz - left * left <= far * far
+}
+
+/// Carves an ellipsoid. That of a cave has a floor, and the sides of a `canyon` have ledges.
+priv fn Carver.hollow(mut c: Carver, g: Ground, mut m: Memory, mut water: Aquifer, mut s: Surface, x: f64, y: f64, z: f64, across: f64, up: f64, floor: f64, canyon: bool) {
+    let (bx, bz) = (c.cx * 16, c.cz * 16)
+    let far = 16.0 + across * 2.0
+    if (x - (bx + 8).to_f64()).abs() > far || (z - (bz + 8).to_f64()).abs() > far { return }
+    let x0 = std.num.clamp((x - across).floor().to_i32() - bx - 1, 0, 15)
+    let x1 = std.num.clamp((x + across).floor().to_i32() - bx, 0, 15)
+    let z0 = std.num.clamp((z - across).floor().to_i32() - bz - 1, 0, 15)
+    let z1 = std.num.clamp((z + across).floor().to_i32() - bz, 0, 15)
+    let low = std.num.max((y - up).floor().to_i32() - 1, if s.deep { 1 } else { -63 })
+    let high = std.num.min((y + up).floor().to_i32() + 1, if s.deep { 120 } else { 312 })
+    for i in x0..x1 + 1 {
+        let wx = bx + i
+        let dx = (wx.to_f64() + 0.5 - x) / across
+        for k in z0..z1 + 1 {
+            let wz = bz + k
+            let dz = (wz.to_f64() + 0.5 - z) / across
+            if dx * dx + dz * dz >= 1.0 { continue }
+            let grass = false
+            let h = high
+            while h > low {
+                let at = h
+                h -= 1
+                let dy = (at.to_f64() - 0.5 - y) / up
+                let skip = if canyon { (dx * dx + dz * dz) * c.widths[(at + 63).to_u64()].to_f64() + dy * dy / 6.0 >= 1.0 }
+                    else { dy <= floor || dx * dx + dy * dy + dz * dz >= 1.0 }
+                if skip { continue }
+                let place = (i | k << 4 | at + 64 << 8).to_u32()
+                let (word, bit) = ((place >> 5).to_u64(), 1u32 << (place & 31))
+                if c.done[word] & bit != 0 { continue }
+                c.done[word] = c.done[word] | bit
+                let here = s.get(wx, at, wz)
+                if here == BLOCK_GRASS_BLOCK || here == BLOCK_MYCELIUM { grass = true }
+                if is_carvable(here) { open_up(g, mut m, mut water, mut s, wx, at, wz, grass) }
+            }
+        }
+    }
+}
+
+priv fn open_up(g: Ground, mut m: Memory, mut water: Aquifer, mut s: Surface, x: i32, y: i32, z: i32, grass: bool) {
+    if s.deep {
+        s.put(x, y, z, if y <= DEEP_LAVA { BLOCK_LAVA } else { AIR })
+        return
+    }
+    let block = if y <= -56 { BLOCK_LAVA } else { water.fill(g, mut m, x, y, z, 0.0) ?? { return } }
+    s.put(x, y, z, block)
+    if grass && s.get(x, y - 1, z) == BLOCK_DIRT && s.cover(g, mut m, x, y - 1, z, if block == AIR { NO_WATER } else { y }) is .Some(cover) {
+        s.put(x, y - 1, z, cover)
+    }
+}

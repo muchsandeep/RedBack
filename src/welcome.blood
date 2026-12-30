@@ -1,0 +1,35 @@
+/// The generated data that every joining player gets.
+namespace redback
+
+/// Batches of packets that are the same for everybody.
+pub struct Welcome { pub pack_stack: Vec<u8>, pub before_start: Vec<u8>, pub after_start: Vec<u8>, pub definitions: Vec<u8> }
+
+/// Packets are stored without their number and size.
+priv fn stored(mut out: Buf, id: u32, name: str) needs { std.sys.Fs } fails { MissingData } {
+    let fields = data_file(name)?
+    out.packet(id) { mut b => b.raw(fields) }
+}
+
+pub struct MissingData { pub path: str }
+
+/// Reads a file of the folder with the generated data.
+pub fn data_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { MissingData } {
+    std.sys.Fs.read("data/$name.bin") catch { _ => { fail MissingData { path: "data/$name.bin" } } }
+}
+
+pub fn Welcome.load() -> Welcome needs { std.sys.Fs } fails { MissingData } {
+    let stack = Buf.new()
+    stored(mut stack, 7, "resource_pack_stack")?
+    let before = Buf.new()
+    stored(mut before, 313, "jigsaw_structure_data")?
+    stored(mut before, 337, "voxel_shapes")?
+    let after = Buf.new()
+    stored(mut after, 162, "item_registry")?
+    stored(mut after, 122, "biome_definition_list")?
+    stored(mut after, 119, "available_actor_identifiers")?
+    stored(mut after, 76, "available_commands")?
+    stored(mut after, 52, "crafting_data")?
+    stored(mut after, 302, "trim_data")?
+    stored(mut after, 145, "creative_content")?
+    Welcome { pack_stack: move stack.bytes, before_start: move before.bytes, after_start: move after.bytes, definitions: data_file("block_definitions")? }
+}

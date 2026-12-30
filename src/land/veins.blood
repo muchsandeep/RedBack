@@ -1,0 +1,247 @@
+/// What is hidden in the ground: ores, geodes, lakes of lava and springs.
+namespace redback
+
+/// A kind of ore.
+pub struct Ore {
+    pub block: u16,
+    /// Replaces deepslate.
+    pub deep: Option<u16>,
+    pub count: i32,
+    pub size: i32,
+    /// Its heights: all of them alike, or most in the middle.
+    pub low: i32,
+    pub high: i32,
+    pub peak: bool = false,
+    /// How many of a hundred blocks at caves are left out.
+    pub hidden: i32 = 0,
+}
+
+/// Places the parts of all veins that reach into the chunk from the one at `ox`, `oz`.
+pub fn Plot.ores(mut p: Plot, ox: i32, oz: i32) {
+    let r = Random.at(p.seed, ox, oz, 2)
+    p.vein(mut r, ox, oz, Ore { block: BLOCK_DIRT, deep: .Some(BLOCK_DIRT), count: 7, size: 33, low: 0, high: 160 })
+    p.vein(mut r, ox, oz, Ore { block: BLOCK_GRAVEL, deep: .Some(BLOCK_GRAVEL), count: 14, size: 33, low: -64, high: 319 })
+    for block in [BLOCK_GRANITE, BLOCK_DIORITE, BLOCK_ANDESITE] {
+        let more = if r.one_in(6) { 1i32 } else { 0 }
+        p.vein(mut r, ox, oz, Ore { block, deep: .Some(block), count: more, size: 64, low: 64, high: 128 })
+        p.vein(mut r, ox, oz, Ore { block, deep: .Some(block), count: 2, size: 64, low: 0, high: 60 })
+    }
+    p.vein(mut r, ox, oz, Ore { block: BLOCK_TUFF, deep: .Some(BLOCK_TUFF), count: 2, size: 64, low: -64, high: 0 })
+    let coal = Ore { block: BLOCK_COAL_ORE, deep: .Some(BLOCK_DEEPSLATE_COAL_ORE), count: 30, size: 17, low: 136, high: 319 }
+    p.vein(mut r, ox, oz, coal)
+    p.vein(mut r, ox, oz, Ore { count: 20, low: 0, high: 192, peak: true, hidden: 50, ..coal })
+    let iron = Ore { block: BLOCK_IRON_ORE, deep: .Some(BLOCK_DEEPSLATE_IRON_ORE), count: 10, size: 9, low: -24, high: 56, peak: true }
+    p.vein(mut r, ox, oz, Ore { count: 90, low: 80, high: 384, ..iron })
+    p.vein(mut r, ox, oz, iron)
+    p.vein(mut r, ox, oz, Ore { size: 4, low: -64, high: 72, peak: false, ..iron })
+    let gold = Ore { block: BLOCK_GOLD_ORE, deep: .Some(BLOCK_DEEPSLATE_GOLD_ORE), count: 4, size: 9, low: -64, high: 32, peak: true, hidden: 50 }
+    p.vein(mut r, ox, oz, gold)
+    let more_gold = r.below(2)
+    p.vein(mut r, ox, oz, Ore { count: more_gold, high: -48, peak: false, ..gold })
+    let redstone = Ore { block: BLOCK_REDSTONE_ORE, deep: .Some(BLOCK_DEEPSLATE_REDSTONE_ORE), count: 4, size: 8, low: -64, high: 15 }
+    p.vein(mut r, ox, oz, redstone)
+    p.vein(mut r, ox, oz, Ore { count: 8, low: -96, high: -32, peak: true, ..redstone })
+    let diamond = Ore { block: BLOCK_DIAMOND_ORE, deep: .Some(BLOCK_DEEPSLATE_DIAMOND_ORE), count: 7, size: 4, low: -144, high: 16, peak: true, hidden: 50 }
+    p.vein(mut r, ox, oz, diamond)
+    p.vein(mut r, ox, oz, Ore { count: 2, size: 8, low: -64, high: -4, peak: false, ..diamond })
+    let large = if r.one_in(9) { 1i32 } else { 0 }
+    p.vein(mut r, ox, oz, Ore { count: large, size: 12, hidden: 70, ..diamond })
+    p.vein(mut r, ox, oz, Ore { count: 4, size: 8, hidden: 100, ..diamond })
+    let lapis = Ore { block: BLOCK_LAPIS_ORE, deep: .Some(BLOCK_DEEPSLATE_LAPIS_ORE), count: 2, size: 7, low: -32, high: 32, peak: true }
+    p.vein(mut r, ox, oz, lapis)
+    p.vein(mut r, ox, oz, Ore { count: 4, low: -64, high: 64, peak: false, hidden: 100, ..lapis })
+    let (x, z) = (ox * 16 + 8, oz * 16 + 8)
+    let b = p.biome(x, p.floor(x, z), z)
+    let lumps = if p.biome(x, 20, z) == DRIPSTONE_CAVES { 20i32 } else { 10 }
+    p.vein(mut r, ox, oz, Ore { block: BLOCK_COPPER_ORE, deep: .Some(BLOCK_DEEPSLATE_COPPER_ORE), count: 16, size: lumps, low: -16, high: 112, peak: true })
+    if b == BADLANDS || b == WOODED_BADLANDS || b == ERODED_BADLANDS {
+        p.vein(mut r, ox, oz, Ore { count: 50, low: 32, high: 256, peak: false, hidden: 0, ..gold })
+    }
+    let mountain = match b {
+        WINDSWEPT_HILLS | WINDSWEPT_FOREST | WINDSWEPT_GRAVEL | JAGGED_PEAKS | FROZEN_PEAKS | SNOWY_SLOPES | GROVE | MEADOW | STONY_PEAKS | CHERRY_GROVE => true,
+        _ => false,
+    }
+    if mountain {
+        p.vein(mut r, ox, oz, Ore { block: BLOCK_EMERALD_ORE, deep: .Some(BLOCK_DEEPSLATE_EMERALD_ORE), count: 100, size: 3, low: -16, high: 480, peak: true })
+        p.vein(mut r, ox, oz, Ore { block: BLOCK_INFESTED_STONE, deep: .Some(BLOCK_INFESTED_DEEPSLATE), count: 14, size: 9, low: -64, high: 63 })
+    }
+}
+
+pub fn Plot.vein(mut p: Plot, mut all: Random, ox: i32, oz: i32, o: Ore) {
+    for _ in 0..o.count {
+        // Each vein has numbers of its own, so those that do not matter here cost nothing.
+        let r = Random.new(all.next())
+        let x = ox * 16 + r.below(16)
+        let z = oz * 16 + r.below(16)
+        let half = (o.high - o.low) / 2
+        let y = if o.peak { o.low + r.below(half + 1) + r.below(o.high - o.low - half + 1) } else { r.between(o.low, o.high) }
+        if y >= -68 && y <= 324 && p.near(x, z, o.size / 6 + 2) { p.lump(mut r, x, y, z, o) }
+    }
+}
+
+/// A row of balls that get thicker towards the middle.
+priv fn Plot.lump(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, o: Ore) {
+    let turn = r.unit() * std.f64.PI
+    let long = o.size.to_f64() / 8.0
+    let (ax, bx) = (x.to_f64() + turn.sin() * long, x.to_f64() - turn.sin() * long)
+    let (az, bz) = (z.to_f64() + turn.cos() * long, z.to_f64() - turn.cos() * long)
+    let ay = (y + r.below(3) - 2).to_f64()
+    let by = (y + r.below(3) - 2).to_f64()
+    // How many blocks are looked at depends on the chunk, so that has numbers of its own.
+    let own = Random.new(r.next())
+    let (west, north) = (p.cx * 16, p.cz * 16)
+    let count = o.size.to_f64()
+    let widest = count / 16.0 + 0.5
+    for step in 0..o.size {
+        let t = step.to_f64() / count
+        let (mx, my, mz) = (blend(ax, bx, t), blend(ay, by, t), blend(az, bz, t))
+        if (mx - west.to_f64() - 8.0).abs() > 9.0 + widest || (mz - north.to_f64() - 8.0).abs() > 9.0 + widest {
+            // Out of reach, but its size takes a random number.
+            let _ = r.next()
+            continue
+        }
+        let radius = (((std.f64.PI * t).sin() + 1.0) * r.unit() * count / 16.0 + 1.0) / 2.0
+        for i in std.num.max((mx - radius).floor().to_i32(), west)..std.num.min((mx + radius).floor().to_i32(), west + 15) + 1 {
+            let dx = (i.to_f64() + 0.5 - mx) / radius
+            if dx * dx >= 1.0 { continue }
+            for j in (my - radius).floor().to_i32()..(my + radius).floor().to_i32() + 1 {
+                let dy = (j.to_f64() + 0.5 - my) / radius
+                if dx * dx + dy * dy >= 1.0 { continue }
+                for k in std.num.max((mz - radius).floor().to_i32(), north)..std.num.min((mz + radius).floor().to_i32(), north + 15) + 1 {
+                    let dz = (k.to_f64() + 0.5 - mz) / radius
+                    if dx * dx + dy * dy + dz * dz >= 1.0 { continue }
+                    let there = p.get(i, j, k)
+                    let block = match there {
+                        BLOCK_STONE | BLOCK_GRANITE | BLOCK_DIORITE | BLOCK_ANDESITE | BLOCK_NETHERRACK => o.block,
+                        BLOCK_DEEPSLATE | BLOCK_TUFF => o.deep ?? there,
+                        _ => there,
+                    }
+                    if block == there { continue }
+                    if o.hidden > 0 && p.airy(i, j, k) && (o.hidden == 100 || own.below(100) < o.hidden) { continue }
+                    p.put(i, j, k, block)
+                }
+            }
+        }
+    }
+}
+
+/// The steps to the four sides, and none for a fifth.
+pub const STEP_X: [i32; 5] = [1, -1, 0, 0, 0]
+pub const STEP_Z: [i32; 5] = [0, 0, 1, -1, 0]
+
+/// Whether the bare land has an opening next to a block.
+pub fn Plot.airy(p: Plot, x: i32, y: i32, z: i32) -> bool {
+    p.bare(x, y + 1, z) == AIR || p.bare(x, y - 1, z) == AIR || p.bare(x + 1, y, z) == AIR
+        || p.bare(x - 1, y, z) == AIR || p.bare(x, y, z + 1) == AIR || p.bare(x, y, z - 1) == AIR
+}
+
+/// Whether nothing around a ball at the middle of the chunk is open.
+priv fn Plot.closed(p: Plot, x: i32, y: i32, z: i32, radius: i32) -> bool {
+    let open: u32 = 0
+    for k in 0i32..27 {
+        if k != 13 && is_open(p.bare(x + (k % 3 - 1) * radius, y + (k / 3 % 3 - 1) * radius, z + (k / 9 - 1) * radius)) { open += 1 }
+    }
+    open < 2
+}
+
+/// A hollow ball of amethyst in basalt and calcite.
+pub fn Plot.geode(mut p: Plot) {
+    let r = Random.at(p.seed, p.cx, p.cz, 5)
+    if !r.one_in(24) { return }
+    let (x, z) = (p.cx * 16 + 8, p.cz * 16 + 8)
+    let y = r.between(-58, 30)
+    if !p.closed(x, y, z, 7) { return }
+    let ax = r.unit() * 2.0 - 1.0
+    let az = r.unit() * 2.0 - 1.0
+    let salt = r.next()
+    let cracked = r.below(100) < 95
+    let way = r.unit() * std.f64.TAU
+    for i in -8..8i32 { for j in -8..8i32 { for k in -8..8i32 {
+        let (fx, fy, fz) = (i.to_f64() + ax, k.to_f64() * 1.1, j.to_f64() + az)
+        let far = (fx * fx + fy * fy + fz * fz).sqrt() + soft(salt, x + i, y + k, z + j, 4) * 1.4 - 0.7
+        if far > 7.2 || y + k <= -62 { continue }
+        // A crack leads inside.
+        let along = fx * way.cos() + fz * way.sin()
+        let beside = (fx * way.sin() - fz * way.cos()).abs() + fy.abs() * 0.5
+        let block = if far < 4.0 || (cracked && along > 0.0 && beside < 1.4) { AIR }
+            else if far < 5.2 { if r.below(1000) < 83 { BLOCK_BUDDING_AMETHYST } else { BLOCK_AMETHYST_BLOCK } }
+            else if far < 6.2 { BLOCK_CALCITE } else { BLOCK_SMOOTH_BASALT }
+        p.put(x + i, y + k, z + j, block)
+    } } }
+    for i in -5..6i32 { for j in -5..6i32 { for k in -5..4i32 {
+        if p.get(x + i, y + k, z + j) == BLOCK_BUDDING_AMETHYST { p.fill(x + i, y + k + 1, z + j, STATE_AMETHYST_UP) }
+    } } }
+}
+
+/// A pool of lava, mostly in caves and rarely on the surface.
+pub fn Plot.lake(mut p: Plot) {
+    let r = Random.at(p.seed, p.cx, p.cz, 6)
+    let deep = r.one_in(9)
+    if !deep && !r.one_in(200) { return }
+    let (x, z) = (p.cx * 16 + 8, p.cz * 16 + 8)
+    let surface = p.floor(x, z)
+    if p.top(x, z) != surface { return }
+    let y = if deep { r.between(-50, 50) } else { surface - 1 }
+    if deep && y > surface - 5 { return }
+    let salt = r.next()
+    let wide = 3.5 + r.unit() * 2.5
+    // Its sides and its ground have to be closed.
+    for digging in [false, true] {
+        for i in -7..8i32 { for j in -7..8i32 { for k in -4..5i32 {
+            let far = (i * i + j * j + k * k * 4).to_f64().sqrt() + soft(salt, x + i, y + k, z + j, 5) * 3.0 - 1.5
+            if far >= wide + 1.0 { continue }
+            let there = p.get(x + i, y + k, z + j)
+            if !digging {
+                if there == BLOCK_WATER || there == BLOCK_LAVA || there == BLOCK_BEDROCK { return }
+                if far >= wide && k <= 0 && !p.opaque(there) { return }
+            } else if far < wide { p.put(x + i, y + k, z + j, if k <= 0 { BLOCK_LAVA } else { AIR }) }
+            else if k <= 0 && there != BLOCK_BEDROCK { p.put(x + i, y + k, z + j, if y + k < 0 { BLOCK_DEEPSLATE } else { BLOCK_STONE }) }
+        } } }
+    }
+}
+
+pub fn is_rock(b: u16) -> bool {
+    match b {
+        BLOCK_STONE | BLOCK_GRANITE | BLOCK_DIORITE | BLOCK_ANDESITE | BLOCK_DEEPSLATE | BLOCK_TUFF | BLOCK_CALCITE | BLOCK_DIRT | BLOCK_DRIPSTONE_BLOCK => true,
+        _ => false,
+    }
+}
+
+/// Water and lava that come out of the walls of caves.
+pub fn Plot.springs(mut p: Plot) {
+    let r = Random.at(p.seed, p.cx, p.cz, 7)
+    for i in 0..45u64 {
+        let x = p.cx * 16 + r.below(16)
+        let z = p.cz * 16 + r.below(16)
+        let y = if i < 25 { r.between(-64, 192) } else {
+            let most = r.below(376) + 1
+            let some = r.below(most) + 8
+            r.below(some) - 64
+        }
+        if y <= -63 || y > p.floor(x, z) || !is_rock(p.bare(x, y + 1, z)) || !is_rock(p.bare(x, y - 1, z)) || !is_rock(p.bare(x, y, z)) { continue }
+        let (walls, gaps) = (0u32, 0u32)
+        for side in 0..4u64 {
+            let next = p.bare(x + STEP_X[side], y, z + STEP_Z[side])
+            if is_rock(next) { walls += 1 } else if next == AIR { gaps += 1 }
+        }
+        if walls == 3 && gaps == 1 { p.put(x, y, z, if i < 25 { BLOCK_WATER } else { BLOCK_LAVA }) }
+    }
+}
+
+/// A number from 0 to 1 that changes smoothly from place to place, in steps of `scale` blocks.
+pub fn soft(salt: u64, x: i32, y: i32, z: i32, scale: i32) -> f64 {
+    let wide = scale.to_f64()
+    let gx = (x.to_f64() / wide).floor().to_i32()
+    let gy = (y.to_f64() / wide).floor().to_i32()
+    let gz = (z.to_f64() / wide).floor().to_i32()
+    let u = (x - gx * scale).to_f64() / wide
+    let v = (y - gy * scale).to_f64() / wide
+    let w = (z - gz * scale).to_f64() / wide
+    let sum = 0.0f64
+    for corner in 0i32..8 {
+        let (i, j, k) = (corner & 1, corner >> 1 & 1, corner >> 2 & 1)
+        let r = Random.at(salt, gx + i, gz + k, (gy + j + 1000).to_u64())
+        sum += r.unit() * (if i == 1 { u } else { 1.0 - u }) * (if j == 1 { v } else { 1.0 - v }) * (if k == 1 { w } else { 1.0 - w })
+    }
+    sum
+}

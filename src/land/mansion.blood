@@ -1,0 +1,447 @@
+/// Woodland mansions: three floors on a grid of cells of 8 blocks. Corridors come first, then what
+/// is left over is divided into rooms, for each of which there are some templates.
+namespace redback
+
+// Cells of the plan of a floor.
+priv const CLEAR: i32 = 0
+priv const CORRIDOR: i32 = 1
+priv const ROOM: i32 = 2
+priv const START: i32 = 3
+priv const BLOCKED: i32 = 5
+
+// Cells of the rooms of a floor: the number of the room, then these.
+priv const NUMBER: i32 = 0xFFFF
+priv const SINGLE: i32 = 0x1_0000
+priv const LONG: i32 = 0x2_0000
+priv const LARGE: i32 = 0x4_0000
+priv const SIZES: i32 = 0xF_0000
+priv const ORIGIN: i32 = 0x10_0000
+priv const DOOR: i32 = 0x20_0000
+priv const STAIRWAY: i32 = 0x40_0000
+priv const HALLWAY: i32 = 0x80_0000
+
+priv const WIDE: i32 = 11
+/// The cell that the walls start from.
+priv const FROM_X: i32 = 8
+priv const FROM_Z: i32 = 5
+
+/// The door of a room.
+@derive(Copy, std.Eq) priv enum Entry { Nowhere, Hidden, At(u8) }
+
+@derive(Copy) priv struct Grid { cells: [i32; 121] = [0; 121] }
+
+priv fn Grid.at(g: Grid, x: i32, z: i32) -> i32 { if x < 0 || z < 0 || x >= WIDE || z >= WIDE { BLOCKED } else { g.cells[(z * WIDE + x).to_u64()] } }
+/// The cell on a side of another.
+priv fn Grid.by(g: Grid, x: i32, z: i32, side: u8) -> i32 { g.at(x + SIDE_X[side.to_u64()], z + SIDE_Z[side.to_u64()]) }
+priv fn Grid.put(mut g: Grid, x: i32, z: i32, v: i32) { if x >= 0 && z >= 0 && x < WIDE && z < WIDE { g.cells[(z * WIDE + x).to_u64()] = v } }
+priv fn Grid.fill(mut g: Grid, x0: i32, z0: i32, x1: i32, z1: i32, v: i32) { for z in z0..z1 + 1 { for x in x0..x1 + 1 { g.put(x, z, v) } } }
+/// Changes a cell that is clear.
+priv fn Grid.claim(mut g: Grid, x: i32, z: i32, v: i32) { if g.at(x, z) == CLEAR { g.put(x, z, v) } }
+priv fn Grid.beside(g: Grid, x: i32, z: i32, v: i32) -> bool { AROUND.any { side => g.by(x, z, side) == v } }
+/// Whether the cell belongs to the mansion.
+priv fn Grid.built(g: Grid, x: i32, z: i32) -> bool { is_built(g.at(x, z)) }
+priv fn is_built(cell: i32) -> bool { cell >= CORRIDOR && cell < BLOCKED }
+
+/// The four sides, each a quarter turn after the one before.
+priv const AROUND: [u8; 4] = [NORTH, EAST, SOUTH, WEST]
+
+priv fn Grid.corridor(mut g: Grid, mut r: Java, x: i32, z: i32, side: u8, left: i32) {
+    if left <= 0 { return }
+    let (dx, dz) = (SIDE_X[side.to_u64()], SIDE_Z[side.to_u64()])
+    g.put(x, z, CORRIDOR)
+    g.claim(x + dx, z + dz, CORRIDOR)
+    for _ in 0..8 {
+        let to = match r.below(4) { 0 => SOUTH, 1 => WEST, 2 => NORTH, _ => EAST }
+        if to == turned_side(side, 2) || to == EAST && r.coin() { continue }
+        let (tx, tz) = (SIDE_X[to.to_u64()], SIDE_Z[to.to_u64()])
+        let (ax, az) = (x + dx + tx, z + dz + tz)
+        if g.at(ax, az) != CLEAR || g.at(ax + tx, az + tz) != CLEAR { continue }
+        g.corridor(mut r, ax, az, to, left - 1)
+        break
+    }
+    let across = turned_side(side, 1).to_u64()
+    let (cx, cz) = (SIDE_X[across], SIDE_Z[across])
+    for k in 0i32..2 {
+        g.claim(x + dx * k + cx, z + dz * k + cz, ROOM)
+        g.claim(x + dx * k - cx, z + dz * k - cz, ROOM)
+    }
+    g.claim(x + dx * 2, z + dz * 2, ROOM)
+}
+
+/// Fills notches in the outline.
+priv fn Grid.smooth(mut g: Grid) {
+    let again = true
+    while again {
+        again = false
+        for i in 0i32..121 {
+            let (x, z) = (i % WIDE, i / WIDE)
+            if g.at(x, z) != CLEAR { continue }
+            let (n, m) = (0i32, 0i32)
+            for side in AROUND {
+                let (dx, dz) = (SIDE_X[side.to_u64()], SIDE_Z[side.to_u64()])
+                if g.built(x + dx, z + dz) { n += 1 }
+                if g.built(x + dx - dz, z + dz + dx) { m += 1 }
+            }
+            if n >= 3 || n == 2 && m <= 1 {
+                g.put(x, z, ROOM)
+                again = true
+            }
+        }
+    }
+}
+
+/// Divides what is no corridor into rooms.
+priv fn Grid.rooms(g: Grid, mut r: Java) -> Grid {
+    let out = Grid {}
+    let list: Vec<i32> = []
+    for i in 0i32..121 { if g.at(i % WIDE, i / WIDE) == ROOM { list.push(i) } }
+    let k = list.len()
+    while k > 1 {
+        k -= 1
+        list.swap(k, r.below(k.to_i32() + 1).to_u64())
+    }
+    let number = 10i32
+    for i in list {
+        let (x, z) = (i % WIDE, i / WIDE)
+        if out.at(x, z) != 0 { continue }
+        // The first of these rooms for which there is space.
+        let (ex, ez) = (0i32, 0i32)
+        for (dx, dz) in [(1i32, 1i32), (-1, 1), (-1, -1), (1, 0), (0, 1), (-1, 0), (0, -1)] {
+            if g.spare(out, x + dx, z) && g.spare(out, x, z + dz) && g.spare(out, x + dx, z + dz) {
+                ex = dx
+                ez = dz
+                break
+            }
+        }
+        let (x0, x1) = (std.num.min(x, x + ex), std.num.max(x, x + ex))
+        let (z0, z1) = (std.num.min(z, z + ez), std.num.max(z, z + ez))
+        let size = if ex != 0 && ez != 0 { LARGE } else if ex != 0 || ez != 0 { LONG } else { SINGLE }
+        // The door is in a cell next to a corridor.
+        let dx = if r.coin() { x0 } else { x1 }
+        let dz = if r.coin() { z0 } else { z1 }
+        let (ox, oz) = (x0 + x1 - dx, z0 + z1 - dz)
+        let (px, pz, door) = (x0, z0, 0i32)
+        for (a, b) in [(dx, dz), (ox, oz), (ox, dz), (dx, oz)] {
+            if g.beside(a, b, CORRIDOR) {
+                px = a
+                pz = b
+                door = DOOR
+                break
+            }
+        }
+        for a in x0..x1 + 1 { for b in z0..z1 + 1 { out.put(a, b, size | number | if a == px && b == pz { ORIGIN | door } else { 0 }) } }
+        number += 1
+    }
+    out
+}
+priv fn Grid.spare(g: Grid, taken: Grid, x: i32, z: i32) -> bool { taken.at(x, z) == 0 && g.at(x, z) == ROOM }
+
+/// The side on which the other half of a long room is.
+priv fn Grid.other_half(g: Grid, x: i32, z: i32, number: i32) -> Option<u8> {
+    for side in AROUND { if g.by(x, z, side) & NUMBER == number { return .Some(side) } }
+    .None
+}
+
+/// A place and how it is turned.
+@derive(Copy) priv struct Corner { x: i32, y: i32, z: i32, turn: i32 }
+
+/// A place some blocks to the east and the south, before the turn of the mansion.
+priv fn Corner.go(s: Corner, east: i32, south: i32) -> Corner {
+    let (dx, dz) = turned_step(east, south, s.turn)
+    Corner { x: s.x + dx, z: s.z + dz, ..s }
+}
+priv fn Corner.up(s: Corner, n: i32) -> Corner { Corner { y: s.y + n, ..s } }
+priv fn Corner.cell(s: Corner, x: i32, z: i32) -> Corner { s.go((x - FROM_X) * 8, 8 + (z - FROM_Z) * 8) }
+
+
+/// Adds a template at a corner.
+priv fn Plan.put(mut out: Plan, kit: Kit, form: u32, s: Corner, turn: i32, mirror: bool) {
+    let _ = out.form(kit, form, s.x, s.y, s.z, s.turn + turn & 3, mirror, 0, 0)
+}
+
+/// Follows the outside of a floor from a cell to another and puts up its walls.
+priv fn Plan.outer_walls(mut out: Plan, kit: Kit, g: Grid, from: Corner, form: u32, x: i32, z: i32, ex: i32, ez: i32) {
+    let s = from
+    let (a, b) = (x, z)
+    let side = SOUTH
+    for _ in 0..500 {
+        let ahead = side.to_u64()
+        let left = turned_side(side, 3)
+        let wall = true
+        if !is_built(g.by(a, b, side)) {
+            // Around a corner to the right.
+            s = s.go(0, -1)
+            out.put(kit, parts.FORM_WOODLAND_MANSION_WALL_CORNER, s, 0, false)
+            s = s.go(6, -7)
+            s.turn = s.turn + 1 & 3
+            side = turned_side(side, 1)
+        } else {
+            a += SIDE_X[ahead]
+            b += SIDE_Z[ahead]
+            if is_built(g.by(a, b, left)) {
+                s = s.go(8, 6)
+                s.turn = s.turn + 3 & 3
+                side = left
+                wall = false
+            }
+        }
+        if a == ex && b == ez && side == SOUTH { return }
+        if wall { s = out.wall(kit, s, form) }
+    }
+}
+/// Puts up the wall of one cell, and returns where the next one is.
+priv fn Plan.wall(mut out: Plan, kit: Kit, s: Corner, form: u32) -> Corner {
+    out.put(kit, form, s.go(7, 0), 0, false)
+    s.go(0, 8)
+}
+
+priv fn Plan.roof(mut out: Plan, kit: Kit, base: Corner, g: Grid, above: Grid) {
+    let front = parts.FORM_WOODLAND_MANSION_ROOF_FRONT
+    let low = parts.FORM_WOODLAND_MANSION_SMALL_WALL
+    let bend = parts.FORM_WOODLAND_MANSION_SMALL_WALL_CORNER
+    for i in 0i32..121 {
+        let (x, z) = (i % WIDE, i / WIDE)
+        if !g.built(x, z) || above.built(x, z) { continue }
+        let s = base.cell(x, z)
+        out.put(kit, parts.FORM_WOODLAND_MANSION_ROOF, s.up(3), 0, false)
+        if !g.built(x + 1, z) { out.put(kit, front, s.go(6, 0), 0, false) }
+        if !g.built(x - 1, z) { out.put(kit, front, s.go(0, 7), 2, false) }
+        if !g.built(x, z - 1) { out.put(kit, front, s.go(-1, 0), 3, false) }
+        if !g.built(x, z + 1) { out.put(kit, front, s.go(6, 6), 1, false) }
+    }
+    // Low walls around the floor above.
+    for i in 0i32..121 {
+        let (x, z) = (i % WIDE, i / WIDE)
+        if !g.built(x, z) || !above.built(x, z) { continue }
+        let s = base.cell(x, z)
+        let (east, west, north, south) = (!g.built(x + 1, z), !g.built(x - 1, z), !g.built(x, z - 1), !g.built(x, z + 1))
+        if east { out.put(kit, low, s.go(7, 0), 0, false) }
+        if west { out.put(kit, low, s.go(-1, 6), 2, false) }
+        if north { out.put(kit, low, s.go(0, -1), 3, false) }
+        if south { out.put(kit, low, s.go(6, 7), 1, false) }
+        if east && north { out.put(kit, bend, s.go(7, -2), 0, false) }
+        if east && south { out.put(kit, bend, s.go(8, 7), 1, false) }
+        if west && north { out.put(kit, bend, s.go(-2, -1), 3, false) }
+        if west && south { out.put(kit, bend, s.go(-1, 8), 2, false) }
+    }
+    let corner = parts.FORM_WOODLAND_MANSION_ROOF_CORNER
+    let inner = parts.FORM_WOODLAND_MANSION_ROOF_INNER_CORNER
+    for i in 0i32..121 {
+        let (x, z) = (i % WIDE, i / WIDE)
+        if !g.built(x, z) || above.built(x, z) { continue }
+        let s = base.cell(x, z)
+        if !g.built(x + 1, z) {
+            if !g.built(x, z + 1) { out.put(kit, corner, s.go(6, 6), 0, false) } else if g.built(x + 1, z + 1) { out.put(kit, inner, s.go(6, 5), 0, false) }
+            if !g.built(x, z - 1) { out.put(kit, corner, s.go(6, 0), 3, false) } else if g.built(x + 1, z - 1) { out.put(kit, inner, s.go(9, -2), 1, false) }
+        }
+        if !g.built(x - 1, z) {
+            if !g.built(x, z + 1) { out.put(kit, corner, s.go(0, 6), 1, false) } else if g.built(x - 1, z + 1) { out.put(kit, inner, s.go(-3, 8), 3, false) }
+            if !g.built(x, z - 1) { out.put(kit, corner, s.go(0, 0), 2, false) } else if g.built(x - 1, z - 1) { out.put(kit, inner, s.go(0, 1), 2, false) }
+        }
+    }
+}
+
+/// One of so many templates that follow each other.
+priv fn Java.pick(mut r: Java, first: u32, count: i32) -> u32 { first + r.below(count).to_u32() }
+
+priv fn Plan.single_room(mut out: Plan, kit: Kit, mut r: Java, s: Corner, door: Entry, floor: i32) {
+    let form = if door == .Hidden { r.pick(parts.FORM_WOODLAND_MANSION_1X1_AS1, 4) } else if floor == 0 { r.pick(parts.FORM_WOODLAND_MANSION_1X1_A1, 5) } else { r.pick(parts.FORM_WOODLAND_MANSION_1X1_B1, 5) }
+    // Where the corner of a square of 7 blocks is after the turn.
+    let (turn, x, z) = match door {
+        .At(NORTH) => (3i32, 0i32, 6i32),
+        .At(WEST) => (2i32, 6i32, 6i32),
+        .At(SOUTH) => (1i32, 6i32, 0i32),
+        _ => (0i32, 0i32, 0i32),
+    }
+    out.put(kit, form, s.go(1 + x, z), turn, false)
+}
+
+/// `other` is the side on which its other half is.
+priv fn Plan.long_room(mut out: Plan, kit: Kit, mut r: Java, s: Corner, other: u8, door: Entry, floor: i32, stairs: bool) {
+    let .At(side) = door else {
+        let form = if floor == 0 { r.pick(parts.FORM_WOODLAND_MANSION_1X2_S1, 2) } else { parts.FORM_WOODLAND_MANSION_1X2_SE1 }
+        if other == EAST { out.put(kit, form, s.go(15, 0), 1, false) } else { out.put(kit, form, s.go(1, 0), 0, false) }
+        return
+    }
+    if other == turned_side(side, 2) {
+        // The door is at one end.
+        let form = if floor == 0 { r.pick(parts.FORM_WOODLAND_MANSION_1X2_B1, 5) } else if stairs { parts.FORM_WOODLAND_MANSION_1X2_D_STAIRS } else { r.pick(parts.FORM_WOODLAND_MANSION_1X2_D1, 5) }
+        match side {
+            SOUTH => out.put(kit, form, s.go(1, -8), 0, false),
+            NORTH => out.put(kit, form, s.go(7, 14), 2, false),
+            WEST => out.put(kit, form, s.go(15, 0), 1, false),
+            _ => out.put(kit, form, s.go(-7, 6), 3, false),
+        }
+        return
+    }
+    let form = if floor == 0 { r.pick(parts.FORM_WOODLAND_MANSION_1X2_A1, 9) } else if stairs { parts.FORM_WOODLAND_MANSION_1X2_C_STAIRS } else { r.pick(parts.FORM_WOODLAND_MANSION_1X2_C1, 4) }
+    // Mirrored from front to back plus half a turn is the same as from left to right.
+    match side {
+        EAST => if other == SOUTH { out.put(kit, form, s.go(1, 0), 0, false) } else { out.put(kit, form, s.go(1, 6), 2, true) },
+        WEST => if other == NORTH { out.put(kit, form, s.go(7, 6), 2, false) } else { out.put(kit, form, s.go(7, 0), 0, true) },
+        SOUTH => if other == EAST { out.put(kit, form, s.go(1, 0), 3, true) } else { out.put(kit, form, s.go(7, 0), 1, false) },
+        _ => if other == WEST { out.put(kit, form, s.go(7, 6), 1, true) } else { out.put(kit, form, s.go(1, 6), 3, false) },
+    }
+}
+
+/// `other` is the side next to the door on which there is more of it.
+priv fn Plan.large_room(mut out: Plan, kit: Kit, mut r: Java, s: Corner, other: u8, door: Entry, floor: i32) {
+    let .At(side) = door else {
+        out.put(kit, parts.FORM_WOODLAND_MANSION_2X2_S1, s.go(1, 0), 0, false)
+        return
+    }
+    let form = if floor == 0 { r.pick(parts.FORM_WOODLAND_MANSION_2X2_A1, 4) } else { r.pick(parts.FORM_WOODLAND_MANSION_2X2_B1, 5) }
+    match side {
+        EAST => if other == SOUTH { out.put(kit, form, s.go(-7, 0), 0, false) } else { out.put(kit, form, s.go(-7, 6), 2, true) },
+        NORTH => if other == EAST { out.put(kit, form, s.go(1, 14), 3, false) } else { out.put(kit, form, s.go(7, 14), 1, true) },
+        SOUTH => if other == WEST { out.put(kit, form, s.go(7, -8), 1, false) } else { out.put(kit, form, s.go(1, -8), 3, true) },
+        _ => if other == NORTH { out.put(kit, form, s.go(15, 6), 2, false) } else { out.put(kit, form, s.go(15, 0), 0, true) },
+    }
+}
+
+/// Lays the floors of corridors and puts up the rooms of a floor.
+priv fn Plan.furnish(mut out: Plan, kit: Kit, mut r: Java, base: Corner, g: Grid, rooms: Grid, floor: i32) {
+    let ground = floor == 0
+    for i in 0i32..121 {
+        let (x, z) = (i % WIDE, i / WIDE)
+        if g.at(x, z) != CORRIDOR { continue }
+        let s = base.cell(x, z)
+        out.put(kit, parts.FORM_WOODLAND_MANSION_CORRIDOR_FLOOR, s, 0, false)
+        if goes_on(g, rooms, x, z, NORTH) { out.put(kit, parts.FORM_WOODLAND_MANSION_CARPET_NORTH, s.go(1, 0).up(1), 0, false) }
+        if goes_on(g, rooms, x, z, EAST) { out.put(kit, parts.FORM_WOODLAND_MANSION_CARPET_EAST, s.go(5, 1).up(1), 0, false) }
+        if goes_on(g, rooms, x, z, SOUTH) {
+            out.put(kit, if ground { parts.FORM_WOODLAND_MANSION_CARPET_SOUTH_1 } else { parts.FORM_WOODLAND_MANSION_CARPET_SOUTH_2 }, s.go(-1, 5), 0, false)
+        }
+        if goes_on(g, rooms, x, z, WEST) {
+            out.put(kit, if ground { parts.FORM_WOODLAND_MANSION_CARPET_WEST_1 } else { parts.FORM_WOODLAND_MANSION_CARPET_WEST_2 }, s.go(-1, -1), 0, false)
+        }
+    }
+    let plain = if ground { parts.FORM_WOODLAND_MANSION_INDOORS_WALL_1 } else { parts.FORM_WOODLAND_MANSION_INDOORS_WALL_2 }
+    let open = if ground { parts.FORM_WOODLAND_MANSION_INDOORS_DOOR_1 } else { parts.FORM_WOODLAND_MANSION_INDOORS_DOOR_2 }
+    for i in 0i32..121 {
+        let (x, z) = (i % WIDE, i / WIDE)
+        // The stairs lead to a room of the highest floor.
+        let first = g.at(x, z) == START && floor == 2
+        if g.at(x, z) != ROOM && !first { continue }
+        let v = rooms.at(x, z)
+        let number = v & NUMBER
+        let hallway = first && v & HALLWAY != 0
+        let ways: Vec<u8> = []
+        if v & DOOR != 0 { for side in AROUND { if g.by(x, z, side) == CORRIDOR { ways.push(side) } } }
+        let door: Entry = if !ways.is_empty() { .At(ways[r.below(ways.len().to_i32()).to_u64()]) } else if v & ORIGIN != 0 { .Hidden } else { .Nowhere }
+        let s = base.cell(x, z).go(-1, 0)
+        if g.built(x - 1, z) && rooms.by(x, z, WEST) & NUMBER != number { out.put(kit, if door == .At(WEST) { open } else { plain }, s, 0, false) }
+        if g.by(x, z, EAST) == CORRIDOR && !hallway { out.put(kit, if door == .At(EAST) { open } else { plain }, s.go(8, 0), 0, false) }
+        if g.built(x, z + 1) && rooms.by(x, z, SOUTH) & NUMBER != number { out.put(kit, if door == .At(SOUTH) { open } else { plain }, s.go(7, 7), 1, false) }
+        if g.by(x, z, NORTH) == CORRIDOR && !hallway { out.put(kit, if door == .At(NORTH) { open } else { plain }, s.go(7, -1), 1, false) }
+        let size = v & SIZES
+        if size == SINGLE { out.single_room(kit, mut r, s, door, floor) }
+        if door == .Nowhere { continue }
+        if size == LONG { out.long_room(kit, mut r, s, rooms.other_half(x, z, number) ?? 0, door, floor, v & STAIRWAY != 0) }
+        if size == LARGE {
+            let other = NORTH
+            if door is .At(side) {
+                other = turned_side(side, 1)
+                if rooms.by(x, z, other) & NUMBER != number { other = turned_side(other, 2) }
+            }
+            out.large_room(kit, mut r, s, other, door, floor)
+        }
+    }
+}
+priv fn goes_on(g: Grid, rooms: Grid, x: i32, z: i32, side: u8) -> bool { g.by(x, z, side) == CORRIDOR || rooms.by(x, z, side) & HALLWAY != 0 }
+
+/// Chooses a room of the second floor for the stairs, and works out what is above. Returns the cell
+/// where they arrive, if there is a third floor.
+priv fn stairs_up(mut r: Java, base: Grid, mut second: Grid, mut third: Grid) -> Option<(i32, i32)> {
+    let list: Vec<i32> = []
+    for i in 0i32..121 {
+        let v = second.at(i % WIDE, i / WIDE)
+        if v & SIZES == LONG && v & DOOR != 0 { list.push(i) }
+    }
+    third.fill(0, 0, WIDE - 1, WIDE - 1, BLOCKED)
+    if list.is_empty() { return .None }
+    let k = list[r.below(list.len().to_i32()).to_u64()]
+    let (x, z) = (k % WIDE, k / WIDE)
+    let v = second.at(x, z)
+    let half = (second.other_half(x, z, v & NUMBER) ?? 0).to_u64()
+    let (ax, az) = (x + SIDE_X[half], z + SIDE_Z[half])
+    for i in 0i32..121 { if base.built(i % WIDE, i / WIDE) { third.put(i % WIDE, i / WIDE, CLEAR) } }
+    third.put(x, z, START)
+    third.put(ax, az, START)
+    let ways: Vec<u8> = []
+    for side in AROUND { if third.by(ax, az, side) == CLEAR { ways.push(side) } }
+    if ways.is_empty() {
+        third.fill(0, 0, WIDE - 1, WIDE - 1, BLOCKED)
+        return .None
+    }
+    second.put(x, z, v | STAIRWAY)
+    let to = ways[r.below(ways.len().to_i32()).to_u64()]
+    third.corridor(mut r, ax + SIDE_X[to.to_u64()], az + SIDE_Z[to.to_u64()], to, 4)
+    third.smooth()
+    .Some((ax, az))
+}
+
+pub fn mansion(kit: Kit, g: Ground, mut d: Digger, mut r: Java, cx: i32, cz: i32) -> Plan {
+    let out = Plan { founded: true }
+    let turn = r.below(4)
+    // The lowest corner of a square decides how high it stands.
+    let (x, z) = (cx * 16 + 7, cz * 16 + 7)
+    let ex = if turn == 1 || turn == 2 { -5i32 } else { 5 }
+    let ez = if turn == 2 || turn == 3 { -5i32 } else { 5 }
+    let y = std.num.min(std.num.min(d.height(g, x, z), d.height(g, x + ex, z)), std.num.min(d.height(g, x, z + ez), d.height(g, x + ex, z + ez)))
+    if y < 60 { return Plan {} }
+    let base = Grid {}
+    base.fill(7, 4, 8, 5, START)
+    base.fill(6, 4, 6, 5, ROOM)
+    base.fill(9, 2, 10, 7, BLOCKED)
+    base.fill(8, 2, 8, 3, CORRIDOR)
+    base.fill(8, 6, 8, 7, CORRIDOR)
+    base.put(9, 3, CORRIDOR)
+    base.put(9, 6, CORRIDOR)
+    base.fill(0, 0, 10, 1, BLOCKED)
+    base.fill(0, 9, 10, 10, BLOCKED)
+    base.corridor(mut r, 7, 2, WEST, 6)
+    base.corridor(mut r, 7, 7, WEST, 6)
+    base.corridor(mut r, 5, 3, WEST, 3)
+    base.corridor(mut r, 5, 6, WEST, 3)
+    base.smooth()
+    let first = base.rooms(mut r)
+    let second = base.rooms(mut r)
+    first.fill(8, 4, 8, 5, HALLWAY)
+    second.fill(8, 4, 8, 5, HALLWAY)
+    let third = Grid {}
+    let arrival = stairs_up(mut r, base, mut second, mut third)
+    let top = third.rooms(mut r)
+    if arrival is .Some((ax, az)) { top.put(ax, az, HALLWAY) }
+
+    let s = Corner { x, y, z, turn }
+    out.put(kit, parts.FORM_WOODLAND_MANSION_ENTRANCE, s.go(-9, 0), 0, false)
+    out.outer_walls(kit, base, s.go(0, 16), parts.FORM_WOODLAND_MANSION_WALL_FLAT, FROM_X, FROM_Z, FROM_X, FROM_Z - 1)
+    let window = parts.FORM_WOODLAND_MANSION_WALL_WINDOW
+    out.outer_walls(kit, base, s.go(0, 16).up(8), window, FROM_X, FROM_Z, FROM_X, FROM_Z - 1)
+    for i in 0i32..121 {
+        let (a, b) = (WIDE - 1 - i % WIDE, i / WIDE)
+        if !third.built(a, b) { continue }
+        let next = out.wall(kit, s.up(19).cell(a, b), window)
+        out.outer_walls(kit, third, next, window, a, b, a, b)
+        break
+    }
+    out.roof(kit, s.up(16), base, third)
+    out.roof(kit, s.up(27), third, Grid {})
+    out.furnish(kit, mut r, s, base, first, 0)
+    out.furnish(kit, mut r, s.up(8), base, second, 1)
+    out.furnish(kit, mut r, s.up(19), third, top, 2)
+    out
+}
+
+/// Fills the space below a mansion with cobblestone.
+pub fn Plot.found(mut p: Plot, plan: Plan) {
+    for n in 0i32..256 {
+        let (x, y, z) = (p.cx * 16 + (n >> 4), plan.pieces[0].y - 1, p.cz * 16 + (n & 15))
+        if is_open(p.get(x, y + 1, z)) || !(plan.pieces.any { q => q.at.holds(x, y + 1, z) }) { continue }
+        while y > -60 && (is_open(p.get(x, y, z)) || p.replaceable(p.get(x, y, z))) {
+            p.put(x, y, z, BLOCK_COBBLESTONE)
+            y -= 1
+        }
+    }
+}

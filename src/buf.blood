@@ -1,0 +1,135 @@
+/// The wire format of the game: buffers that packets are written to and readers for those of clients.
+namespace redback
+
+@derive(std.Default) pub struct Buf { pub bytes: Vec<u8> }
+
+pub fn Buf.new() -> Buf { Buf { bytes: [] } }
+pub fn Buf.clear(mut b: Buf) { b.bytes.clear() }
+pub fn Buf.len(b: Buf) -> u64 { b.bytes.len() }
+
+@inline pub fn Buf.u8(mut b: Buf, v: u8) { b.bytes.push(v) }
+@inline pub fn Buf.flag(mut b: Buf, v: bool) { b.bytes.push(if v { 1 } else { 0 }) }
+pub fn Buf.u16(mut b: Buf, v: u16) { b.bytes.push_u16_le(v) }
+pub fn Buf.u32(mut b: Buf, v: u32) { b.bytes.push_u32_le(v) }
+pub fn Buf.u64(mut b: Buf, v: u64) { b.bytes.push_u64_le(v) }
+pub fn Buf.f32(mut b: Buf, v: f32) { b.bytes.push_u32_le(v.to_bits()) }
+pub fn Buf.zeros(mut b: Buf, n: u64) { for _ in 0..n { b.bytes.push(0) } }
+
+pub fn Buf.varu64(mut b: Buf, v: u64) {
+    let left = v
+    while left >= 0x80 {
+        b.bytes.push(left.to_u8() | 0x80)
+        left = left >> 7
+    }
+    b.bytes.push(left.to_u8())
+}
+pub fn Buf.varu32(mut b: Buf, v: u32) { b.varu64(v.to_u64()) }
+pub fn Buf.vari32(mut b: Buf, v: i32) { b.varu32((v << 1 ^ v >> 31).to_u32()) }
+pub fn Buf.vari64(mut b: Buf, v: i64) { b.varu64((v << 1 ^ v >> 63).to_u64()) }
+
+/// Text and data without their size.
+pub fn Buf.raw(mut b: Buf, v: [u8]) { b.bytes.push_bytes(v) }
+/// Writes everything since `from` once more.
+pub fn Buf.repeat(mut b: Buf, from: u64) {
+    let part = b.bytes[from..].to_vec()
+    b.bytes.push_bytes(part)
+}
+/// Text and data with their size in front.
+pub fn Buf.blob(mut b: Buf, v: [u8]) {
+    b.varu64(v.len())
+    b.bytes.push_bytes(v)
+}
+pub fn Buf.string(mut b: Buf, s: str) {
+    b.varu64(s.len())
+    b.bytes.push_bytes(s)
+}
+pub fn Buf.vec3(mut b: Buf, x: f32, y: f32, z: f32) {
+    b.f32(x)
+    b.f32(y)
+    b.f32(z)
+}
+
+/// Writes a packet: its size, its number and the fields that `fields` adds.
+pub fn Buf.packet(mut b: Buf, id: u32, fields: |mut Buf| -> ()) {
+    // Most packets are so short that one byte is enough for the size.
+    let start = b.bytes.len()
+    b.bytes.push(0)
+    b.varu32(id)
+    fields(mut b)
+    let size = b.bytes.len() - start - 1
+    if size < 0x80 {
+        b.bytes[start] = size.to_u8()
+        return
+    }
+    let more: u64 = if size < 0x4000 { 1 } else if size < 0x20_0000 { 2 } else { 3 }
+    b.zeros(more)
+    b.bytes.copy_within(start + 1 + more, start + 1, size)
+    for i in 0..more { b.bytes[start + i] = (size >> 7 * i).to_u8() | 0x80 }
+    b.bytes[start + more] = (size >> 7 * more).to_u8()
+}
+
+/// Reads what a client sent. Reading past the end yields zeros and clears `ok`, so a handler can
+/// read everything first and check once.
+@derive(Copy) pub struct Reader { data: [u8], at: u64, pub ok: bool }
+
+pub fn Reader.new(data: [u8]) -> Reader from { data } { Reader { data, at: 0, ok: true } }
+pub fn Reader.left(r: Reader) -> u64 { r.data.len() - r.at }
+
+/// The next `n` bytes, or none at all when there are not as many.
+pub fn Reader.take(mut r: Reader, n: u64) -> [u8] from { r } {
+    if n > r.data.len() - r.at {
+        r.ok = false
+        r.at = r.data.len()
+        return r.data[r.at..]
+    }
+    r.at += n
+    r.data[r.at - n..r.at]
+}
+pub fn Reader.u8(mut r: Reader) -> u8 {
+    if r.at == r.data.len() {
+        r.ok = false
+        return 0
+    }
+    r.at += 1
+    r.data[r.at - 1]
+}
+pub fn Reader.flag(mut r: Reader) -> bool { r.u8() != 0 }
+pub fn Reader.u16(mut r: Reader) -> u16 {
+    let v = r.take(2)
+    if v.len() < 2 { 0 } else { std.bytes.load_u16_le(v, 0) }
+}
+pub fn Reader.u32(mut r: Reader) -> u32 {
+    let v = r.take(4)
+    if v.len() < 4 { 0 } else { std.bytes.load_u32_le(v, 0) }
+}
+pub fn Reader.u64(mut r: Reader) -> u64 { r.u32().to_u64() | r.u32().to_u64() << 32 }
+/// The few numbers that begin with their highest byte.
+pub fn Reader.be32(mut r: Reader) -> u32 { r.u8().to_u32() << 24 | r.u8().to_u32() << 16 | r.u8().to_u32() << 8 | r.u8().to_u32() }
+pub fn Reader.i32(mut r: Reader) -> i32 { r.u32().to_i32() }
+pub fn Reader.f32(mut r: Reader) -> f32 { std.f32.from_bits(r.u32()) }
+
+pub fn Reader.varu64(mut r: Reader) -> u64 {
+    let v: u64 = 0
+    for i in 0..10u64 {
+        let b = r.u8()
+        // The tenth byte has room for a single bit.
+        v = v | (b & 0x7F).to_u64() << 7 * i
+        if b < 0x80 { return v }
+    }
+    r.ok = false
+    0
+}
+pub fn Reader.varu32(mut r: Reader) -> u32 { r.varu64().to_u32() }
+pub fn Reader.vari32(mut r: Reader) -> i32 {
+    let v = r.varu32()
+    (v >> 1).to_i32() ^ -(v & 1).to_i32()
+}
+pub fn Reader.blob(mut r: Reader) -> [u8] from { r } { r.take(r.varu32().to_u64()) }
+
+/// The size of a list. Every element takes at least a byte, which limits it.
+pub fn Reader.count(mut r: Reader) -> u64 {
+    let n = r.varu32().to_u64()
+    if n <= r.left() { return n }
+    r.ok = false
+    0
+}

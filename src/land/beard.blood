@@ -1,0 +1,134 @@
+/// Shapes the ground around buildings: it rises to meet their floors and leaves room above them.
+namespace redback
+
+/// How far the ground is shaped.
+priv const BEARD_REACH: i32 = 12
+
+priv struct Bed { at: Extent, adapt: Adapt, floor: i32 }
+
+pub struct Beard {
+    /// The weights of the 24 blocks in each direction.
+    weights: Vec<f64>,
+    beds: Vec<Bed> = [],
+    points: Vec<Junction> = [],
+    low: i32 = 1000,
+    high: i32 = -1000,
+    /// What of them is close to the column that is worked on.
+    near_beds: Vec<NearBed> = [],
+    near_points: Vec<NearPoint> = [],
+}
+
+/// A piece of a building and how far away it is from a column.
+@derive(Copy) priv struct NearBed { adapt: Adapt, dx: i32, dz: i32, floor: i32, low: i32, high: i32 }
+/// The height of a junction, where its weights begin and the square of its distance.
+@derive(Copy) priv struct NearPoint { y: i32, weights: u64, far: i32 }
+
+/// e to the power of `v`, the same on all computers.
+priv fn power_of_e(v: f64) -> f64 {
+    let sum = 1.0f64
+    let part = 1.0f64
+    let small = v / 64.0
+    for i in 1..12i32 {
+        part = part * small / i.to_f64()
+        sum += part
+    }
+    for _ in 0..6 { sum = sum * sum }
+    sum
+}
+
+pub fn Beard.new() -> Beard {
+    let weights: Vec<f64> = []
+    for n in 0..13824i32 {
+        let x = (n / 576 - 12).to_f64()
+        let z = (n / 24 % 24 - 12).to_f64()
+        let y = (n % 24 - 12).to_f64() + 0.5
+        weights.push(power_of_e(-(x * x + y * y + z * z) / 16.0))
+    }
+    Beard { weights: move weights }
+}
+
+pub fn Beard.clear(mut b: Beard) {
+    b.beds.clear()
+    b.points.clear()
+    b.low = 1000
+    b.high = -1000
+}
+
+/// Collects what of a building is close to a chunk.
+pub fn Beard.gather(mut b: Beard, p: Plan, cx: i32, cz: i32) {
+    if p.adapt == .Not { return }
+    for q in p.pieces {
+        if q.follows || !q.at.near(cx, cz, BEARD_REACH) { continue }
+        b.beds.push(Bed { at: q.at, adapt: p.adapt, floor: q.at.y0 + q.ground })
+        b.widen(q.at.y0 - 24, q.at.y1 + 24)
+    }
+    for j in p.junctions {
+        if !p.pieces[j.piece].at.near(cx, cz, BEARD_REACH) { continue }
+        if j.x <= cx * 16 - BEARD_REACH || j.z <= cz * 16 - BEARD_REACH || j.x >= cx * 16 + 15 + BEARD_REACH || j.z >= cz * 16 + 15 + BEARD_REACH { continue }
+        b.points.push(j)
+        b.widen(j.y - 13, j.y + 13)
+    }
+}
+
+priv fn Beard.widen(mut b: Beard, low: i32, high: i32) {
+    b.low = std.num.min(b.low, low)
+    b.high = std.num.max(b.high, high)
+}
+
+/// Whether anything changes between two heights.
+pub fn Beard.any(b: Beard, low: i32, high: i32) -> bool { low <= b.high && high >= b.low }
+
+/// How far a value is outside of a range.
+priv fn outside(v: i32, low: i32, high: i32) -> i32 { if v < low { low - v } else if v > high { v - high } else { 0 } }
+priv fn buried(x: f64, y: f64, z: f64) -> f64 {
+    let far = (x * x + y * y + z * z).sqrt()
+    if far >= 6.0 { 0.0 } else { 1.0 - far / 6.0 }
+}
+
+/// Goes to a column.
+pub fn Beard.column(mut b: Beard, x: i32, z: i32) {
+    b.near_beds.clear()
+    b.near_points.clear()
+    for bed in b.beds {
+        let e = bed.at
+        let dx = outside(x, e.x0, e.x1)
+        let dz = outside(z, e.z0, e.z1)
+        if dx < BEARD_REACH && dz < BEARD_REACH { b.near_beds.push(NearBed { adapt: bed.adapt, dx, dz, floor: bed.floor, low: e.y0, high: e.y1 }) }
+    }
+    for j in b.points {
+        let (dx, dz) = (x - j.x, z - j.z)
+        if dx < -12 || dx >= 12 || dz < -12 || dz >= 12 { continue }
+        b.near_points.push(NearPoint { y: j.y, weights: (((dx + 12) * 24 + dz + 12) * 24).to_u64(), far: dx * dx + dz * dz })
+    }
+}
+
+/// How much more solid a height of the column is than it would be otherwise.
+pub fn Beard.at(b: Beard, y: i32) -> f64 {
+    let sum = 0.0f64
+    for bed in b.near_beds {
+        let (dx, dz) = (bed.dx, bed.dz)
+        let up = y - bed.floor
+        sum += match bed.adapt {
+            .Bury => buried(dx.to_f64(), up.to_f64() / 2.0, dz.to_f64()),
+            .Thin => b.lift(dx, up, dz, up) * 0.8,
+            .Box => b.lift(dx, outside(y, bed.floor, bed.high), dz, up) * 0.8,
+            .Not | .Encapsulate => buried(dx.to_f64() / 2.0, outside(y, bed.low, bed.high).to_f64() / 2.0, dz.to_f64() / 2.0) * 0.8,
+        }
+    }
+    for j in b.near_points {
+        let dy = y - j.y
+        if dy < -12 || dy >= 12 { continue }
+        sum += b.weigh(j.weights + (dy + 12).to_u64(), j.far, dy) * 0.4
+    }
+    sum
+}
+
+priv fn Beard.lift(b: Beard, x: i32, y: i32, z: i32, up: i32) -> f64 {
+    let (i, j, k) = (x + 12, y + 12, z + 12)
+    if i < 0 || i >= 24 || j < 0 || j >= 24 || k < 0 || k >= 24 { return 0.0 }
+    b.weigh(((i * 24 + k) * 24 + j).to_u64(), x * x + z * z, up)
+}
+@inline priv fn Beard.weigh(b: Beard, weight: u64, far: i32, up: i32) -> f64 {
+    let h = up.to_f64() + 0.5
+    -h / ((far.to_f64() + h * h) / 2.0).sqrt() / 2.0 * b.weights[weight]
+}

@@ -1,0 +1,568 @@
+/// The chunks in memory: where they come from, how blocks change and when they are saved.
+///
+/// Chunks are kept packed. The sections somebody works with are unpacked beside them until they have
+/// been left alone for a while. Only chunks that players changed are saved; the others are made again
+/// from the seed. Saving goes on all the time in small steps, so it never causes a pause.
+namespace redback
+
+/// The most chunks that may be on order at a time.
+priv const MAX_PENDING: u64 = 2048
+/// Chunks looked at per tick to save them or drop them, and the most that are saved.
+priv const INSPECTED: u64 = 64
+priv const SAVED: u64 = 3
+// Ticks after which changes are saved, unpacked sections are dropped and chunks are dropped.
+priv const SAVE_AFTER: u64 = 3600
+priv const PACK_AFTER: u64 = 200
+priv const DROP_AFTER: u64 = 1200
+
+pub struct Chunk {
+    pub x: i32,
+    pub z: i32,
+    /// Whether it is there. Until then it is on order.
+    ready: bool,
+    packed: Packed,
+    /// The unpacked sections, which have no blocks before they are needed, and one bit for each that
+    /// differs from `packed`.
+    sections: Vec<Vec<u16>>,
+    stale: u32,
+    /// Not saved since this tick, or 0.
+    changed: u64,
+    /// Another number after each change, which no chunk had before.
+    pub version: u64,
+    used: u64,
+    /// The last tick when players were near enough for things to happen there.
+    near: u64,
+    /// One bit for each section with blocks that change at random moments, and with blocks that shine.
+    traits_known: bool,
+    lively: u32,
+    /// Sections with machines that have to be started.
+    machines: u32,
+    shining: u32,
+    /// The creatures that were saved, until somebody has taken them.
+    pub creatures: Option<Vec<u8>>,
+    /// Whether that has happened, and a sum over the creatures that were saved last.
+    pub inhabited: bool,
+    pub census: u64,
+}
+
+/// What the world file says about the world as a whole.
+pub struct Level {
+    pub seed: u64,
+    pub flat: bool,
+    pub time: i64,
+    pub rules: Rules,
+    /// Whether it rains and thunders, and the ticks until that changes.
+    pub rain: bool,
+    pub thunder: bool,
+    pub rain_left: i32,
+    pub thunder_left: i32,
+    /// Where new players appear: the block their feet are in.
+    pub spawn_x: i32,
+    pub spawn_y: i32,
+    pub spawn_z: i32,
+}
+
+pub linear struct World {
+    ends: Ends,
+    pub blocks: Blocks,
+    pub life: Life,
+    pub level: Level,
+    packer: Packer,
+    pub chunks: Vec<Chunk>,
+    index: Map<u64, u64>,
+    pending: u64,
+    cursor: u64,
+    /// The last chunk found. Neighbouring blocks are usually in the same one.
+    recent: u64,
+    now: u64,
+    versions: u64,
+    unsynced: bool,
+    /// The places of inhabited chunks that have been dropped.
+    pub dropped: Vec<(i32, i32)>,
+    /// Work space of `glow`.
+    marks: Vec<bool>,
+    wave: Vec<i32>,
+}
+
+pub fn Level.new(seed: u64, flat: bool) -> Level {
+    Level { seed, flat, time: 1000, rules: Rules {}, rain: false, thunder: false, rain_left: 24000, thunder_left: 48000, spawn_x: 0, spawn_y: 0, spawn_z: 0 }
+}
+pub fn Level.parse(data: [u8]) -> Option<Level> {
+    let r = Reader.new(data)
+    let l = Level.new(r.u64(), false)
+    l.time = r.u64().to_i64()
+    l.spawn_x = r.i32()
+    l.spawn_y = r.i32()
+    l.spawn_z = r.i32()
+    l.flat = r.flag()
+    if !r.ok { return .None }
+    if r.left() >= 22 {
+        l.rules = Rules { values: r.u32(), chosen: r.u32(), speed: r.i32() }
+        l.rain = r.flag()
+        l.thunder = r.flag()
+        l.rain_left = r.i32()
+        l.thunder_left = r.i32()
+    }
+    .Some(l)
+}
+priv fn Level.bytes(l: Level) -> Vec<u8> {
+    let b = Buf.new()
+    b.u64(l.seed)
+    b.u64(l.time.to_u64())
+    b.u32(l.spawn_x.to_u32())
+    b.u32(l.spawn_y.to_u32())
+    b.u32(l.spawn_z.to_u32())
+    b.flag(l.flat)
+    b.u32(l.rules.values)
+    b.u32(l.rules.chosen)
+    b.u32(l.rules.speed.to_u32())
+    b.flag(l.rain)
+    b.flag(l.thunder)
+    b.u32(l.rain_left.to_u32())
+    b.u32(l.thunder_left.to_u32())
+    b.bytes
+}
+
+pub fn World.new(move ends: Ends, move blocks: Blocks, move life: Life, move level: Level) -> World {
+    World {
+        ends: move ends, blocks: move blocks, life: move life, level: move level, packer: Packer.new(), chunks: [], index: Map.new(), pending: 0, cursor: 0, recent: 0, now: 1, versions: 0,
+        unsynced: false, dropped: [], marks: Vec.filled(29791, false), wave: [],
+    }
+}
+pub fn World.release(move w: World) {
+    let World { ends, .. } = move w
+    ends.release()
+}
+
+/// Makes the place where players appear, for a world that has none.
+pub fn World.choose_spawn(mut w: World, start: (i32, i32)) {
+    w.level.spawn_x = start.0 * 16 + 8
+    w.level.spawn_z = start.1 * 16 + 8
+    w.level.spawn_y = w.top(w.level.spawn_x, w.level.spawn_z)
+    w.save_level()
+}
+
+/// The height of the first free block above everything solid in a column.
+pub fn World.top(mut w: World, x: i32, z: i32) -> i32 {
+    let y = realm.top(realm.OVERWORLD)
+    while y > BOTTOM {
+        let below = w.blocks.of(w.block(x, y - 1, z))
+        if below.solid || below.liquid() { break }
+        y -= 1
+    }
+    y
+}
+
+// The world file.
+
+priv fn World.order(w: World, move o: Order) { let _ = w.ends.orders.send(move o) }
+priv fn World.answer(w: World) -> Option<Answer> { (try w.ends.answers.recv()).ok() }
+
+pub fn World.read(w: World, key: Key) -> Option<Vec<u8>> {
+    w.order(.Read { key })
+    match w.answer() { .Some(.Record(data)) => move data, _ => .None }
+}
+pub fn World.write(mut w: World, key: Key, move data: Vec<u8>) {
+    w.order(.Write { key, data: move data })
+    w.unsynced = true
+}
+/// Finds the next building of a kind and returns the place where it starts.
+pub fn World.locate(w: World, kind: Site, first: Option<Part>, x: i32, z: i32) -> Option<(i32, i32)> {
+    w.order(.Locate { kind, first, x: x >> 4, z: z >> 4 })
+    let .Some(.Place(.Some((cx, cz)))) = w.answer() else { return .None }
+    .Some((cx * 16 + 8, cz * 16 + 8))
+}
+
+pub fn World.save_level(mut w: World) { w.write(LEVEL, w.level.bytes()) }
+
+// Finding chunks.
+
+@inline priv fn World.find(w: World, x: i32, z: i32) -> Option<u64> {
+    if w.recent < w.chunks.len() && w.chunks[w.recent].x == x && w.chunks[w.recent].z == z { return .Some(w.recent) }
+    w.index.lookup(place_key(x, z))
+}
+
+priv fn World.add(mut w: World, x: i32, z: i32) -> u64 {
+    w.chunks.push(Chunk {
+        x, z, ready: false, packed: Packed.none(), sections: [], stale: 0, changed: 0, version: 0, used: w.now, near: 0, traits_known: false, lively: 0, shining: 0, machines: 0, creatures: .None, inhabited: false, census: 0,
+    })
+    w.index.insert(place_key(x, z), w.chunks.len() - 1)
+    w.chunks.len() - 1
+}
+
+/// Forgets chunk `i`. The last chunk takes its place.
+priv fn World.drop_chunk(mut w: World, i: u64) {
+    let old = w.chunks.swap_remove(i) catch { _ => { return } }
+    if old.inhabited { w.dropped.push((old.x, old.z)) }
+    let _ = w.index.remove(place_key(old.x, old.z)) ?? 0
+    if i < w.chunks.len() { w.index.insert(place_key(w.chunks[i].x, w.chunks[i].z), i) }
+    w.recent = 0
+}
+
+// Loading chunks.
+
+/// The index of a chunk that is there.
+pub fn World.loaded(w: World, x: i32, z: i32) -> Option<u64> {
+    let .Some(i) = w.find(x, z) else { return .None }
+    if w.chunks[i].ready { .Some(i) } else { .None }
+}
+
+/// Orders a chunk that is not there. Returns false when too many are on order already.
+pub fn World.want(mut w: World, x: i32, z: i32) -> bool {
+    if w.find(x, z).is_some() { return true }
+    if w.pending >= MAX_PENDING { return false }
+    w.order(.Load { x, z })
+    let _ = w.add(x, z)
+    w.pending += 1
+    true
+}
+
+/// Takes over the chunks that are ready.
+pub fn World.collect(mut w: World, mut log: Log) {
+    while true {
+        let .Ok(n) = w.ends.news.try_recv() else { return }
+        match move n {
+            .Chunk(a) => {
+                w.pending -= 1
+                w.accept(move a, mut log)
+            },
+            .NotSaved { key } => {
+                log.error("Could not save everything. Is the disk full?")
+                if key.kind == 1 && w.index.lookup(key.a) is .Some(i) && w.chunks[i].changed == 0 { w.chunks[i].changed = w.now }
+            },
+        }
+    }
+}
+
+priv fn World.accept(mut w: World, move a: Arrival, mut log: Log) {
+    if a.damaged { log.warn("The saved chunk ${a.x} ${a.z} is damaged and was generated again.") }
+    let i = w.find(a.x, a.z) ?? w.add(a.x, a.z)
+    // Somebody may have needed it earlier than it was ready.
+    if w.chunks[i].ready { return }
+    let Arrival { chunk, creatures, .. } = move a
+    w.chunks[i].packed = move chunk
+    w.chunks[i].creatures = move creatures
+    w.chunks[i].ready = true
+    w.chunks[i].used = w.now
+}
+
+/// The index of a chunk, for which the game waits if it has to. That takes some milliseconds.
+priv fn World.need(mut w: World, x: i32, z: i32) -> u64 {
+    let i = w.find(x, z) ?? w.add(x, z)
+    if !w.chunks[i].ready {
+        w.order(.Need { x, z })
+        if w.answer() is .Some(.Chunk(a)) {
+            let Arrival { chunk, creatures, .. } = move a
+            w.chunks[i].packed = move chunk
+            w.chunks[i].creatures = move creatures
+            w.chunks[i].ready = true
+        }
+    }
+    w.chunks[i].used = w.now
+    w.recent = i
+    i
+}
+
+// Blocks.
+
+/// Unpacks section `s` of chunk `i`.
+priv fn Chunk.open(mut c: Chunk, s: u64) {
+    if c.sections.len() == 0 { for _ in 0..SECTIONS { c.sections.push([]) } }
+    if c.sections[s].len() == 0 { c.sections[s] = c.packed.unpack(s) }
+}
+
+/// The block at a place with the bit for water.
+priv fn World.raw(mut w: World, x: i32, y: i32, z: i32) -> u16 {
+    let h = realm.local(y) - BOTTOM
+    if h < 0 || h >= HEIGHT { return AIR }
+    let i = w.need(realm.column(x, y), z >> 4)
+    let s = (h >> 4).to_u64()
+    w.chunks[i].open(s)
+    w.chunks[i].sections[s][block_index(x, y, z)]
+}
+pub fn World.block(mut w: World, x: i32, y: i32, z: i32) -> u16 { w.raw(x, y, z) & ~WET }
+/// Whether water fills the rest of a block's place.
+pub fn World.wet(mut w: World, x: i32, y: i32, z: i32) -> bool { w.raw(x, y, z) & WET != 0 }
+
+/// The block at a place, or bedrock where the world is not loaded, so nothing goes on there.
+pub fn World.peek(mut w: World, x: i32, y: i32, z: i32) -> u16 {
+    if realm.local(y) < realm.bottom(realm.of(y)) || w.loaded(realm.column(x, y), z >> 4).is_none() { return BLOCK_BEDROCK }
+    w.block(x, y, z)
+}
+/// What the block at a place is like.
+pub fn World.kind(mut w: World, x: i32, y: i32, z: i32) -> Block { w.blocks.of(w.block(x, y, z)) }
+pub fn World.nature(mut w: World, x: i32, y: i32, z: i32) -> Nature { w.life.of(w.block(x, y, z)) }
+
+/// What is noted about a block, see `Topic`.
+pub fn World.note(mut w: World, x: i32, y: i32, z: i32, topic: Topic) -> Option<u32> {
+    let i = w.need(realm.column(x, y), z >> 4)
+    w.chunks[i].packed.note(x, realm.local(y), z, topic)
+}
+
+/// The fields of the block entity at a place, see `Packed.details`.
+pub fn World.details(mut w: World, x: i32, y: i32, z: i32, entity: u8, words: Words) -> Buf {
+    let i = w.need(realm.column(x, y), z >> 4)
+    w.chunks[i].packed.details(x, realm.local(y), z, entity, words)
+}
+
+/// Changes a block. The position must be within the height limits.
+pub fn World.set(mut w: World, x: i32, y: i32, z: i32, block: u16) {
+    let i = w.need(realm.column(x, y), z >> 4)
+    let low = realm.base(realm.of(y)) + BOTTOM
+    let s = ((y - low) >> 4).to_u64()
+    w.chunks[i].open(s)
+    w.chunks[i].sections[s][block_index(x, y, z)] = block
+    w.chunks[i].packed.forget(x, realm.local(y), z)
+    w.chunks[i].mark(1u32 << s.to_u32(), w.life.of(block), w.now)
+    w.chunks[i].version = w.fresh_version()
+
+    // Keep the height of the column up to date.
+    let column = column_index(x, z)
+    let above = y - low + 1
+    let height = w.chunks[i].packed.heights[column].to_i32()
+    if w.blocks.of(block).opaque { w.chunks[i].packed.heights[column] = std.num.max(above, height).to_u16() } else if above == height {
+        let h = above - 1
+        while h > 0 && !w.kind(x, low + h - 1, z).opaque { h -= 1 }
+        w.chunks[i].packed.heights[column] = h.to_u16()
+    }
+}
+
+/// Changes the state of a block that stays what it is, with its notes, height and light.
+pub fn World.alter(mut w: World, x: i32, y: i32, z: i32, block: u16) {
+    let i = w.need(realm.column(x, y), z >> 4)
+    let s = ((realm.local(y) - BOTTOM) >> 4).to_u64()
+    w.chunks[i].open(s)
+    let at = block_index(x, y, z)
+    w.chunks[i].sections[s][at] = block | w.chunks[i].sections[s][at] & WET
+    w.chunks[i].mark(1u32 << s.to_u32(), w.life.of(block), w.now)
+    w.chunks[i].version = w.fresh_version()
+}
+
+/// Notes something about a block.
+pub fn World.add_notes(mut w: World, x: i32, y: i32, z: i32, topic: Topic, values: [u32]) {
+    let i = w.need(realm.column(x, y), z >> 4)
+    let (bx, by, bz) = ((x & 15).to_u8(), (realm.local(y) - BOTTOM).to_u16(), (z & 15).to_u8())
+    w.chunks[i].packed.notes.retain { n => n.topic != topic || n.y != by || n.x != bx || n.z != bz }
+    for value in values { w.chunks[i].packed.notes.push(Note { x: bx, y: by, z: bz, topic, value }) }
+    if w.chunks[i].changed == 0 { w.chunks[i].changed = w.now }
+    w.chunks[i].version = w.fresh_version()
+}
+
+priv fn World.fresh_version(mut w: World) -> u64 {
+    w.versions += 1
+    w.versions
+}
+
+/// Notes that a section has changed and has a block of this nature now.
+priv fn Chunk.mark(mut c: Chunk, section: u32, nature: Nature, now: u64) {
+    if nature.ticks { c.lively = c.lively | section }
+    if nature.light > 0 { c.shining = c.shining | section }
+    c.stale = c.stale | section
+    if c.changed == 0 { c.changed = now }
+}
+
+priv fn Chunk.renew(mut c: Chunk, mut packer: Packer) {
+    c.packed.update(mut packer, c.sections, c.stale)
+    c.stale = 0
+}
+
+/// Brings the packed form of a chunk up to date. Unless `keep`, unpacked sections go.
+priv fn World.repack(mut w: World, i: u64, keep: bool) {
+    if w.chunks[i].stale != 0 { w.chunks[i].renew(mut w.packer) }
+    if !keep { w.chunks[i].sections = [] }
+}
+
+/// The packed form of a chunk that is loaded.
+pub fn World.packed(mut w: World, x: i32, z: i32) -> view Packed from { w } {
+    let i = w.need(x, z)
+    w.repack(i, true)
+    w.chunks[i].packed
+}
+
+// What goes on near players.
+
+/// Notes that players are near a chunk. Returns its index, unless it is not loaded or that has been
+/// noted in this tick already.
+pub fn World.visit(mut w: World, x: i32, z: i32) -> Option<u64> {
+    let .Some(i) = w.loaded(x, z) else { return .None }
+    if w.chunks[i].near == w.now { return .None }
+    w.chunks[i].near = w.now
+    w.recent = i
+    .Some(i)
+}
+
+/// Finds out which sections have blocks that change by themselves or shine.
+priv fn World.know(mut w: World, i: u64) {
+    if w.chunks[i].traits_known { return }
+    let lively: u32 = 0
+    let shining: u32 = 0
+    for s in 0..SECTIONS {
+        for block in w.chunks[i].packed.palette(s) {
+            let n = w.life.of(block)
+            if n.ticks { lively = lively | 1u32 << s.to_u32() }
+            if n.machine { w.chunks[i].machines = w.chunks[i].machines | 1u32 << s.to_u32() }
+            if n.light > 0 { shining = shining | 1u32 << s.to_u32() }
+        }
+    }
+    w.chunks[i].traits_known = true
+    w.chunks[i].lively = w.chunks[i].lively | lively
+    w.chunks[i].shining = w.chunks[i].shining | shining
+}
+
+/// The sections of a chunk that have blocks which change at random moments, as bits.
+pub fn World.lively(mut w: World, i: u64) -> u32 {
+    w.know(i)
+    w.chunks[i].lively
+}
+
+/// The sections of a chunk whose machines have to be started, as bits. Tells them only once.
+pub fn World.machines(mut w: World, i: u64) -> u32 {
+    w.know(i)
+    std.mem.replace(mut w.chunks[i].machines, 0)
+}
+
+/// The block at index `k` of a section, without unpacking the section.
+pub fn World.sample(w: World, i: u64, s: u64, k: u64) -> u16 {
+    let c = w.chunks[i]
+    (if c.sections.len() > 0 && c.sections[s].len() > 0 { c.sections[s][k] } else { c.packed.pick(s, k) }) & ~WET
+}
+
+/// Whether anything shines in the sections around a place.
+priv fn World.lit_nearby(mut w: World, x: i32, y: i32, z: i32) -> bool {
+    let first = (realm.local(y) - BOTTOM - 15) >> 4
+    let mask: u32 = 0
+    for s in first..first + 3 { if s >= 0 && s < SECTIONS.to_i32() { mask = mask | 1u32 << s.to_u32() } }
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            let .Some(i) = w.loaded(realm.column(x + dx * 16, y), (z >> 4) + dz) else { continue }
+            w.know(i)
+            if w.chunks[i].shining & mask != 0 { return true }
+        }
+    }
+    false
+}
+
+/// The height above the highest block that stops light.
+pub fn World.roof(mut w: World, x: i32, y: i32, z: i32) -> i32 {
+    let i = w.need(realm.column(x, y), z >> 4)
+    realm.base(realm.of(y)) + BOTTOM + w.chunks[i].packed.heights[column_index(x, z)].to_i32()
+}
+/// Whether nothing between a place and the sky stops light. There is no sky in the Nether.
+pub fn World.under_sky(mut w: World, x: i32, y: i32, z: i32) -> bool {
+    realm.of(y) == realm.OVERWORLD && w.loaded(realm.column(x, y), z >> 4).is_some() && y >= w.roof(x, y, z)
+}
+
+/// The six neighbours of a block, numbered as the sides of blocks are: down, up, north, south, west
+/// and east.
+pub const SIDES: [(i32, i32, i32); 6] = [(0i32, -1i32, 0i32), (0i32, 1i32, 0i32), (0i32, 0i32, -1i32), (0i32, 0i32, 1i32), (-1i32, 0i32, 0i32), (1i32, 0i32, 0i32)]
+
+/// The light that blocks give to a place, from 0 to 15. It looks around in growing circles until
+/// nothing further away could be brighter.
+pub fn World.glow(mut w: World, x: i32, y: i32, z: i32) -> i32 {
+    let best = w.life.of(w.peek(x, y, z)).light.to_i32()
+    if best >= 14 || !w.lit_nearby(x, y, z) { return best }
+    // A cube of 31 blocks marks where it has been; places are packed into one number.
+    std.slice.fill(mut w.marks, false)
+    w.wave.clear()
+    let middle = 15 * 961 + 15 * 31 + 15
+    w.wave.push(middle)
+    w.marks[middle.to_u64()] = true
+    let head: u64 = 0
+    let distance: i32 = 0
+    let ring: u64 = 1
+    while head < w.wave.len() && distance < 14 && 14 - distance > best {
+        if head == ring {
+            distance += 1
+            ring = w.wave.len()
+            if 14 - distance <= best { break }
+        }
+        let place = w.wave[head]
+        head += 1
+        let (ox, oy, oz) = (place / 961 - 15, place / 31 % 31 - 15, place % 31 - 15)
+        for side in SIDES {
+            let (nx, ny, nz) = (ox + side.0, oy + side.1, oz + side.2)
+            let n = (nx + 15) * 961 + (ny + 15) * 31 + nz + 15
+            if w.marks[n.to_u64()] { continue }
+            w.marks[n.to_u64()] = true
+            let block = w.peek(x + nx, y + ny, z + nz)
+            best = std.num.max(best, w.life.of(block).light.to_i32() - distance - 1)
+            if !w.blocks.of(block).opaque { w.wave.push(n) }
+        }
+    }
+    best
+}
+
+/// How much darker than at noon the sky is: 0 by day and 11 at night, more in bad weather.
+pub fn World.dusk(w: World) -> i32 {
+    let t = (w.level.time % 24000).to_i32()
+    let night = if t < 12000 { 0 } else if t < 13800 { (t - 12000) * 11 / 1800 } else if t < 22200 { 11 } else { (24000 - t) * 11 / 1800 }
+    std.num.max(night, if w.level.thunder { 10 } else if w.level.rain { 3 } else { 0 })
+}
+
+pub fn World.biome(mut w: World, x: i32, y: i32, z: i32) -> u8 {
+    let r = realm.of(y)
+    let i = w.need(realm.column(x, y), z >> 4)
+    let h = std.num.min(std.num.max(realm.local(y), realm.bottom(r)), realm.top(r))
+    w.chunks[i].packed.biome(realm.first_section(r), x, h, z)
+}
+
+/// What is noted about the blocks of a chunk.
+pub fn Chunk.notes(c: Chunk) -> [Note] from { c } { c.packed.notes }
+
+// Upkeep.
+
+priv fn World.save(mut w: World, i: u64) {
+    w.repack(i, true)
+    w.chunks[i].changed = 0
+    w.unsynced = true
+    w.order(.Save { x: w.chunks[i].x, z: w.chunks[i].z, data: w.chunks[i].packed.bytes() })
+}
+
+/// Does the work of one tick: takes over new chunks, saves changed ones, drops unused ones.
+pub fn World.tick(mut w: World, mut log: Log) {
+    w.now += 1
+    if w.level.rules.on(RULE_DAYLIGHT) { w.level.time += 1 }
+    w.collect(mut log)
+    let saved: u64 = 0
+    for _ in 0..INSPECTED {
+        if w.chunks.len() == 0 { break }
+        if w.cursor >= w.chunks.len() { w.cursor = 0 }
+        let i = w.cursor
+        w.cursor += 1
+        if !w.chunks[i].ready { continue }
+        if w.chunks[i].changed != 0 && w.now - w.chunks[i].changed > SAVE_AFTER && saved < SAVED {
+            saved += 1
+            w.save(i)
+        }
+        let idle = w.now - w.chunks[i].used
+        if idle > PACK_AFTER && w.chunks[i].sections.len() > 0 { w.repack(i, false) }
+        if idle > DROP_AFTER && w.now - w.chunks[i].near > DROP_AFTER && w.chunks[i].changed == 0 { w.drop_chunk(i) }
+    }
+    if w.now % 6000 == 0 { w.save_level() }
+    if w.now % 600 == 0 && w.unsynced {
+        w.unsynced = false
+        let _ = w.ends.jobs.send(.Sync)
+    }
+}
+
+/// Saves everything now. Returns false when something could not be saved.
+pub fn World.save_all(mut w: World) -> bool {
+    for i in 0..w.chunks.len() { if w.chunks[i].changed != 0 { w.save(i) } }
+    w.save_level()
+    w.order(.Finish)
+    match w.answer() { .Some(.Finished { ok }) => ok, _ => false }
+}
+
+/// The version of a chunk that is there, which is never 0.
+pub fn World.version(mut w: World, x: i32, z: i32) -> u64 {
+    let i = w.need(x, z)
+    if w.chunks[i].version == 0 { w.chunks[i].version = w.fresh_version() }
+    w.chunks[i].version
+}
+
+/// Writes the answer to a request for section `s` of a chunk.
+pub fn World.answer_section(mut w: World, mut out: Buf, x: i32, z: i32, s: u64, words: Words) {
+    let i = w.need(x, z)
+    w.repack(i, true)
+    w.chunks[i].packed.answer(mut out, realm.plain(x), z, s, w.blocks, words)
+}

@@ -1,0 +1,637 @@
+/// A player's items. The server decides about them: the client asks for changes with item stack
+/// requests, which either apply completely or not at all.
+namespace redback
+
+/// The slots: the inventory with the hotbar first, then the cursor, the item just made, the
+/// offhand, the armour and the crafting grid. Those from `WINDOW` on belong to the container that
+/// is open.
+pub const MAIN: u64 = 36
+priv const CURSOR: u64 = 36
+pub const CREATED: u64 = 37
+priv const OFFHAND: u64 = 38
+pub const ARMOUR: u64 = 39
+priv const GRID: u64 = 43
+/// What lies on an enchanting table and the lapis lazuli there, or what is in another station.
+pub const TABLE_ITEM: u64 = 52
+pub const TABLE_SECOND: u64 = 53
+pub const TABLE_THIRD: u64 = 54
+pub const SLOTS: u64 = 55
+priv const WINDOW: u64 = 64
+
+/// The slots of a chest or barrel, and of a furnace.
+pub const CHEST_SLOTS: u64 = 27
+pub const INGREDIENT: u64 = 0
+pub const FUEL: u64 = 1
+pub const RESULT: u64 = 2
+
+/// The inventories by their numbers in the protocol.
+priv const WINDOW_MAIN: u32 = 0
+priv const WINDOW_OFFHAND: u32 = 119
+priv const WINDOW_ARMOUR: u32 = 120
+
+/// What is open.
+@derive(Copy, std.Eq) pub enum Screen { Nothing, Table, Chest, Furnace, Enchanting, Brewing, Ender, Anvil, Grindstone, Stonecutter, Smithing, Trade }
+/// Whether others who look into the same thing see the same items.
+pub fn Screen.shared(s: Screen) -> bool { s == .Chest || s == .Furnace || s == .Brewing }
+
+pub struct Inventory {
+    slots: Vec<Stack>,
+    pub held: u64,
+    pub open: Screen,
+    /// The slots of an open container. They are lent to the inventory during a request.
+    pub window: Vec<Stack>,
+    /// What is in the ender chests of the player.
+    pub ender: Vec<Stack>,
+    /// What is to be thrown into the world.
+    pub thrown: Vec<Stack>,
+    /// Whether a request changed the open container, or the armour.
+    pub window_changed: bool,
+    pub armour_changed: bool,
+    /// What the enchanting table offers and for which stack, the levels of the player and those that
+    /// the last enchantment took.
+    pub offers: Vec<Offer>,
+    pub offered_for: u32,
+    pub levels: i32,
+    pub spent: i32,
+    /// Whether a station did something, and the experience it gives.
+    pub worked: bool,
+    pub earned: i32,
+    /// What the villager in front of the player offers, and what was bought: which offer and how often.
+    pub deals: Vec<Good>,
+    pub bought: Option<(u64, u32)>,
+}
+
+/// A slot that a request changed: which one, and how the client calls it.
+@derive(Copy, std.Eq) pub struct Touched { container: u8, slot: u8, at: u64 }
+
+/// The state of a request.
+pub struct Request {
+    touched: Vec<Touched>,
+    crafting: bool,
+    /// Only finds out where the request ends.
+    rehearsal: bool,
+    /// The texts that come after the actions.
+    names: Vec<str>,
+}
+
+@derive(Copy, std.Eq) priv enum Outcome { Done, Refused, Unreadable }
+
+pub fn Inventory.new() -> Inventory {
+    Inventory { slots: Vec.filled(SLOTS, Stack.default()), held: 0, open: .Nothing, window: [], ender: Vec.filled(CHEST_SLOTS, Stack.default()), thrown: [], window_changed: false, armour_changed: false, offers: [], offered_for: 0, levels: 0, spent: 0, worked: false, earned: 0, deals: [], bought: .None }
+}
+
+/// The slot that a container and a number mean.
+priv fn resolve(v: Inventory, container: u8, slot: u8) -> Option<u64> {
+    let s = slot.to_u64()
+    match container {
+        12 | 28 | 29 if s < MAIN => .Some(s),
+        59 => .Some(CURSOR),
+        60 => .Some(CREATED),
+        34 => .Some(OFFHAND),
+        6 if s < 4 => .Some(ARMOUR + s),
+        13 if s >= 28 && s < 32 && v.open != .Table => .Some(GRID + s - 28),
+        13 if s >= 32 && s < 41 && v.open == .Table => .Some(GRID + s - 32),
+        7 | 58 if s < v.window.len() && (v.open == .Chest || v.open == .Ender) => .Some(WINDOW + s),
+        9 if v.open == .Brewing => .Some(WINDOW + BREW_REAGENT),
+        10 if v.open == .Brewing && s >= 1 && s <= 3 => .Some(WINDOW + s),
+        11 if v.open == .Brewing => .Some(WINDOW + BREW_FUEL),
+        22 if v.open == .Enchanting => .Some(TABLE_ITEM),
+        23 if v.open == .Enchanting => .Some(TABLE_SECOND),
+        25 if v.open == .Furnace => .Some(WINDOW + INGREDIENT),
+        24 if v.open == .Furnace => .Some(WINDOW + FUEL),
+        26 if v.open == .Furnace => .Some(WINDOW + RESULT),
+        0 if v.open == .Anvil => .Some(TABLE_ITEM),
+        1 if v.open == .Anvil => .Some(TABLE_SECOND),
+        50 if v.open == .Grindstone => .Some(TABLE_ITEM),
+        51 if v.open == .Grindstone => .Some(TABLE_SECOND),
+        53 if v.open == .Stonecutter => .Some(TABLE_ITEM),
+        3 if v.open == .Smithing => .Some(TABLE_ITEM),
+        4 if v.open == .Smithing => .Some(TABLE_SECOND),
+        61 if v.open == .Smithing => .Some(TABLE_THIRD),
+        31 | 47 if v.open == .Trade => .Some(TABLE_ITEM),
+        32 | 48 if v.open == .Trade => .Some(TABLE_SECOND),
+        _ => .None,
+    }
+}
+
+pub fn Inventory.at(v: Inventory, i: u64) -> Stack { if i < WINDOW { v.slots[i] } else { v.window[i - WINDOW] } }
+pub fn Inventory.held_stack(v: Inventory) -> Stack { v.slots[v.held] }
+
+/// Puts a stack into a slot.
+pub fn Inventory.put(mut v: Inventory, i: u64, s: Stack) {
+    if i >= WINDOW {
+        v.window[i - WINDOW] = s
+        v.window_changed = true
+        return
+    }
+    v.slots[i] = s
+    if i >= ARMOUR && i < GRID { v.armour_changed = true }
+}
+
+pub fn Inventory.throw(mut v: Inventory, s: Stack) { if s.count > 0 { v.thrown.push(s) } }
+
+// Telling the client.
+
+pub fn Inventory.send(v: Inventory, mut out: Buf, items: Items) {
+    out.inventory(WINDOW_MAIN, v.slots[..MAIN], items)
+    out.inventory(WINDOW_OFFHAND, v.slots[OFFHAND..OFFHAND + 1], items)
+    out.inventory(WINDOW_ARMOUR, v.slots[ARMOUR..GRID], items)
+}
+
+pub fn Inventory.send_slot(v: Inventory, mut out: Buf, i: u64, items: Items) {
+    if i < MAIN { out.inventory_slot(WINDOW_MAIN, i.to_u32(), v.slots[i], items) }
+    if i == OFFHAND { out.inventory_slot(WINDOW_OFFHAND, 0, v.slots[i], items) }
+    if i >= ARMOUR && i < GRID { out.inventory_slot(WINDOW_ARMOUR, (i - ARMOUR).to_u32(), v.slots[i], items) }
+}
+
+/// Tells the client which slot of the hotbar is selected.
+pub fn Inventory.send_selected(v: Inventory, mut out: Buf, items: Items) { out.held_item(SELF, v.held_stack(), v.held.to_u8(), items) }
+
+// Changes by the game.
+
+/// Uses up one held item. `leftover` is what stays in the hand after the last one, or 0.
+pub fn Inventory.consume_held(mut v: Inventory, leftover: u16, mut out: Buf, items: Items) {
+    let s = v.held_stack()
+    if s.count == 0 { return }
+    if s.count == 1 && leftover != 0 { v.put(v.held, items.stack(leftover, 1, 0)) } else {
+        v.put(v.held, s.with(s.count - 1))
+        if leftover != 0 { let _ = v.add(items.stack(leftover, 1, 0), mut out, items) }
+    }
+    v.send_slot(mut out, v.held, items)
+}
+
+pub fn Inventory.has(v: Inventory, item: u16) -> bool {
+    for i in 0..MAIN { if v.slots[i].item == item { return true } }
+    v.slots[OFFHAND].item == item
+}
+
+/// Takes one item of a kind from wherever it is.
+pub fn Inventory.take_one(mut v: Inventory, item: u16, mut out: Buf, items: Items) {
+    for k in 0..MAIN + 1 {
+        let i = if k == 0 { OFFHAND } else { k - 1 }
+        if v.slots[i].item != item { continue }
+        v.put(i, v.slots[i].with(v.slots[i].count - 1))
+        v.send_slot(mut out, i, items)
+        return
+    }
+}
+
+/// Wears out the item in a slot. Returns whether it broke.
+pub fn Inventory.wear(mut v: Inventory, i: u64, amount: u32, mut out: Buf, items: Items) -> bool {
+    let s = v.slots[i]
+    if s.item == 0 || items.of(s.item).durability == 0 { return false }
+    let damage = s.damage + amount
+    let broke = damage >= items.of(s.item).durability
+    v.put(i, if broke { Stack.default() } else { Stack { damage, count: 1, ..s } })
+    v.send_slot(mut out, i, items)
+    broke
+}
+
+/// Repairs something with mending on the body. Returns the points that are left.
+pub fn Inventory.mend(mut v: Inventory, points: i32, mut out: Buf, items: Items) -> i32 {
+    let left = points
+    for k in 0..6u64 {
+        let i = if k == 0 { v.held } else if k == 1 { OFFHAND } else { ARMOUR + k - 2 }
+        let s = v.slots[i]
+        if left <= 0 || s.damage == 0 || s.charm(MENDING) == 0 { continue }
+        let fixed = std.num.min(s.damage, left.to_u32() * 2)
+        v.slots[i].damage -= fixed
+        v.send_slot(mut out, i, items)
+        left -= (fixed.to_i32() + 1) / 2
+    }
+    left
+}
+
+/// Adds items wherever they fit and returns how many did not.
+pub fn Inventory.add(mut v: Inventory, s: Stack, mut out: Buf, items: Items) -> u32 {
+    if s.count == 0 { return 0 }
+    let most = items.of(s.item).max_stack
+    let left = s.count
+    // First onto stacks of the same item, then into free slots.
+    for pass in 0..2u32 {
+        for i in 0..MAIN {
+            if left == 0 { return 0 }
+            let there = v.slots[i]
+            let fits = if pass == 0 { there.count > 0 && there.count < most && there.like(s) } else { there.count == 0 }
+            if !fits { continue }
+            let n = std.num.min(left, most - there.count)
+            v.put(i, if there.count > 0 { there.with(there.count + n) } else { items.part(s, n) })
+            v.send_slot(mut out, i, items)
+            left -= n
+        }
+    }
+    left
+}
+
+/// Puts on the held armour and takes off what was there.
+pub fn Inventory.wear_held(mut v: Inventory, mut out: Buf, items: Items) {
+    let to = ARMOUR + items.of(v.held_stack().item).armour_slot.to_u64() - 1
+    if swap(mut v, .Some(v.held), .Some(to), items) {
+        v.send_slot(mut out, v.held, items)
+        v.send_slot(mut out, to, items)
+    }
+}
+
+/// Throws items from a slot into the world.
+pub fn Inventory.drop_from(mut v: Inventory, i: u64, count: u32, mut out: Buf, items: Items) {
+    if i >= MAIN || count == 0 || count > v.slots[i].count {
+        v.send(mut out, items)
+        return
+    }
+    let s = v.slots[i]
+    v.throw(s.with(count))
+    v.put(i, s.with(s.count - count))
+    v.send_slot(mut out, i, items)
+}
+
+/// Puts an item into the selected slot of the hotbar, as picking a block does.
+pub fn Inventory.pick(mut v: Inventory, item: u16, mut out: Buf, items: Items) {
+    for i in 0..9u64 {
+        if v.slots[i].item == item {
+            v.held = i
+            v.send_selected(mut out, items)
+            return
+        }
+    }
+    v.put(v.held, items.stack(item, 1, 0))
+    v.send_slot(mut out, v.held, items)
+}
+
+/// Clears the crafting grid and the cursor when a window closes. What does not fit is thrown.
+pub fn Inventory.put_away(mut v: Inventory, mut out: Buf, items: Items) {
+    for k in 0..13u64 {
+        let i = if k == 9 { CURSOR } else if k > 9 { TABLE_ITEM + k - 10 } else { GRID + k }
+        let s = v.slots[i]
+        if s.count == 0 { continue }
+        v.put(i, Stack.default())
+        let left = v.add(s, mut out, items)
+        v.throw(s.with(left))
+    }
+}
+
+/// Throws everything, or just removes it.
+pub fn Inventory.empty(mut v: Inventory, drop: bool) {
+    for i in 0..SLOTS {
+        if drop && i != CREATED && v.slots[i].charm(VANISHING) == 0 { v.throw(v.slots[i]) }
+        v.put(i, Stack.default())
+    }
+}
+
+/// The defence points of the armour that is worn.
+pub fn Inventory.defence(v: Inventory, items: Items) -> i32 {
+    let sum: i32 = 0
+    for i in ARMOUR..GRID { if v.slots[i].item != 0 { sum += items.of(v.slots[i].item).defence.to_i32() } }
+    sum
+}
+/// The points that enchanted armour has against a kind of harm, 20 at most.
+pub fn Inventory.protection(v: Inventory, harm: Harm) -> i32 {
+    let sum: i32 = 0
+    for i in ARMOUR..GRID {
+        let s = v.slots[i]
+        if s.magic == 0 { continue }
+        sum += s.charm(PROTECTION) + match harm {
+            .Fire | .Burn => s.charm(FIRE_PROTECTION) * 2,
+            .Blast => s.charm(BLAST_PROTECTION) * 2,
+            .Shot => s.charm(SHOT_PROTECTION) * 2,
+            .Fall => s.charm(FEATHER_FALLING) * 3,
+            _ => 0,
+        }
+    }
+    std.num.min(sum, 20)
+}
+pub fn Inventory.armour(v: Inventory) -> [Stack] from { v } { v.slots[ARMOUR..GRID] }
+
+// Item stack requests.
+
+/// Carries out one request and writes the response. Returns false when the rest of the packet
+/// cannot be read.
+pub fn Inventory.request(mut v: Inventory, mut r: Reader, creative: bool, mut out: Buf, charms: Charms, mut items: Items) -> bool {
+    let id = r.vari32()
+    let slots = v.slots.clone()
+    let window = v.window.clone()
+    let thrown = v.thrown.len()
+    let changed = (v.window_changed, v.armour_changed)
+    let q = Request { touched: [], crafting: false, rehearsal: false, names: [] }
+    if v.open == .Anvil {
+        // The new name of an item comes last, but is needed earlier.
+        let ahead = r
+        let trial = Request { touched: [], crafting: false, rehearsal: true, names: [] }
+        let unheard = Buf.new()
+        for _ in 0..ahead.count() {
+            let _ = ahead.varu32()
+            if action(mut v, mut trial, ahead.u8(), mut ahead, creative, mut unheard, charms, mut items) == .Unreadable { break }
+        }
+        for _ in 0..std.num.min(ahead.count(), 8) { q.names.push(std.text.from_utf8_lossy(ahead.blob())) }
+        v.slots = slots.clone()
+        v.thrown.truncate(thrown)
+    }
+    let ok = true
+    let readable = true
+    for _ in 0..r.count() {
+        let _ = r.varu32()
+        match action(mut v, mut q, r.u8(), mut r, creative, mut out, charms, mut items) {
+            .Done => {},
+            .Refused => { ok = false },
+            .Unreadable => {
+                readable = false
+                break
+            },
+        }
+    }
+    if readable {
+        for _ in 0..r.count() { let _ = r.blob() }
+        let _ = r.u32()
+    }
+    ok = ok && readable && r.ok
+    if ok {
+        // Nothing that was crafted gets lost.
+        if q.crafting {
+            let made = v.slots[CREATED]
+            let left = v.add(made, mut out, items)
+            v.throw(made.with(left))
+        }
+        v.put(CREATED, Stack.default())
+    } else {
+        v.slots = slots
+        v.window = window
+        v.thrown.truncate(thrown)
+        v.spent = 0
+        v.worked = false
+        v.earned = 0
+        v.bought = .None
+        v.window_changed = changed.0
+        v.armour_changed = changed.1
+    }
+    respond(v, q, mut out, id, ok, items)
+    readable && r.ok
+}
+
+priv fn outcome(ok: bool) -> Outcome { if ok { .Done } else { .Refused } }
+
+/// Carries out one action. It is unreadable when nobody knows its size.
+priv fn action(mut v: Inventory, mut q: Request, kind: u8, mut r: Reader, creative: bool, mut out: Buf, charms: Charms, mut items: Items) -> Outcome {
+    match kind {
+        // Take, place.
+        0 | 1 => {
+            let count = r.u8().to_u32()
+            let from_slot = read_slot(v, mut q, mut r)
+            let to = read_slot(v, mut q, mut r)
+            outcome(transfer(mut v, from_slot, to, count, items))
+        },
+        2 => {
+            let a = read_slot(v, mut q, mut r)
+            let b = read_slot(v, mut q, mut r)
+            outcome(swap(mut v, a, b, items))
+        },
+        // Drop, destroy, consume.
+        3 | 4 | 5 => {
+            let count = r.u8().to_u32()
+            let place = read_slot(v, mut q, mut r)
+            if kind == 3 { let _ = r.flag() }
+            // The recipe has taken it already.
+            if kind == 5 { return outcome(q.crafting) }
+            let .Some(i) = place else { return .Refused }
+            let s = v.at(i)
+            if count == 0 || count > s.count || (kind == 4 && !creative) { return .Refused }
+            if kind == 3 { v.throw(s.with(count)) }
+            v.put(i, s.with(s.count - count))
+            .Done
+        },
+        6 => {
+            let _ = r.u8()
+            .Done
+        },
+        9 | 19 => .Done,
+        // Mine a block.
+        11 => {
+            let _ = r.vari32()
+            let _ = r.vari32()
+            let _ = r.u32()
+            .Done
+        },
+        // Craft, craft from the inventory.
+        12 | 13 => {
+            let recipe = r.varu32()
+            let times = r.u8().to_u32()
+            if kind == 13 { for _ in 0..r.count() { if !skip_ingredient(mut r) { return .Unreadable } } }
+            outcome(r.ok && craft(mut v, mut q, recipe, times, kind == 13, mut out, mut items))
+        },
+        // Pick from the creative menu.
+        14 => {
+            let item = r.varu32()
+            let _ = r.u8()
+            if !creative || !items.exists(item) || !items.of(item.to_u16()).in_creative { return .Refused }
+            v.put(CREATED, items.stack(item.to_u16(), items.of(item.to_u16()).max_stack, 0))
+            .Done
+        },
+        // Work at an anvil. The name is one of the texts after the actions.
+        15 => {
+            let _ = r.varu32()
+            let which = r.i32()
+            if q.rehearsal { return .Done }
+            let name: Option<str> = if which >= 0 && which.to_u64() < q.names.len() { .Some(q.names[which.to_u64()].clone()) } else { .None }
+            outcome(r.ok && v.rework(mut q, name, charms, mut items))
+        },
+        // A grindstone.
+        16 => {
+            let _ = r.u32()
+            let _ = r.u8()
+            let _ = r.vari32()
+            outcome(r.ok && v.grind(mut q, charms, items))
+        },
+        // The expected result, repeated.
+        20 => {
+            for _ in 0..r.count() {
+                let named = r.varu32() != 0
+                let _ = r.u8()
+                if named {
+                    let _ = r.blob()
+                    let _ = r.vari32()
+                }
+                let _ = r.u16()
+                let _ = r.varu32()
+                let _ = r.blob()
+            }
+            let _ = r.u8()
+            .Done
+        },
+        _ => .Unreadable,
+    }
+}
+
+/// Reads which slot is meant and notes it for the response.
+priv fn read_slot(v: Inventory, mut q: Request, mut r: Reader) -> Option<u64> {
+    let container = r.u8()
+    if r.flag() { let _ = r.u32() }
+    let slot = r.u8()
+    let _ = r.u32()
+    let i = resolve(v, container, slot)
+    // The created item is not a real slot, so clients do not expect to hear about it.
+    if i is .Some(at) && at != CREATED { touch(mut q, Touched { container, slot, at }) }
+    i
+}
+pub fn touch(mut q: Request, t: Touched) { if !q.touched.contains(t) && q.touched.len() < 64 { q.touched.push(t) } }
+
+/// Whether an item is cursed to stay on the body.
+priv fn bound(v: Inventory, i: u64) -> bool { i >= ARMOUR && i < GRID && v.slots[i].charm(BINDING) > 0 }
+
+/// Whether an item may be put into a slot.
+priv fn accepts(v: Inventory, i: u64, item: u16, items: Items) -> bool {
+    if i == CREATED { return false }
+    if i >= ARMOUR && i < GRID { return items.of(item).armour_slot.to_u64() == i - ARMOUR + 1 }
+    if i == TABLE_SECOND && v.open == .Enchanting { return items.of(item).name == "lapis_lazuli" }
+    if i < WINDOW { return true }
+    let slot = i - WINDOW
+    match v.open {
+        .Furnace => slot != RESULT,
+        .Brewing => if slot == BREW_REAGENT { true } else if slot == BREW_FUEL { items.of(item).name == "blaze_powder" } else { items.of(item).brewable() },
+        _ => true,
+    }
+}
+
+priv fn transfer(mut v: Inventory, from_slot: Option<u64>, to_slot: Option<u64>, count: u32, items: Items) -> bool {
+    let .Some(a) = from_slot else { return false }
+    let .Some(b) = to_slot else { return false }
+    let s = v.at(a)
+    let there = v.at(b)
+    if a == b || count == 0 || count > s.count || bound(v, a) || !accepts(v, b, s.item, items) { return false }
+    if there.count + count > items.of(s.item).max_stack || (there.count > 0 && !there.like(s)) { return false }
+    v.put(b, if there.count > 0 { there.with(there.count + count) } else if count == s.count && a != CREATED { s } else { items.part(s, count) })
+    v.put(a, s.with(s.count - count))
+    true
+}
+
+priv fn swap(mut v: Inventory, a: Option<u64>, b: Option<u64>, items: Items) -> bool {
+    let .Some(i) = a else { return false }
+    let .Some(j) = b else { return false }
+    let x = v.at(i)
+    let y = v.at(j)
+    if i == j || i == CREATED || j == CREATED || bound(v, i) || bound(v, j) { return false }
+    if (x.item != 0 && !accepts(v, j, x.item, items)) || (y.item != 0 && !accepts(v, i, y.item, items)) { return false }
+    v.put(i, y)
+    v.put(j, x)
+    true
+}
+
+/// Takes the ingredients of a recipe from the grid, or with `anywhere` also from the inventory,
+/// and puts the result into `CREATED`.
+priv fn craft(mut v: Inventory, mut q: Request, id: u32, times: u32, anywhere: bool, mut out: Buf, mut items: Items) -> bool {
+    match v.open {
+        .Enchanting if !anywhere => { return enchant_item(mut v, mut q, id.to_u64(), items) },
+        .Trade => { return v.trade(mut q, id.to_u64(), times, anywhere, items) },
+        _ => {},
+    }
+    let forged: Option<Recipe> = if v.open == .Smithing { if items.recipe(id) is .Some(f) { .Some(f.to_owned()) } else { .None } } else { .None }
+    if forged is .Some(f) && f.place != .Table { return v.smith(mut q, f, mut items) }
+    let .Some(recipe) = items.recipe(id) else { return false }
+    match v.open {
+        .Stonecutter if recipe.place == .Stonecutter => { return v.cut(mut q, recipe, times, items) },
+        _ => {},
+    }
+    if times == 0 || recipe.place != .Table || recipe.outputs.len() == 0 || q.crafting || (!recipe.small && v.open != .Table) { return false }
+    q.crafting = true
+    let used: u32 = 0
+    for input in recipe.inputs {
+        let needed = input.count * times
+        for i in 0..GRID + 9 {
+            if needed == 0 { break }
+            let grid = i >= GRID
+            let s = v.slots[i]
+            if s.count == 0 || !(grid || (anywhere && i < MAIN)) || !input.choices.contains(s.item) { continue }
+            let bit: u32 = if grid { 1u32 << (i - GRID).to_u32() } else { 0 }
+            if !anywhere && (used & bit != 0 || s.count < needed) { continue }
+            used = used | bit
+            let n = std.num.min(needed, s.count)
+            v.put(i, s.with(s.count - n))
+            let slot = if !grid { i } else if v.open == .Table { i - GRID + 32 } else { i - GRID + 28 }
+            touch(mut q, Touched { container: if grid { 13 } else { 12 }, slot: slot.to_u8(), at: i })
+            needed -= n
+        }
+        if needed > 0 { return false }
+    }
+    // Everything in the grid has to be part of the recipe.
+    if !anywhere { for i in 0..9u64 { if v.slots[GRID + i].count > 0 && used >> i.to_u32() & 1 == 0 { return false } } }
+    let made = recipe.outputs[0]
+    v.put(CREATED, items.stack(made.item, made.count * times, 0))
+    // Buckets and the like.
+    for other in recipe.outputs[1..] {
+        let s = items.stack(other.item, other.count * times, 0)
+        let left = v.add(s, mut out, items)
+        v.throw(s.with(left))
+    }
+    true
+}
+
+/// Enchants what is on the table with one of the three offers.
+priv fn enchant_item(mut v: Inventory, mut q: Request, offer: u64, items: Items) -> bool {
+    let s = v.slots[TABLE_ITEM]
+    if offer >= v.offers.len() || q.crafting || s.count != 1 || s.net != v.offered_for || v.offers[offer].charms.len() == 0 { return false }
+    let price = offer.to_i32() + 1
+    // Creative players have no levels.
+    if v.levels >= 0 {
+        let lapis = v.slots[TABLE_SECOND]
+        if v.levels < v.offers[offer].cost || v.levels < price || lapis.count.to_i32() < price { return false }
+        v.put(TABLE_SECOND, lapis.with(lapis.count - price.to_u32()))
+        touch(mut q, Touched { container: 23, slot: 15, at: TABLE_SECOND })
+    }
+    q.crafting = true
+    let made = items.part(s, 1)
+    if s.item == items.book {
+        made.item = items.charmed_book
+        made.magic = BOOK
+    }
+    for (kind, level) in v.offers[offer].charms { let _ = made.enchant(kind, level) }
+    v.put(TABLE_ITEM, Stack.default())
+    touch(mut q, Touched { container: 22, slot: 14, at: TABLE_ITEM })
+    v.put(CREATED, made)
+    v.spent = if v.levels >= 0 { price } else { 0 }
+    v.worked = true
+    true
+}
+
+/// Skips an ingredient that the client lists. The server looks at the recipe instead.
+priv fn skip_ingredient(mut r: Reader) -> bool {
+    let kind = r.varu32()
+    let _ = r.u8()
+    if kind > 3 { return false }
+    if kind > 0 { let _ = r.blob() }
+    // A name has a variant and MoLang a version.
+    if kind == 1 { let _ = r.vari32() }
+    if kind == 2 { let _ = r.u16() }
+    let _ = r.u16()
+    r.ok
+}
+
+/// Tells the client the outcome: the new contents of every slot involved, by container.
+priv fn respond(v: Inventory, q: Request, mut out: Buf, id: i32, ok: bool, items: Items) {
+    let containers: Vec<u8> = []
+    if ok { for t in q.touched { if !containers.contains(t.container) { containers.push(t.container) } } }
+    out.packet(148) { mut b => {
+        b.varu32(1)
+        b.u8(if ok { 0 } else { 1 })
+        b.vari32(id)
+        b.flag(containers.len() > 0)
+        if containers.len() > 0 {
+            b.varu64(containers.len())
+            for c in containers {
+                b.u8(c)
+                b.flag(false)
+                let count: u64 = 0
+                for t in q.touched { if t.container == c { count += 1 } }
+                b.varu64(count)
+                for t in q.touched { if t.container == c { slot_info(mut b, t.slot, v.at(t.at), items) } }
+            }
+        }
+    } }
+}
+
+priv fn slot_info(mut b: Buf, slot: u8, s: Stack, items: Items) {
+    b.u8(slot)
+    b.u8(slot)
+    b.u8(s.count.to_u8())
+    b.flag(s.count > 0)
+    if s.count > 0 { b.vari32(s.net.to_i32()) }
+    b.string(items.tag(s).name)
+    b.flag(false)
+    b.vari32(s.damage.to_i32())
+}

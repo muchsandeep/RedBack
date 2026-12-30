@@ -1,0 +1,300 @@
+/// Nether portals: lighting and breaking them, and travelling through them.
+///
+/// The game keeps a list of the portals there are, one place inside each, so that nobody has to
+/// search the world for them. Generated portals are always ruins, so every portal has been made by
+/// `light_portal` or `build_portal` and is on that list.
+namespace redback
+
+/// Sizes of the inside of a portal.
+priv const NARROWEST: i32 = 2
+priv const LOWEST: i32 = 3
+priv const LARGEST: i32 = 21
+/// How far from the matching place a portal is used, and where a new one may be built.
+priv const PORTAL_SEARCH: i32 = 128
+priv const PORTAL_ROOM: i32 = 16
+/// The chunks around a new portal that have to be there first, in blocks.
+priv const PORTAL_AROUND: i32 = 20
+/// Ticks in a portal before it takes a player away.
+priv const PORTAL_WAIT: i32 = 80
+
+@derive(Copy) pub struct Place { pub x: i32, pub y: i32, pub z: i32 }
+
+// Frames.
+
+/// The inside of a frame: its lowest corner and its size.
+@derive(Copy) priv struct Frame { x: i32, y: i32, z: i32, wide: i32, high: i32 }
+
+/// Whether a block is part of the inside: of a lit portal with this state, or, without one, of an
+/// empty frame.
+priv fn Game.inside_frame(mut g: Game, x: i32, y: i32, z: i32, lit: Option<u16>) -> bool {
+    let block = g.world.block(x, y, z)
+    if lit is .Some(state) { block == state } else { block == AIR || is_fire(block) }
+}
+/// How many places in a row from here on are part of the inside.
+priv fn Game.stretch_of(mut g: Game, x: i32, y: i32, z: i32, dx: i32, dy: i32, dz: i32, lit: Option<u16>) -> i32 {
+    let n: i32 = 0
+    while n <= LARGEST && g.inside_frame(x + n * dx, y + n * dy, z + n * dz, lit) { n += 1 }
+    n
+}
+
+/// Finds the complete frame around a place. It goes along x or along z.
+priv fn Game.find_frame(mut g: Game, x: i32, y: i32, z: i32, along_x: bool, lit: Option<u16>) -> Option<Frame> {
+    let dx: i32 = if along_x { 1 } else { 0 }
+    let dz = 1 - dx
+    let down = g.stretch_of(x, y, z, 0, -1, 0, lit)
+    if down == 0 || down > LARGEST { return .None }
+    let low = y - down + 1
+    let back = g.stretch_of(x, low, z, -dx, 0, -dz, lit) - 1
+    let (ox, oz) = (x - back * dx, z - back * dz)
+    let wide = g.stretch_of(ox, low, oz, dx, 0, dz, lit)
+    let high = g.stretch_of(ox, low, oz, 0, 1, 0, lit)
+    if back >= LARGEST || wide < NARROWEST || wide > LARGEST || high < LOWEST || high > LARGEST { return .None }
+    for h in -1..high + 1 {
+        for w in -1..wide + 1 {
+            let side = w < 0 || w == wide
+            let edge = h < 0 || h == high
+            // Corners do not matter.
+            if side && edge { continue }
+            let (bx, bz) = (ox + w * dx, oz + w * dz)
+            if !(if side || edge { g.world.block(bx, low + h, bz) == BLOCK_OBSIDIAN } else { g.inside_frame(bx, low + h, bz, lit) }) { return .None }
+        }
+    }
+    .Some(Frame { x: ox, y: low, z: oz, wide, high })
+}
+
+/// Lights the portal around a place. Returns whether there is one.
+pub fn Game.light_portal(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    for along_x in [false, true] {
+        let .Some(f) = g.find_frame(x, y, z, along_x, .None) else { continue }
+        for h in 0..f.high {
+            for w in 0..f.wide {
+                if along_x { g.change_block(f.x + w, f.y + h, f.z, STATE_PORTAL_X) } else { g.change_block(f.x, f.y + h, f.z + w, STATE_PORTAL_Z) }
+            }
+        }
+        g.note_portal(Place { x: f.x, y: f.y, z: f.z })
+        return true
+    }
+    false
+}
+
+/// Something next to a portal block has changed: without a complete frame, all of it goes out.
+pub fn Game.check_portal(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let along_x = block == STATE_PORTAL_X
+    if g.find_frame(x, y, z, along_x, .Some(block)).is_some() { return }
+    let open: Vec<Place> = [Place { x, y, z }]
+    while (try open.pop()).ok() is .Some(p) {
+        if g.world.block(p.x, p.y, p.z) != block { continue }
+        g.change_block(p.x, p.y, p.z, AIR)
+        for way in [-1i32, 1] {
+            open.push(Place { y: p.y + way, ..p })
+            open.push(if along_x { Place { x: p.x + way, ..p } } else { Place { z: p.z + way, ..p } })
+        }
+    }
+    g.sound("break", x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5, .Some(block), .None)
+}
+
+// The list.
+
+/// Reads the list from the world file.
+pub fn Game.load_portals(mut g: Game) {
+    let .Some(data) = g.world.read(PORTALS) else { return }
+    let r = Reader.new(data)
+    while r.left() >= 12 { g.portals.push(Place { x: r.i32(), y: r.i32(), z: r.i32() }) }
+}
+priv fn Game.save_portals(mut g: Game) {
+    let b = Buf.new()
+    for p in g.portals {
+        b.u32(p.x.to_u32())
+        b.u32(p.y.to_u32())
+        b.u32(p.z.to_u32())
+    }
+    g.world.write(PORTALS, move b.bytes)
+}
+
+priv fn Game.note_portal(mut g: Game, p: Place) {
+    if g.portals.find_index({ o => o.x == p.x && o.y == p.y && o.z == p.z }).is_some() { return }
+    g.portals.push(p)
+    g.save_portals()
+}
+
+/// The portal next to a place, not further away than `PORTAL_SEARCH`.
+priv fn Game.nearest_portal(mut g: Game, to: Place) -> Option<Place> {
+    while true {
+        let best: Option<u64> = .None
+        let least = 0x7FFF_FFFF_FFFFi64
+        for i in 0..g.portals.len() {
+            let p = g.portals[i]
+            let (dx, dy, dz) = ((p.x - to.x).to_i64(), (p.y - to.y).to_i64(), (p.z - to.z).to_i64())
+            let d = dx * dx + dy * dy + dz * dz
+            if realm.of(p.y) != realm.of(to.y) || dx.abs() > PORTAL_SEARCH.to_i64() || dz.abs() > PORTAL_SEARCH.to_i64() || d >= least { continue }
+            least = d
+            best = .Some(i)
+        }
+        let i = best ?? { return .None }
+        let p = g.portals[i]
+        if is_portal(g.world.block(p.x, p.y, p.z)) { return .Some(p) }
+        // It has gone out since.
+        let _ = try g.portals.swap_remove(i)
+        g.save_portals()
+    }
+    .None
+}
+
+// Building.
+
+/// A place for a portal and where it goes along.
+@derive(Copy) priv struct Spot { x: i32, y: i32, z: i32, ax: i32, az: i32 }
+
+/// Whether there is room for a portal with the lowest corner of its inside here: solid ground and
+/// four free blocks above it, `deep` blocks to the side.
+priv fn Game.has_room(mut g: Game, s: Spot, deep: i32) -> bool {
+    for side in 0..deep {
+        for along in (if deep > 1 { -1i32 } else { 0 })..3 {
+            for h in -1..4i32 {
+                let block = g.world.block(s.x + along * s.ax + side * s.az, s.y + h, s.z + along * s.az - side * s.ax)
+                if h < 0 { if !g.world.blocks.of(block).solid { return false } } else if block != AIR { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Finds the best place for a portal around another one.
+priv fn Game.find_room(mut g: Game, at: Place, deep: i32) -> Option<Spot> {
+    let of = realm.of(at.y)
+    let low = realm.base(of) + realm.bottom(of)
+    let first = g.random.below(4)
+    let ways: i32 = if deep > 1 { 4 } else { 2 }
+    let found: Option<Spot> = .None
+    let best = 0x7FFF_FFFFi32
+    for dx in -PORTAL_ROOM..PORTAL_ROOM + 1 {
+        for dz in -PORTAL_ROOM..PORTAL_ROOM + 1 {
+            let (x, z) = (at.x + dx, at.z + dz)
+            let y = realm.base(of) + realm.top(of) - 1
+            while y > low {
+                if g.world.block(x, y, z) != AIR {
+                    y -= 1
+                    continue
+                }
+                while y > low && g.world.block(x, y - 1, z) == AIR { y -= 1 }
+                let d = dx * dx + dz * dz + (y - at.y) * (y - at.y)
+                for k in 0..ways {
+                    if d >= best { break }
+                    let way = (first + k) % ways
+                    let sign: i32 = if way >= 2 { -1 } else { 1 }
+                    let s = Spot { x, y, z, ax: if way % 2 == 1 { sign } else { 0 }, az: if way % 2 == 1 { 0 } else { sign } }
+                    if !g.has_room(s, deep) { continue }
+                    found = .Some(s)
+                    best = d
+                }
+                y -= 1
+            }
+        }
+    }
+    found
+}
+
+/// The best place around another one. Without any, a platform is made in the air or in the rock.
+priv fn Game.make_room(mut g: Game, at: Place) -> Spot {
+    if g.find_room(at, 3) is .Some(s) { return s }
+    if g.find_room(at, 1) is .Some(s) { return s }
+    let of = realm.of(at.y)
+    let y = std.num.min(std.num.max(at.y, realm.base(of) + 70), realm.base(of) + realm.top(of) - 9)
+    for side in -1..2i32 {
+        for along in 0..2i32 {
+            for h in -1..3i32 { g.change_block(at.x + side, y + h, at.z + along, if h < 0 { BLOCK_OBSIDIAN } else { AIR }) }
+        }
+    }
+    Spot { x: at.x, y, z: at.z, ax: 0, az: 1 }
+}
+
+/// Builds a portal near a place and returns where it is.
+priv fn Game.build_portal(mut g: Game, at: Place) -> Place {
+    let s = g.make_room(at)
+    for lit in [false, true] {
+        for along in -1..3i32 {
+            for h in -1..4i32 {
+                let edge = along < 0 || along == 2 || h < 0 || h == 3
+                if edge != lit { g.change_block(s.x + along * s.ax, s.y + h, s.z + along * s.az, if edge { BLOCK_OBSIDIAN } else if s.ax != 0 { STATE_PORTAL_X } else { STATE_PORTAL_Z }) }
+            }
+        }
+    }
+    let p = Place { x: if s.ax < 0 { s.x - 1 } else { s.x }, y: s.y, z: if s.az < 0 { s.z - 1 } else { s.z } }
+    g.note_portal(p)
+    p
+}
+
+// Travelling.
+
+/// The place in another realm that belongs to one. Eight blocks of the overworld are one of the
+/// Nether.
+priv fn matching(p: Place, to: i32) -> Place {
+    let of = realm.of(p.y)
+    let y = realm.base(to) + std.num.min(std.num.max(realm.local(p.y), realm.bottom(to)), realm.top(to))
+    if of == to { Place { x: p.x, y, z: p.z } } else if to == realm.NETHER { Place { x: p.x >> 3, y, z: p.z >> 3 } } else { Place { x: p.x * 8, y, z: p.z * 8 } }
+}
+/// Where a portal at a place leads to.
+priv fn other_side(p: Place) -> Place { matching(p, if realm.of(p.y) == realm.NETHER { realm.OVERWORLD } else { realm.NETHER }) }
+
+/// Orders the chunks around a place. Returns whether all of them are there.
+priv fn Game.ground_ready(mut g: Game, p: Place) -> bool {
+    let all = true
+    for cx in realm.column(p.x - PORTAL_AROUND, p.y)..realm.column(p.x + PORTAL_AROUND, p.y) + 1 {
+        for cz in p.z - PORTAL_AROUND >> 4..(p.z + PORTAL_AROUND >> 4) + 1 {
+            if g.world.loaded(cx, cz).is_some() { continue }
+            let _ = g.world.want(cx, cz)
+            all = false
+        }
+    }
+    all
+}
+
+priv fn Game.arrive(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    g.players[i].in_portal = 0
+    g.players[i].portal_used = true
+    g.teleport(i, x.to_f32() + 0.5, y.to_f32() + EYES, z.to_f32() + 0.5)
+}
+
+/// Follows a player who may be in a portal, and takes the player away in time.
+pub fn Game.follow_portal(mut g: Game, i: u64) {
+    let at = Place { x: block_of(g.players[i].x), y: block_of(g.players[i].feet() + 0.0625), z: block_of(g.players[i].z) }
+    if !is_portal(g.world.peek(at.x, at.y, at.z)) && !is_portal(g.world.peek(at.x, at.y + 1, at.z)) {
+        if g.world.loaded(realm.column(at.x, at.y), at.z >> 4).is_none() { return }
+        g.players[i].in_portal = 0
+        g.players[i].portal_used = false
+        return
+    }
+    // Whoever has just arrived has to step out before it works again.
+    if g.players[i].portal_used { return }
+    g.players[i].in_portal += 1
+    let time = g.players[i].in_portal
+    let due = time >= PORTAL_WAIT || g.players[i].mode == .Creative
+    if !due && time % 20 != 1 { return }
+    let to = other_side(at)
+    let there = g.nearest_portal(to)
+    if there.is_none() {
+        // The chunks are made while the player waits.
+        if !g.ground_ready(to) || !due { return }
+        there = .Some(g.build_portal(to))
+    }
+    if due && there is .Some(p) { g.arrive(i, p.x, p.y, p.z) }
+}
+
+/// Sends a player to a safe place in another realm without a portal.
+pub fn Game.send_to_realm(mut g: Game, i: u64, to: i32) {
+    let s = g.make_room(matching(Place { x: block_of(g.players[i].x), y: block_of(g.players[i].feet() + 0.0625), z: block_of(g.players[i].z) }, to))
+    g.arrive(i, s.x, s.y, s.z)
+}
+
+/// Takes an item that lies in a portal to the other side, if there is a portal already. Returns
+/// whether it is gone from here, so that another one has taken its index.
+pub fn Game.carry_thing(mut g: Game, t: u64) -> bool {
+    if g.things[t].carried { return false }
+    g.things[t].carried = true
+    let to = other_side(Place { x: block_of(g.things[t].x), y: block_of(g.things[t].y), z: block_of(g.things[t].z) })
+    let p = g.nearest_portal(to) ?? { return false }
+    let stack = g.things[t].stack
+    g.remove_thing(t)
+    g.add_thing(Thing { kind: .Item, id: 0, stack, x: p.x.to_f32() + 0.5, y: p.y.to_f32() + 0.25, z: p.z.to_f32() + 0.5, vx: 0.0, vy: 0.0, vz: 0.0, carried: true }, 10)
+    true
+}

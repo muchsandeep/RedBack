@@ -1,0 +1,587 @@
+/// Commands from the chat and the console.
+namespace redback
+
+/// The answer to a command, and whether it did what it should.
+pub struct Reply { pub ok: bool, pub text: str }
+
+/// Why a command did nothing.
+pub struct Refused { text: str }
+
+/// What is left of a line.
+pub struct Args { line: str, at: u64 = 0 }
+
+/// Takes the next word. Quotes keep words together.
+pub fn Args.next(mut a: Args) -> str {
+    let from = a.line.skip_bytes(a.at, { b => b == 32 })
+    if from >= a.line.len() { return "" }
+    let quoted = a.line.byte(from) == 34
+    if quoted { from += 1 }
+    let end = a.line.find_byte_from(from, { b => b == if quoted { 34 } else { 32 } }) ?? a.line.len()
+    a.at = std.num.min(end + 1, a.line.len())
+    a.line[from..end].clone()
+}
+/// Everything after the words that have been taken.
+pub fn Args.rest(a: Args) -> str { a.line[a.at..].trim() }
+
+/// A whole number, `other` if there is none, or nothing if it is something else.
+priv fn whole(word: str, other: i64) -> Option<i64> { if word.len() == 0 { .Some(other) } else { (try std.num.parse_i64(word)).ok() } }
+
+/// Reads `12`, `-3.5` or, counted from `base`, `~` and `~4`.
+priv fn coordinate(word: str, base: f32) -> Option<f32> {
+    let near = word.starts_with("~")
+    if near && word.len() == 1 { return .Some(base) }
+    let v = std.num.parse_f32(if near { word[1..] } else { word[..] }) catch { _ => { return .None } }
+    if near { v += base }
+    if v > -30000000.0 && v < 30000000.0 { .Some(v) } else { .None }
+}
+/// Reads three of them. Heights count from the bottom of a realm, not of the world.
+priv fn coordinates(a: str, b: str, c: str, x: f32, y: f32, z: f32) -> Option<(f32, f32, f32)> {
+    let base = realm.base(realm.of(block_of(y))).to_f32()
+    let .Some(nx) = coordinate(a, x) else { return .None }
+    let .Some(ny) = coordinate(b, y - base) else { return .None }
+    let .Some(nz) = coordinate(c, z) else { return .None }
+    if ny.abs() > 1900.0 { .None } else { .Some((nx, ny + base, nz)) }
+}
+
+/// Blocks that `/fill` changes at a time.
+priv const MOST_FILLED: i64 = 32768
+
+priv const HELP: str = """
+    /help - this list
+    /list - who is online
+    /msg <player> <text> - write to one player
+    /spawn - go back to the start
+    /tps - server performance
+    """
+priv const OPERATOR_HELP: str = """
+    For operators:
+    /tp [player] <x> <y> <z> or /tp [player] <player>
+    /dimension <overworld|nether> [player]
+    /gamemode <survival|creative|adventure|spectator> [player]
+    /give <player> <item> [count]
+    /effect <player> <effect|clear> [seconds] [strength]
+    /enchant <player> <enchantment> [level]
+    /clear [player] - remove all items
+    /heal [player]
+    /kill [player]
+    /time <set|add> <day|noon|night|midnight|ticks>
+    /weather <clear|rain|thunder> [seconds]
+    /gamerule [rule] [value]
+    /xp <points or levelsL> [player]
+    /summon <creature> [x y z]
+    /setblock <x> <y> <z> <block>
+    /fill <x> <y> <z> <x> <y> <z> <block>
+    /title <player> <text>
+    /setworldspawn - players start here
+    /seed - what the world is made from
+    /locate <building> - where the next one is
+    /say <text>
+    /kick <player> [reason]
+    /ban <player> and /pardon <player>
+    /op <player> and /deop <player>
+    /whitelist <on|off|add|remove> [player]
+    /save - write the world to the disk
+    /stop - stop the server
+    """
+
+/// Runs a command line for player `by` or for the console.
+pub fn Game.run_command(mut g: Game, by: Option<u64>, line: str) -> Reply {
+    let trimmed = line.trim()
+    let args = Args { line: if trimmed.starts_with("/") { trimmed[1..].clone() } else { trimmed.clone() } }
+    match try g.obey(by, mut args) {
+        .Ok(text) => Reply { ok: true, text: move text },
+        .Err(r) => Reply { ok: false, text: r.text.clone() },
+    }
+}
+
+priv fn Game.obey(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let name = args.next()
+    let operator = by.is_none() || g.players[by ?? 0].operator
+    match name {
+        "help" | "?" => { return if operator { "$HELP\n$OPERATOR_HELP" } else { HELP.clone() } },
+        "list" => { return g.list_players() },
+        "tps" => { return g.performance() },
+        "msg" | "w" | "tell" => { return g.whisper(by, mut args)? },
+        "spawn" => { return g.go_back(by)? },
+        _ => {},
+    }
+    if !operator && OPERATOR_COMMANDS.any({ c => c == name }) { fail Refused { text: "Only operators can use this command." } }
+    match name {
+        "tp" | "teleport" => g.command_teleport(by, mut args)?,
+        "dimension" => g.dimension(by, mut args)?,
+        "gamemode" | "gm" => g.game_mode(by, mut args)?,
+        "give" => g.give(mut args)?,
+        "effect" => g.command_effect(mut args)?,
+        "enchant" => g.command_enchant(mut args)?,
+        "clear" => {
+            let i = g.target(by, args.next())?
+            g.players[i].items.empty(false)
+            g.players[i].send_items(g.items)
+            g.after_items(i)
+            g.show_held(i)
+            "Removed all items of ${g.players[i].name}"
+        },
+        "heal" => {
+            let i = g.living_target(by, args.next())?
+            g.players[i].heal()
+            "Healed ${g.players[i].name}"
+        },
+        "kill" => {
+            let i = g.target(by, args.next())?
+            if !g.players[i].mortal() { fail Refused { text: "That player cannot die in this game mode." } }
+            g.players[i].safe_until = 0
+            let _ = g.hurt(i, 1000000.0, "died", .Plain)
+            "Killed ${g.players[i].name}"
+        },
+        "time" => g.change_time(mut args)?,
+        "weather" => g.command_weather(mut args)?,
+        "gamerule" => g.game_rule(mut args)?,
+        "xp" => g.experience(by, mut args)?,
+        "summon" => g.summon(by, mut args)?,
+        "setblock" => g.fill(by, mut args, true)?,
+        "fill" => g.fill(by, mut args, false)?,
+        "title" => {
+            let i = g.other(args.next())?
+            let text = args.rest()
+            if text.len() == 0 { fail Refused { text: "Usage: /title <player> <text>" } }
+            g.players[i].out.title(text)
+            "Showed it to ${g.players[i].name}"
+        },
+        "setworldspawn" => g.set_spawn(by)?,
+        "seed" => "The seed is ${g.world.level.seed.to_i64()}",
+        "locate" => g.command_locate(by, mut args)?,
+        "say" => {
+            let text = args.rest()
+            if text.len() == 0 { fail Refused { text: "Usage: /say <text>" } }
+            g.announce("§d[${g.speaker(by)}] $text")
+            "Said it to everyone"
+        },
+        "kick" => {
+            let i = g.other(args.next())?
+            g.leaving.push(Leaving { player: i, since: g.players[i].since, reason: args.rest() })
+            "Kicked ${g.players[i].name}"
+        },
+        "ban" => {
+            let who = args.next()
+            if g.player_named(who) is .Some(i) { g.leaving.push(Leaving { player: i, since: g.players[i].since, reason: "" }) }
+            listed(g.lists.banned.add(who), who, " is banned now", " was banned already")?
+        },
+        "pardon" => {
+            let who = args.next()
+            listed(g.lists.banned.remove(who), who, " may join again", " was not banned")?
+        },
+        "op" | "deop" => g.promote(name == "op", args.next())?,
+        "whitelist" => g.whitelist(mut args)?,
+        "save" => {
+            g.save_mobs()
+            if !g.save_all() { fail Refused { text: "Not everything could be saved. Is the disk full?" } }
+            "Everything is saved"
+        },
+        "stop" => {
+            g.stopping = true
+            "Stopping the server"
+        },
+        _ => { fail Refused { text: "Unknown command. Use /help for a list." } },
+    }
+}
+priv const OPERATOR_COMMANDS: [str; 31] = [
+    "tp", "teleport", "dimension", "gamemode", "gm", "give", "effect", "enchant", "clear", "heal", "kill", "time", "weather", "gamerule", "xp", "summon", "setblock", "fill", "title", "setworldspawn", "seed", "locate", "say", "kick",
+    "ban", "pardon", "op", "deop", "whitelist", "save", "stop",
+]
+
+// Who a command is about.
+
+/// The player with a name, or the one who typed the command.
+priv fn Game.target(g: Game, by: Option<u64>, name: str) -> u64 fails { Refused } {
+    if name.len() > 0 && name != "@s" { return g.player_named(name) ?? { fail Refused { text: "There is no player named $name" } } }
+    by ?? { fail Refused { text: "Say which player." } }
+}
+/// The player with a name, who has to be given.
+priv fn Game.other(g: Game, name: str) -> u64 fails { Refused } { g.target(.None, name)? }
+priv fn Game.living_target(g: Game, by: Option<u64>, name: str) -> u64 fails { Refused } {
+    let i = g.target(by, name)?
+    if g.players[i].dead { fail Refused { text: "That player is dead." } }
+    i
+}
+priv fn only_players(by: Option<u64>) -> u64 fails { Refused } { by ?? { fail Refused { text: "Only players can use this command." } } }
+/// The name that others see before what somebody says.
+priv fn Game.speaker(g: Game, by: Option<u64>) -> str { if by is .Some(i) { g.players[i].name.clone() } else { "Server" } }
+
+// Commands for everybody.
+
+priv fn Game.list_players(g: Game) -> str {
+    let out = "${g.online}/${g.config.max_players} players online"
+    let first = true
+    for p in g.players {
+        if p.stage != .Playing { continue }
+        out.push(if first { ": " } else { ", " })
+        out.push(p.name)
+        first = false
+    }
+    out
+}
+
+priv fn Game.performance(g: Game) -> str {
+    let out = ""
+    out.push_f64(g.tps, 1)
+    out.push(" ticks per second, ${g.tick_nanos / 1000} microseconds of work per tick (50000 available), ${g.mobs.len()} creatures")
+    out
+}
+
+priv fn Game.whisper(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let name = args.next()
+    let text = args.rest()
+    if text.len() == 0 || text.len() > 512 { fail Refused { text: "Usage: /msg <player> <text>" } }
+    let to = g.other(name)?
+    if by is .Some(i) {
+        if g.players[i].chat_budget <= 0 { fail Refused { text: "You are sending messages too quickly." } }
+        g.players[i].chat_budget -= 1
+    }
+    g.tell(to, "§7${g.speaker(by)} whispers: $text")
+    "You whispered to ${g.players[to].name}"
+}
+
+priv fn Game.go_back(mut g: Game, by: Option<u64>) -> str fails { Refused } {
+    let i = only_players(by)?
+    if g.players[i].dead { fail Refused { text: "" } }
+    g.to_spawn(i)
+    "Back at the start"
+}
+
+// Commands for operators.
+
+priv fn Game.command_teleport(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let words: Vec<str> = []
+    for _ in 0..4 {
+        let w = args.next()
+        if w.len() > 0 { words.push(move w) }
+    }
+    // With two or four words, the first one names the player.
+    let named = words.len() == 2 || words.len() == 4
+    let i = g.target(by, if named { words[0] } else { "" })?
+    let first: u64 = if named { 1 } else { 0 }
+    if words.len() - first == 1 {
+        let o = g.other(words[first])?
+        g.teleport(i, g.players[o].x, g.players[o].y, g.players[o].z)
+        return "Teleported to ${g.players[o].name}"
+    }
+    let usage = "Usage: /tp [player] <x> <y> <z> or /tp [player] <player>"
+    if words.len() - first != 3 { fail Refused { text: usage } }
+    let .Some((x, y, z)) = coordinates(words[first], words[first + 1], words[first + 2], g.players[i].x, g.players[i].y - EYES, g.players[i].z) else { fail Refused { text: usage } }
+    g.teleport(i, x, y + EYES, z)
+    let out = "Teleported to "
+    out.push_f32(x, 1)
+    out.push(" ")
+    out.push_f32(y - realm.base(realm.of(block_of(y))).to_f32(), 1)
+    out.push(" ")
+    out.push_f32(z, 1)
+    out
+}
+
+/// Brings a player to another realm, near the matching place.
+priv fn Game.dimension(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let name = args.next()
+    let to = match name {
+        "nether" => realm.NETHER,
+        "overworld" => realm.OVERWORLD,
+        _ => { fail Refused { text: "Usage: /dimension <overworld|nether> [player]" } },
+    }
+    let i = g.living_target(by, args.next())?
+    if g.players[i].realm() == to { fail Refused { text: "${g.players[i].name} is there already" } }
+    g.send_to_realm(i, to)
+    "${g.players[i].name} is in the $name now"
+}
+
+priv fn Game.game_mode(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let mode = Mode.parse(args.next()) ?? { fail Refused { text: "Usage: /gamemode <survival|creative|adventure|spectator> [player]" } }
+    let i = g.target(by, args.next())?
+    g.players[i].change_mode(mode)
+    let b = Buf.new()
+    b.update_gamemode(entity_of(i), mode)
+    g.show(i, b)
+    if by == .Some(i) { "Your game mode is now ${mode.name()}" } else { "${g.players[i].name}'s game mode is now ${mode.name()}" }
+}
+priv fn Player.change_mode(mut p: Player, mode: Mode) {
+    p.mode = mode
+    p.flying = mode == .Spectator || (p.flying && mode == .Creative)
+    p.fall_from = p.y
+    p.out.set_gamemode(mode)
+    p.out.update_abilities(mode, p.flying)
+}
+
+priv fn Game.give(mut g: Game, mut args: Args) -> str fails { Refused } {
+    let name = args.next()
+    let wanted = args.next()
+    let count = whole(args.next(), 1) ?? 0
+    if wanted.len() == 0 || count < 1 || count > 2304 { fail Refused { text: "Usage: /give <player> <item> [count]" } }
+    let i = g.other(name)?
+    let item = g.items.wanted(wanted)
+    if item == 0 { fail Refused { text: "There is no item named $wanted" } }
+    g.players[i].take(g.items.stack(item, count.to_u32(), 0), g.items)
+    g.after_items(i)
+    g.show_held(i)
+    "Gave $count $wanted to ${g.players[i].name}"
+}
+/// Finds an item by its name, or one of its variants, as in `potion:14`.
+priv fn Items.wanted(t: Items, name: str) -> u16 {
+    if t.find(name) != 0 { return t.find(name) }
+    let colon = name.rfind(":") ?? { return 0 }
+    let variant = whole(name[colon + 1..].clone(), -1) ?? -1
+    let first = t.find(name[..colon].clone())
+    if first == 0 || variant < 0 { return 0 }
+    for i in 1..t.all.len() { if t.all[i].id == t.all[first.to_u64()].id && t.all[i].variant.to_i64() == variant { return i.to_u16() } }
+    0
+}
+
+/// Gives an effect to a player, or takes one or all away.
+priv fn Game.command_effect(mut g: Game, mut args: Args) -> str fails { Refused } {
+    let i = g.target(.None, args.next())?
+    let name = args.next()
+    if name == "clear" {
+        let what = effect_named(args.next())
+        if what == 0 { g.relieve_all(i) } else { let _ = g.relieve(i, what) }
+        return "${g.players[i].name} has recovered"
+    }
+    let kind = effect_named(name)
+    let seconds = whole(args.next(), 30) ?? -1
+    let strength = whole(args.next(), 0) ?? -1
+    if kind == 0 || seconds < 0 || seconds > 1000000 || strength < 0 || strength > 255 { fail Refused { text: "Usage: /effect <player> <effect|clear> [seconds] [strength]" } }
+    if g.players[i].dead { fail Refused { text: "That player is dead." } }
+    if seconds == 0 { let _ = g.relieve(i, kind) } else { g.affect(i, Effect { kind, level: strength.to_i32() + 1, left: seconds.to_i32() * 20 }) }
+    "Gave $name to ${g.players[i].name}"
+}
+
+/// Enchants what a player holds.
+priv fn Game.command_enchant(mut g: Game, mut args: Args) -> str fails { Refused } {
+    let i = g.target(.None, args.next())?
+    let name = args.next()
+    let level = whole(args.next(), 1) ?? 0
+    let kind = g.charms.find(name) ?? { fail Refused { text: "Usage: /enchant <player> <enchantment> [level]" } }
+    if level < 1 || level > g.charms.most(kind).to_i64() { fail Refused { text: "The level can be 1 to ${g.charms.most(kind)}" } }
+    let held = g.players[i].items.held_stack()
+    if held.item == 0 || !g.charms.suits(kind, g.items.of(held.item)) || !agrees(held, kind) { fail Refused { text: "That does not go with what ${g.players[i].name} holds" } }
+    if held.item == g.items.book {
+        held = g.items.stack(g.items.charmed_book, 1, 0)
+        held.magic = BOOK
+    }
+    if !held.enchant(kind, level.to_i32()) { fail Refused { text: "There are too many enchantments on it" } }
+    let slot = g.players[i].items.held
+    g.players[i].items.put(slot, held)
+    g.players[i].send_held(g.items)
+    "Enchanted what ${g.players[i].name} holds"
+}
+
+/// Puts items into the inventory and throws what does not fit.
+priv fn Player.take(mut p: Player, s: Stack, items: Items) {
+    let left = p.items.add(s, mut p.out, items)
+    if left > 0 { p.items.throw(s.with(left)) }
+}
+
+priv fn Game.change_time(mut g: Game, mut args: Args) -> str fails { Refused } {
+    let how = args.next()
+    let ticks = match args.next() {
+        "day" => 1000,
+        "noon" => 6000,
+        "night" => 13000,
+        "midnight" => 18000,
+        word => whole(word, -1) ?? -1,
+    }
+    if ticks < 0 || ticks > 1000000000 || (how != "set" && how != "add") { fail Refused { text: "Usage: /time <set|add> <day|noon|night|midnight|ticks>" } }
+    g.world.level.time = if how == "add" { g.world.level.time + ticks } else { ticks }
+    g.shared.set_time(g.world.level.time)
+    "The time is now ${g.world.level.time}"
+}
+
+priv fn Game.command_weather(mut g: Game, mut args: Args) -> str fails { Refused } {
+    let what = args.next()
+    let seconds = whole(args.next(), 0) ?? -1
+    if (what != "clear" && what != "rain" && what != "thunder") || seconds < 0 || seconds > 1000000 { fail Refused { text: "Usage: /weather <clear|rain|thunder> [seconds]" } }
+    g.set_weather(what != "clear", what == "thunder", seconds.to_i32() * 20)
+    "The weather is now $what"
+}
+
+/// Shows or changes a game rule.
+priv fn Game.game_rule(mut g: Game, mut args: Args) -> str fails { Refused } {
+    let name = args.next()
+    let value = args.next()
+    if name.len() == 0 {
+        let out = "randomTickSpeed = ${g.world.level.rules.speed}"
+        for n in RULE_NAMES { if rule_named(n) is .Some(rule) { out.push(", $n = ${g.world.level.rules.on(rule)}") } }
+        return out
+    }
+    if std.text.eq_ignore_ascii_case(name, "randomTickSpeed") {
+        let n = whole(value, g.world.level.rules.speed.to_i64()) ?? -1
+        if n < 0 || n > FASTEST { fail Refused { text: "Use a number from 0 to $FASTEST" } }
+        g.world.level.rules.speed = n.to_i32()
+        g.world.save_level()
+        return "$name = $n"
+    }
+    let rule = rule_named(name) ?? { fail Refused { text: "There is no such rule. Use /gamerule for a list" } }
+    if value.len() > 0 {
+        if value != "true" && value != "false" { fail Refused { text: "Usage: /gamerule <rule> <true|false>" } }
+        g.world.level.rules.set(rule, value == "true")
+        g.shared.game_rules(g.world.level.rules)
+        g.world.save_level()
+    }
+    "$name = ${g.world.level.rules.on(rule)}"
+}
+
+/// Gives or takes experience: points, or levels with an L behind the number.
+priv fn Game.experience(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let amount = args.next()
+    let levels = amount.ends_with("L") || amount.ends_with("l")
+    let n = whole(if levels { amount[..amount.len() - 1] } else { amount[..] }, 2000000000) ?? 2000000000
+    if n.abs() > if levels { 20000 } else { 1000000000 } { fail Refused { text: "Usage: /xp <points> [player] or /xp <levels>L [player]" } }
+    let i = g.target(by, args.next())?
+    let now = g.players[i].experience
+    let points = if levels { points_for(std.num.min(std.num.max(g.players[i].level() + n.to_i32(), 0), 20000)) - now } else { n.to_i32() }
+    g.players[i].learn(points)
+    "${g.players[i].name} is at level ${g.players[i].level()}"
+}
+
+/// Puts a creature somewhere, or something else.
+/// Fills a box with a block, or only one place.
+priv fn Game.fill(mut g: Game, by: Option<u64>, mut args: Args, single: bool) -> str fails { Refused } {
+    let usage = if single { "Usage: /setblock <x> <y> <z> <block>" } else { "Usage: /fill <x> <y> <z> <x> <y> <z> <block>" }
+    let (x, y, z): (f32, f32, f32) = if by is .Some(i) { (g.players[i].x, g.players[i].feet(), g.players[i].z) } else { (0.0, 0.0, 0.0) }
+    let from = coordinates(args.next(), args.next(), args.next(), x, y, z) ?? { fail Refused { text: usage } }
+    let to = from
+    if !single { to = coordinates(args.next(), args.next(), args.next(), x, y, z) ?? { fail Refused { text: usage } } }
+    let name = args.next()
+    let block: u16 = AIR
+    if name != "air" {
+        let item = g.items.wanted(name)
+        if g.items.of(item).block == 0 { fail Refused { text: "There is no block named $name" } }
+        // As somebody would put it on the ground.
+        block = g.gadgets.turn(g.items.place(item, 1, 0.0, false) ?? g.items.of(item).block.to_u16(), 1, 0.0, 0.0)
+    }
+    let (ax, ay, az) = (block_of(std.num.min(from.0, to.0)), block_of(std.num.min(from.1, to.1)), block_of(std.num.min(from.2, to.2)))
+    let (bx, high, bz) = (block_of(std.num.max(from.0, to.0)), block_of(std.num.max(from.1, to.1)), block_of(std.num.max(from.2, to.2)))
+    let size = (bx - ax + 1).to_i64() * (high - ay + 1).to_i64() * (bz - az + 1).to_i64()
+    if size > MOST_FILLED { fail Refused { text: "That is more than $MOST_FILLED blocks" } }
+    if !realm.inside(ay) || !realm.inside(high) || realm.of(ay) != realm.of(high) { fail Refused { text: "That is outside of the world" } }
+    for px in ax..bx + 1 {
+        for pz in az..bz + 1 {
+            let _ = g.world.block(px, ay, pz)
+            for py in ay..high + 1 {
+                if g.world.peek(px, py, pz) == block { continue }
+                if g.world.kind(px, py, pz).on_use.holds_items() { g.destroy(px, py, pz, .None, Stack.default(), false) }
+                g.change_block(px, py, pz, block)
+            }
+        }
+    }
+    if size == 1 { "Placed $name" } else { "Filled $size blocks with $name" }
+}
+
+priv fn Game.summon(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let name = args.next()
+    let (a, b, c) = (args.next(), args.next(), args.next())
+    if name.len() == 0 || (a.len() > 0 && c.len() == 0) || (by.is_none() && a.len() == 0) { fail Refused { text: "Usage: /summon <creature|lightning_bolt|tnt|xp_orb> [x y z]" } }
+    let (x, y, z): (f32, f32, f32) = if by is .Some(i) { (g.players[i].x, g.players[i].feet(), g.players[i].z) } else { (0.0, 0.0, 0.0) }
+    if a.len() > 0 {
+        let .Some(place) = coordinates(a, b, c, x, y, z) else { fail Refused { text: "Usage: /summon <creature> [x y z]" } }
+        x = place.0
+        y = place.1
+        z = place.2
+    }
+    match if name.starts_with("minecraft:") { name[10..].clone() } else { name.clone() } {
+        "lightning_bolt" => g.strike(block_of(x), block_of(y), block_of(z)),
+        "tnt" => g.prime(block_of(x), block_of(y), block_of(z), 80),
+        "xp_orb" => g.reward(1, x, y, z),
+        _ => {
+            let kind = g.world.life.find(name) ?? { fail Refused { text: "There is no creature named $name" } }
+            if g.mobs.len() >= MOST_MOBS { fail Refused { text: "There are too many creatures already" } }
+            let m = g.appear(kind, x, y, z)
+            g.mobs[m].stays = true
+        },
+    }
+    "Summoned $name"
+}
+
+priv fn Game.set_spawn(mut g: Game, by: Option<u64>) -> str fails { Refused } {
+    let i = only_players(by)?
+    if g.players[i].realm() != realm.OVERWORLD { fail Refused { text: "Players can only start in the overworld." } }
+    g.world.level.spawn_x = block_of(g.players[i].x)
+    g.world.level.spawn_y = block_of(g.players[i].feet() + 0.125)
+    g.world.level.spawn_z = block_of(g.players[i].z)
+    g.world.save_level()
+    "New players start here now"
+}
+
+// Lists of names.
+
+priv fn listed(done: bool, name: str, yes: str, no: str) -> str fails { Refused } {
+    if name.len() == 0 { fail Refused { text: "Say which player." } }
+    if !done { fail Refused { text: "$name$no" } }
+    "$name$yes"
+}
+
+priv fn Game.promote(mut g: Game, on: bool, name: str) -> str fails { Refused } {
+    let done = if on { g.lists.operators.add(name) } else { g.lists.operators.remove(name) }
+    if g.player_named(name) is .Some(i) {
+        g.players[i].operator = on || g.config.is_operator(name)
+        if done { g.tell(i, if on { "§eYou are an operator now." } else { "§eYou are no operator any more." }) }
+    }
+    if on { listed(done, name, " is an operator now", " was an operator already")? } else { listed(done, name, " is no operator any more", " was no operator, or is one in redback.conf")? }
+}
+
+priv fn Game.whitelist(mut g: Game, mut args: Args) -> str fails { Refused } {
+    let what = args.next()
+    let name = args.next()
+    match what {
+        "on" | "off" => {
+            g.config.whitelist = what == "on"
+            "The whitelist is $what until the next start. Set it in redback.conf to keep it"
+        },
+        "add" => listed(g.lists.allowed.add(name), name, " may join now", " was on the whitelist already")?,
+        "remove" => listed(g.lists.allowed.remove(name), name, " is not on the whitelist any more", " was not on the whitelist")?,
+        _ => { fail Refused { text: "Usage: /whitelist <on|off|add|remove> [player]" } },
+    }
+}
+
+/// Milliseconds that a search for a building may take. The game stands still meanwhile.
+pub const SEARCH_TIME: u64 = 150
+priv const BUILDINGS: str =
+    "village|pillager_outpost|ancient_city|trail_ruins|trial_chambers|desert_pyramid|jungle_temple|swamp_hut|igloo|shipwreck|ocean_ruin|ruined_portal|buried_treasure|monument|mansion|mineshaft|stronghold|fortress|bastion_remnant|nether_fossil"
+
+/// Tells where the next building of a kind is.
+priv fn Game.command_locate(mut g: Game, by: Option<u64>, mut args: Args) -> str fails { Refused } {
+    let name = args.next()
+    let first: Option<Part> = match name {
+        "desert_pyramid" => .Some(.Temple(.Pyramid)),
+        "jungle_temple" => .Some(.Temple(.Jungle)),
+        "swamp_hut" => .Some(.Temple(.Hut)),
+        "igloo" => .Some(.Form),
+        _ => .None,
+    }
+    let kind: Site = match name {
+        "village" => .Village,
+        "pillager_outpost" => .Outpost,
+        "ancient_city" => .AncientCity,
+        "trail_ruins" => .TrailRuins,
+        "trial_chambers" => .TrialChambers,
+        "desert_pyramid" | "jungle_temple" | "swamp_hut" | "igloo" => .Temple,
+        "shipwreck" => .Shipwreck,
+        "ocean_ruin" => .OceanRuin,
+        "ruined_portal" => .Portal,
+        "buried_treasure" => .Treasure,
+        "monument" => .Monument,
+        "mansion" => .Mansion,
+        "mineshaft" => .Mine,
+        "stronghold" => .Stronghold,
+        "fortress" => .Fortress,
+        "bastion_remnant" => .Bastion,
+        "nether_fossil" => .Fossil,
+        _ => { fail Refused { text: "Usage: /locate <$BUILDINGS>" } },
+    }
+    let (x, z, of) = (g.world.level.spawn_x, g.world.level.spawn_z, kind.realm())
+    if by is .Some(i) {
+        x = g.players[i].x.floor().to_i32()
+        z = g.players[i].z.floor().to_i32()
+        of = g.players[i].realm()
+    }
+    if of == realm.NETHER && kind == .Portal { kind = .DeepPortal }
+    if of != kind.realm() { fail Refused { text: if of == realm.NETHER { "There are none in the Nether" } else { "They are only in the Nether" } } }
+    let .Some((bx, bz)) = g.world.locate(kind, first, x, z) else { fail Refused { text: "None found nearby. Try again further away" } }
+    "The next $name is at x $bx, z $bz"
+}

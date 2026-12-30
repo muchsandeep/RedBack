@@ -1,0 +1,100 @@
+/// The life in caves: moss, dripstone, sculk and lichen.
+namespace redback
+
+/// Covers the caves of the biomes that have something in them, and puts lichen everywhere.
+pub fn Plot.cave_life(mut p: Plot) {
+    let (bx, bz) = (p.cx * 16, p.cz * 16)
+    for i in 0i32..4 { for j in 0i32..4 { for k in 0i32..60 {
+        let b = p.biome(bx + i * 4, k * 4 - 64, bz + j * 4)
+        if b != LUSH_CAVES && b != DRIPSTONE_CAVES && b != DEEP_DARK { continue }
+        for x in 0i32..4 { for z in 0i32..4 { for y in 0i32..4 { p.cover(b, bx + i * 4 + x, k * 4 - 64 + y, bz + j * 4 + z) } } }
+    } } }
+    let r = Random.at(p.seed, p.cx, p.cz, 8)
+    for _ in 0..130 {
+        let x = bx + r.below(16)
+        let z = bz + r.below(16)
+        let y = r.between(-63, 200)
+        if y > p.floor(x, z) - 3 || p.get(x, y, z) != AIR { continue }
+        if is_rock(p.bare(x, y - 1, z)) { p.put(x, y, z, STATE_LICHEN_0) }
+        else if is_rock(p.bare(x, y + 1, z)) { p.put(x, y, z, STATE_LICHEN_1) }
+        else if is_rock(p.bare(x, y, z - 1)) { p.put(x, y, z, STATE_LICHEN_2) }
+        else if is_rock(p.bare(x, y, z + 1)) { p.put(x, y, z, STATE_LICHEN_3) }
+        else if is_rock(p.bare(x - 1, y, z)) { p.put(x, y, z, STATE_LICHEN_4) }
+        else if is_rock(p.bare(x + 1, y, z)) { p.put(x, y, z, STATE_LICHEN_5) }
+    }
+}
+
+/// Works on an open block in a cave: what is below, above and beside it.
+priv fn Plot.cover(mut p: Plot, b: u8, x: i32, y: i32, z: i32) {
+    if y <= -63 || y > p.floor(x, z) - 4 || p.bare(x, y, z) != AIR { return }
+    let ground = is_rock(p.bare(x, y - 1, z))
+    let roof = is_rock(p.bare(x, y + 1, z))
+    let r = Random.at(p.seed, x, z, (y + 5000).to_u64())
+    if b == LUSH_CAVES { return p.lush(mut r, x, y, z, ground, roof) }
+    if !ground && !roof && b == DRIPSTONE_CAVES { return }
+    let much = soft(p.seed.wrapping_add(b.to_u64()), x, y, z, 9)
+    if b == DRIPSTONE_CAVES { return p.dripstone(mut r, x, y, z, ground, roof, much) }
+    if much < 0.5 { return }
+    // Sculk spreads over the ground and up the walls.
+    if ground { p.put(x, y - 1, z, BLOCK_SCULK) }
+    if much > 0.55 {
+        for side in 0..4u64 {
+            let (wx, wz) = (x + STEP_X[side], z + STEP_Z[side])
+            if is_rock(p.bare(wx, y, wz)) && r.one_in(2) { p.put(wx, y, wz, BLOCK_SCULK) }
+        }
+    }
+    if !ground || p.get(x, y, z) != AIR { return }
+    let kind = r.below(1000)
+    if kind < 14 { p.put(x, y, z, BLOCK_SCULK_SENSOR) }
+    else if kind < 18 { p.put(x, y, z, BLOCK_SCULK_SHRIEKER) }
+    else if kind < 22 { p.put(x, y - 1, z, BLOCK_SCULK_CATALYST) }
+}
+
+priv fn Plot.lush(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, ground: bool, roof: bool) {
+    let much = soft(p.seed.wrapping_add(LUSH_CAVES.to_u64()), x, y, z, 8)
+    if ground {
+        if much > 0.6 { p.put(x, y - 1, z, BLOCK_CLAY) } else if much > 0.3 { p.put(x, y - 1, z, BLOCK_MOSS_BLOCK) }
+        if much > 0.3 && p.get(x, y, z) == AIR {
+            let kind = r.below(100)
+            if much > 0.6 {
+                let tall = r.between(1, 4)
+                if kind < 5 && p.bare(x, y + tall, z) == AIR {
+                    for k in 0..tall { p.put(x, y + k, z, STATE_LEAF_STEM) }
+                    p.put(x, y + tall, z, STATE_LEAF_HEAD)
+                }
+            }
+            else if kind < 25 { p.put(x, y, z, BLOCK_SHORT_GRASS) }
+            else if kind < 38 { p.put(x, y, z, BLOCK_MOSS_CARPET) }
+            else if kind < 41 { p.put(x, y, z, BLOCK_AZALEA) }
+            else if kind < 43 { p.put(x, y, z, BLOCK_FLOWERING_AZALEA) }
+        }
+    }
+    if !roof || much >= 0.7 { return }
+    p.put(x, y + 1, z, BLOCK_MOSS_BLOCK)
+    let kind = r.below(100)
+    if kind < 2 { return p.fill(x, y, z, BLOCK_SPORE_BLOSSOM) }
+    if kind > 14 { return }
+    for k in 0..r.between(1, 7) {
+        if p.get(x, y - k, z) != AIR { return }
+        p.put(x, y - k, z, if r.one_in(5) { BLOCK_CAVE_VINES_BODY_WITH_BERRIES } else { BLOCK_CAVE_VINES })
+    }
+}
+
+priv const STALACTITES: [u16; 4] = [STATE_STALACTITE_0, STATE_STALACTITE_1, STATE_STALACTITE_2, STATE_STALACTITE_3]
+priv const STALAGMITES: [u16; 4] = [STATE_STALAGMITE_0, STATE_STALAGMITE_1, STATE_STALAGMITE_2, STATE_STALAGMITE_3]
+
+priv fn Plot.dripstone(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, ground: bool, roof: bool, much: f64) {
+    if much < 0.42 { return }
+    if ground { p.put(x, y - 1, z, BLOCK_DRIPSTONE_BLOCK) }
+    if roof { p.put(x, y + 1, z, BLOCK_DRIPSTONE_BLOCK) }
+    if much < 0.5 || !r.one_in(3) { return }
+    let long = r.between(1, 1 + ((much - 0.5) * 16.0).to_i32())
+    let way = if roof { -1i32 } else { 1 }
+    // It must end before the other side.
+    for k in 0..long + 1 { if p.get(x, y + k * way, z) != AIR { return } }
+    for k in 0..long {
+        // Its tip, the piece behind the tip, the middle and the base.
+        let part: u64 = match long - 1 - k { 0 => 0, 1 => 1, _ => if k == 0 { 3 } else { 2 } }
+        p.put(x, y + k * way, z, if roof { STALACTITES[part] } else { STALAGMITES[part] })
+    }
+}

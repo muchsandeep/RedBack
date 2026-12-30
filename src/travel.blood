@@ -1,0 +1,131 @@
+/// How creatures move: gravity, water, walls, steps and floors.
+namespace redback
+
+/// Speeds in one tick.
+priv const GRAVITY: f32 = 0.078125
+priv const AIR_DRAG: f32 = 0.98046875
+/// The height that creatures walk up without jumping.
+priv const STEP_UP: f32 = 0.5625
+/// Slower than this is standing still.
+priv const STILL: f32 = 0.00390625
+/// What two heights may differ by and still be the same.
+priv const SMALL: f32 = 0.0078125
+
+/// The lower part of a body: half its width and its height.
+@derive(Copy) priv struct Shape { half: f32, height: f32 }
+
+/// Whether a body with its feet at a place touches anything solid.
+priv fn Shape.blocked(s: Shape, mut w: World, x: f32, y: f32, z: f32) -> bool {
+    let (x0, x1) = (block_of(x - s.half), block_of(x + s.half) + 1)
+    let (z0, z1) = (block_of(z - s.half), block_of(z + s.half) + 1)
+    // Fences reach into the block above them.
+    for by in block_of(y) - 1..block_of(y + s.height) + 1 {
+        for bx in x0..x1 {
+            for bz in z0..z1 {
+                let top = w.life.of(w.peek(bx, by, bz)).top
+                if top > 0 && by.to_f32() + top.to_f32() * 0.0625 > y + SMALL && by.to_f32() < y + s.height { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The highest floor below `y` and not below `low`.
+priv fn Shape.floor_under(s: Shape, mut w: World, x: f32, y: f32, z: f32, low: f32) -> f32 {
+    let best = low
+    for by in block_of(low) - 1..block_of(y) + 1 {
+        for bx in block_of(x - s.half)..block_of(x + s.half) + 1 {
+            for bz in block_of(z - s.half)..block_of(z + s.half) + 1 {
+                let top = w.life.of(w.peek(bx, by, bz)).top
+                let h = by.to_f32() + top.to_f32() * 0.0625
+                if top > 0 && h > best && h <= y + SMALL { best = h }
+            }
+        }
+    }
+    best
+}
+
+pub fn Game.travel(mut g: Game, m: u64) {
+    let (x, y, z) = (g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+    if g.world.loaded(column_of(x, y), block_of(z) >> 4).is_none() { return }
+    let (vx, vy, vz) = (g.mobs[m].vx, g.mobs[m].vy, g.mobs[m].vz)
+    let was_ground = g.mobs[m].ground
+    // Resting on the ground is what most do most of the time.
+    if was_ground && vx.abs() < STILL && vz.abs() < STILL && vy <= 0.0 && (g.ticks + g.mobs[m].id.to_u64()) % 10 != 0 {
+        g.mobs[m].stand()
+        return
+    }
+    let mind = g.mobs[m].mind
+    let wet = g.mobs[m].wet
+    let swims = wet && mind == .Swimmer
+    let free = swims || mind == .Bat || mind == .Ghast || mind == .Blaze
+    let light = g.kind_of(m).light
+    let climbs = g.kind_of(m).climbs
+    if free { vy *= 0.90625 } else if wet { vy = vy * 0.796875 + if vy < 0.09375 { 0.03125 } else { 0.0 } } else {
+        vy = (vy - GRAVITY) * AIR_DRAG
+        if light && mind == .Passive { vy = std.num.max(vy, -0.125) }
+    }
+
+    let s = Shape { half: g.mobs[m].width() * 0.5 - 0.03125, height: g.mobs[m].height() - 0.0625 }
+    let (nx, ny, nz) = (x, y, z)
+    let stopped = false
+    let stuck = s.blocked(mut g.world, x, y, z)
+    if stuck {
+        ny = y + 0.125
+        vy = 0.0
+    }
+    if vx != 0.0 {
+        if stuck || !s.blocked(mut g.world, x + vx, ny, z) { nx = x + vx } else if was_ground && !s.blocked(mut g.world, x + vx, ny + STEP_UP, z) {
+            nx = x + vx
+            ny += STEP_UP
+        } else { stopped = true }
+    }
+    if vz != 0.0 {
+        if stuck || !s.blocked(mut g.world, nx, ny, z + vz) { nz = z + vz } else if was_ground && !s.blocked(mut g.world, nx, ny + STEP_UP, z + vz) {
+            nz = z + vz
+            ny += STEP_UP
+        } else { stopped = true }
+    }
+    if stopped && climbs { vy = std.num.max(vy, 0.1875) }
+    if stopped && wet && !swims { vy = 0.3125 }
+    let ground = false
+    if vy != 0.0 && !stuck {
+        // Fast falls go in steps, so that no block is missed.
+        let steps: i32 = if vy < -0.5 { (-vy * 2.0).to_i32() + 1 } else { 1 }
+        let part = vy / steps.to_f32()
+        for _ in 0..steps {
+            if !s.blocked(mut g.world, nx, ny + part, nz) {
+                ny += part
+                continue
+            }
+            if vy < 0.0 {
+                ground = true
+                ny = s.floor_under(mut g.world, nx, ny, nz, ny + part)
+            }
+            stopped = stopped || free
+            vy = 0.0
+            break
+        }
+    }
+    let drag: f32 = if free { 0.90625 } else if wet { 0.796875 } else if was_ground { 0.546875 } else { 0.91015625 }
+    g.mobs[m].x = nx
+    g.mobs[m].y = ny
+    g.mobs[m].z = nz
+    g.mobs[m].vx = if stopped && nx == x { 0.0 } else { vx * drag }
+    g.mobs[m].vy = vy
+    g.mobs[m].vz = if stopped && nz == z { 0.0 } else { vz * drag }
+    g.mobs[m].stopped = stopped
+    g.mobs[m].ground = ground
+    if ground || wet || (ny > g.mobs[m].fall_from && !free) {
+        let height = g.mobs[m].fall_from - ny
+        g.mobs[m].fall_from = ny
+        if ground && !wet && height > 3.0 && !light && mind != .Hopper && g.mobs[m].health > 0.0 { let _ = g.hurt_mob(m, (height - 3.0).ceil(), .None, 0) }
+    }
+    g.follow_mob(m)
+}
+priv fn Mob.stand(mut c: Mob) {
+    c.vx = 0.0
+    c.vy = 0.0
+    c.vz = 0.0
+    c.stopped = false
+}

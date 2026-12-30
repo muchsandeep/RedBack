@@ -1,0 +1,134 @@
+/// Finds ways for creatures over the blocks of the world.
+///
+/// The search is A* over the places next to it that a creature can stand on. It looks at a limited
+/// number of places and otherwise goes as near as it got, so no search takes long.
+namespace redback
+
+/// Places looked at in one search, and how far away they may be.
+priv const PLACES: u64 = 160
+priv const FAR: i32 = 20
+priv const HIGH: i32 = 10
+priv const PATH_WIDTH: i32 = 41
+priv const PATH_HEIGHT: i32 = 21
+/// Costs count in tenths of a block.
+priv const STRAIGHT: i32 = 10
+priv const WADING: i32 = 40
+/// The most steps that a creature remembers.
+priv const STEPS: u64 = 32
+
+/// One place in a search: the way so far, a guess of the rest, and where it came from.
+@derive(Copy) priv struct Node { x: i32, y: i32, z: i32, way: i32, rest: i32, from: u64, done: bool = false }
+
+/// The work space of searches.
+pub struct Ways {
+    /// For each cell the number of the search that used it, and its node.
+    marks: Vec<(u32, u32)>,
+    nodes: Vec<Node>,
+    search: u32,
+}
+
+pub fn Ways.new() -> Ways { Ways { marks: Vec.filled((PATH_WIDTH * PATH_WIDTH * PATH_HEIGHT).to_u64(), (0, 0)), nodes: [], search: 0 } }
+
+/// How a creature is in a place.
+@derive(Copy, std.Eq) priv enum Footing { None, Stands, Swims }
+
+/// A body that needs a way: its height in blocks and whether it can take the heat.
+@derive(Copy) priv struct Walker { tall: i32, fireproof: bool }
+
+/// Whether a creature can be in a place without harm.
+priv fn Walker.fits(k: Walker, mut w: World, x: i32, y: i32, z: i32) -> bool {
+    let block = w.peek(x, y, z)
+    w.life.of(block).top == 0 && (k.fireproof || (!w.blocks.of(block).lava && !is_fire(block)))
+}
+
+priv fn Walker.footing(k: Walker, mut w: World, x: i32, y: i32, z: i32, tall: i32) -> Footing {
+    let feet = w.peek(x, y, z)
+    let low = w.life.of(feet).top
+    if low > 8 || (!k.fireproof && (w.blocks.of(feet).lava || is_fire(feet))) { return .None }
+    for h in 1..tall { if !k.fits(mut w, x, y + h, z) { return .None } }
+    if low > 0 { return .Stands }
+    if w.blocks.of(feet).liquid() { return .Swims }
+    let below = w.peek(x, y - 1, z)
+    let floor = w.life.of(below)
+    if floor.top > 8 && floor.top <= 16 && (k.fireproof || below != BLOCK_MAGMA) && floor.growth != .Cactus { .Stands } else { .None }
+}
+
+/// The place that a creature gets to when it steps to a side, where it may climb or jump down.
+priv fn Walker.step(k: Walker, mut w: World, from: Node, x: i32, z: i32, up: bool) -> Option<(i32, Footing)> {
+    let y = from.y
+    let level = k.footing(mut w, x, y, z, k.tall)
+    if level != .None { return .Some((y, level)) }
+    if up && w.life.of(w.peek(x, y, z)).top > 0 {
+        let climbed = k.footing(mut w, x, y + 1, z, k.tall)
+        return if climbed == .None { .None } else { .Some((y + 1, climbed)) }
+    }
+    for h in 0..k.tall { if !k.fits(mut w, x, y + h, z) { return .None } }
+    // It dares to jump down three blocks.
+    for down in 1..4i32 {
+        if w.life.of(w.peek(x, y - down, z)).top > 8 { return .None }
+        let landed = k.footing(mut w, x, y - down, z, 1)
+        if landed != .None { return .Some((y - down, landed)) }
+    }
+    .None
+}
+
+/// Finds the way of a creature to a place. Returns whether there is any.
+pub fn Ways.find(mut s: Ways, mut w: World, mut m: Mob, fireproof: bool, gx: i32, gy: i32, gz: i32) -> bool {
+    s.search += 1
+    s.nodes.clear()
+    let k = Walker { tall: (m.height() - 0.0625).ceil().to_i32(), fireproof }
+    let (sx, sy, sz) = (block_of(m.x), block_of(m.y + 0.0625), block_of(m.z))
+    m.path.clear()
+    m.step = 0
+    s.nodes.push(Node { x: sx, y: sy, z: sz, way: 0, rest: guess(sx - gx, sy - gy, sz - gz), from: 0 })
+    s.marks[path_cell(FAR, HIGH, FAR)] = (s.search, 0)
+    let best: u64 = 0
+    for _ in 0..PLACES {
+        // The open node with the shortest way in all.
+        let at: Option<u64> = .None
+        let least = 1000000i32
+        for n in 0..s.nodes.len() {
+            let o = s.nodes[n]
+            if o.done || o.way + o.rest >= least { continue }
+            least = o.way + o.rest
+            at = .Some(n)
+        }
+        let i = at ?? { break }
+        s.nodes[i].done = true
+        let here = s.nodes[i]
+        if here.rest < s.nodes[best].rest { best = i }
+        if here.rest == 0 { break }
+        let up = k.fits(mut w, here.x, here.y + k.tall, here.z)
+        for (dx, dz) in [(1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32)] {
+            let (x, z) = (here.x + dx, here.z + dz)
+            if (x - sx).abs() > FAR || (z - sz).abs() > FAR { continue }
+            let .Some((y, footing)) = k.step(mut w, here, x, z, up) else { continue }
+            if (y - sy).abs() > HIGH { continue }
+            let way = here.way + STRAIGHT + if footing == .Swims { WADING } else { 0 } + if y != here.y { 5 } else { 0 }
+            let cell = path_cell(x - sx + FAR, y - sy + HIGH, z - sz + FAR)
+            let (search, n) = s.marks[cell]
+            if search == s.search {
+                let o = n.to_u64()
+                if !s.nodes[o].done && s.nodes[o].way > way {
+                    s.nodes[o].way = way
+                    s.nodes[o].from = i
+                }
+                continue
+            }
+            s.marks[cell] = (s.search, s.nodes.len().to_u32())
+            s.nodes.push(Node { x, y, z, way, rest: guess(x - gx, y - gy, z - gz), from: i })
+        }
+    }
+    // Follow the way back, then keep its first steps.
+    let n = best
+    while n != 0 {
+        m.path.push((s.nodes[n].x, s.nodes[n].y, s.nodes[n].z))
+        n = s.nodes[n].from
+    }
+    m.path.reverse()
+    m.path.truncate(std.num.min(STEPS, m.path.len()))
+    m.path.len() > 0
+}
+/// The least that a way in some direction costs.
+priv fn guess(x: i32, y: i32, z: i32) -> i32 { (x.abs() + y.abs() + z.abs()) * STRAIGHT }
+priv fn path_cell(x: i32, y: i32, z: i32) -> u64 { ((x * PATH_HEIGHT + y) * PATH_WIDTH + z).to_u64() }

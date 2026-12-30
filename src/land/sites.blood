@@ -1,0 +1,346 @@
+/// Where buildings stand. The world is divided into regions, one for each kind of building, and a
+/// region has at most one, at a place that follows from the seed.
+namespace redback
+
+/// Kinds of buildings. Those before mines have regions. From bastions on they are in the Nether, in
+/// the order in which they are put up.
+@derive(Copy, std.Eq, std.EnumTag) pub enum Site {
+    Village, Outpost, AncientCity, TrailRuins, TrialChambers, Temple, Shipwreck, OceanRuin, Portal, Treasure, Monument, Mansion,
+    Mine, Stronghold,
+    Bastion, DeepPortal, Fortress, Fossil,
+}
+priv const SITES: [Site; 12] = [
+    .Village, .Outpost, .AncientCity, .TrailRuins, .TrialChambers, .Temple, .Shipwreck, .OceanRuin, .Portal, .Treasure, .Monument, .Mansion,
+]
+priv const DEEP_SITES: [Site; 4] = [.Bastion, .DeepPortal, .Fortress, .Fossil]
+
+pub fn Site.realm(s: Site) -> i32 { if s.tag() >= Site.Bastion.tag() { realm.NETHER } else { realm.OVERWORLD } }
+
+/// How many chunks away from its start a building may reach.
+priv const SITE_REACH: i32 = 8
+
+/// How the place in a region is chosen: one number for each axis, the mean of two, or as Java
+/// Edition does it.
+@derive(Copy, std.Eq) priv enum Draw { Even, Middle, Java }
+/// A kind's salt, the size of its regions in chunks and how much of a region is used.
+@derive(Copy) priv struct Spread { salt: u64, size: i32, used: i32, how: Draw }
+
+priv fn Site.spread(s: Site) -> Spread {
+    match s {
+        .Village => Spread { salt: 10387312, size: 34, used: 26, how: .Middle },
+        .Outpost => Spread { salt: 165745296, size: 80, used: 56, how: .Middle },
+        .AncientCity => Spread { salt: 20083232, size: 24, used: 16, how: .Middle },
+        .TrailRuins => Spread { salt: 83469867, size: 34, used: 26, how: .Java },
+        .TrialChambers => Spread { salt: 94251327, size: 34, used: 22, how: .Java },
+        .Temple => Spread { salt: 14357617, size: 32, used: 24, how: .Even },
+        .Shipwreck => Spread { salt: 165745295, size: 24, used: 20, how: .Even },
+        .OceanRuin => Spread { salt: 14357621, size: 20, used: 12, how: .Even },
+        .Portal => Spread { salt: 40552231, size: 40, used: 25, how: .Even },
+        .Treasure => Spread { salt: 16842397, size: 4, used: 2, how: .Middle },
+        .Monument => Spread { salt: 10387313, size: 32, used: 27, how: .Middle },
+        .Mansion => Spread { salt: 10387319, size: 80, used: 60, how: .Middle },
+        // A region has either a fortress or a bastion, see `has_bastion`.
+        .Fortress | .Bastion => Spread { salt: 30084232, size: 30, used: 26, how: .Even },
+        .DeepPortal => Spread { salt: 40552231, size: 25, used: 15, how: .Even },
+        .Fossil => Spread { salt: 14357921, size: 2, used: 1, how: .Java },
+        // These have no regions, so each chunk is one.
+        .Mine | .Stronghold => Spread { salt: 0, size: 1, used: 1, how: .Even },
+    }
+}
+
+/// Whether a building of a kind never reaches further than two chunks.
+priv fn Site.small(s: Site) -> bool {
+    match s { .Temple | .Shipwreck | .Portal | .Treasure | .OceanRuin | .DeepPortal | .Fossil => true, _ => false }
+}
+
+/// The first numbers of the generator that Bedrock Edition uses, the Mersenne Twister. Only ten are
+/// there.
+priv struct Twister { state: Vec<u32>, at: u64 }
+
+@overflow(wrap) priv fn Twister.new(seed: u32) -> Twister {
+    let state = Vec.with_capacity<u32>(408)
+    let v = seed
+    state.push(v)
+    for i in 1..408u32 {
+        v = (v ^ v >> 30) * 1812433253 + i
+        state.push(v)
+    }
+    Twister { state: move state, at: 0 }
+}
+@overflow(wrap) priv fn Twister.next(mut t: Twister) -> u32 {
+    let k = t.at
+    t.at += 1
+    let y = (t.state[k] & 0x8000_0000) | (t.state[k + 1] & 0x7FFF_FFFF)
+    let mask = if y & 1 != 0 { 0x9908_B0DFu32 } else { 0 }
+    y = t.state[k + 397] ^ (y >> 1) ^ mask
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9D2C_5680)
+    y = y ^ ((y << 15) & 0xEFC6_0000)
+    y ^ (y >> 18)
+}
+priv fn Twister.below(mut t: Twister, n: i32) -> i32 { (t.next() % n.to_u32()).to_i32() }
+priv fn Twister.share(mut t: Twister) -> f64 { t.next().to_f64() / 4294967296.0 }
+
+/// Division that rounds down.
+priv fn region_of(a: i32, size: i32) -> i32 { if a >= 0 { a / size } else { -((size - 1 - a) / size) } }
+
+@overflow(wrap) priv fn region_seed(s: Spread, seed: u64, rx: i32, rz: i32) -> u64 { rx.to_u64() * 341873128712 + rz.to_u64() * 132897987541 + seed + s.salt }
+
+/// Whether a region of the Nether has a bastion rather than a fortress.
+priv fn has_bastion(seed: u64, cx: i32, cz: i32) -> bool {
+    let s = Site.Fortress.spread()
+    let t = Twister.new(region_seed(s, seed, region_of(cx, s.size), region_of(cz, s.size)).to_u32())
+    let _ = t.next()
+    let _ = t.next()
+    t.below(6) >= 2
+}
+
+/// The chunk where the building of a region starts, if there is one.
+priv fn Site.start(kind: Site, seed: u64, rx: i32, rz: i32) -> (i32, i32) {
+    let s = kind.spread()
+    let mixed = region_seed(s, seed, rx, rz)
+    let (x, z) = (0i32, 0i32)
+    if s.how == .Java {
+        let r = Java.new(mixed)
+        x = r.below(s.used)
+        z = r.below(s.used)
+    } else {
+        let t = Twister.new(mixed.to_u32())
+        x = t.below(s.used)
+        if s.how == .Middle { x = (x + t.below(s.used)) / 2 }
+        z = t.below(s.used)
+        if s.how == .Middle { z = (z + t.below(s.used)) / 2 }
+    }
+    (rx * s.size + x, rz * s.size + z)
+}
+
+/// The village that a biome has.
+priv fn village_of(b: u8) -> Option<u32> {
+    match b {
+        PLAINS | SUNFLOWER_PLAINS | MEADOW => .Some(parts.PLAN_VILLAGE_PLAINS),
+        DESERT => .Some(parts.PLAN_VILLAGE_DESERT),
+        SAVANNA => .Some(parts.PLAN_VILLAGE_SAVANNA),
+        SNOWY_PLAINS => .Some(parts.PLAN_VILLAGE_SNOWY),
+        TAIGA | SNOWY_TAIGA => .Some(parts.PLAN_VILLAGE_TAIGA),
+        _ => .None,
+    }
+}
+priv fn is_mountain(b: u8) -> bool { b >= JAGGED_PEAKS && b <= MEADOW || b == STONY_PEAKS || b == CHERRY_GROVE }
+/// Whether portals are cold there.
+priv fn is_cold(b: u8) -> bool {
+    match b {
+        SNOWY_PLAINS | SNOWY_TAIGA | ICE_SPIKES | FROZEN_OCEAN | DEEP_FROZEN_OCEAN | FROZEN_RIVER | SNOWY_BEACH | JAGGED_PEAKS | FROZEN_PEAKS | SNOWY_SLOPES
+            | GROVE => true,
+        _ => false,
+    }
+}
+
+/// What decides where buildings are.
+pub struct Sites {
+    pub seed: u64,
+    kit: std.sync.Shared<Kit>,
+    /// Two numbers that decide about mines.
+    a: i64,
+    b: i64,
+    strongholds: Vec<(i32, i32)>,
+}
+
+pub fn Sites.new(seed: u64, move kit: std.sync.Shared<Kit>, g: Ground, mut d: Digger) -> Sites {
+    let t = Twister.new(seed.to_u32())
+    let a = (t.next() >> 1).to_i64()
+    let b = (t.next() >> 1).to_i64()
+    Sites { seed, kit: move kit, a, b, strongholds: find_strongholds(seed, g, mut d) }
+}
+pub fn Sites.free(move s: Sites) {
+    let Sites { kit, .. } = move s
+    std.sync.Shared.release(move kit)
+}
+
+/// The first three strongholds lie around the middle of the world, each below a village if there is
+/// one nearby.
+priv fn find_strongholds(seed: u64, g: Ground, mut d: Digger) -> Vec<(i32, i32)> {
+    let holds: Vec<(i32, i32)> = []
+    let t = Twister.new(seed.to_u32())
+    let angle = 2.0 * std.f64.PI * t.share()
+    let far = t.below(16) + 40
+    for _ in 0..400 {
+        if holds.len() >= 3 { break }
+        let mx = (angle.cos() * far.to_f64()).floor().to_i32()
+        let mz = (angle.sin() * far.to_f64()).floor().to_i32()
+        let found = false
+        for rx in region_of(mx - 8, 34)..region_of(mx + 8, 34) + 1 {
+            for rz in region_of(mz - 8, 34)..region_of(mz + 8, 34) + 1 {
+                let (x, z) = Site.Village.start(seed, rx, rz)
+                if found || x < mx - 8 || x >= mx + 8 || z < mz - 8 || z >= mz + 8 { continue }
+                let (bx, bz) = (x * 16 + 8, z * 16 + 8)
+                let y = d.height(g, bx, bz)
+                if village_of(g.biome(mut d.m, bx, y, bz)) is .None { continue }
+                found = true
+                holds.push((x, z))
+            }
+        }
+        angle += (if found { 0.6 } else { 0.25 }) * std.f64.PI
+        far += if found { 8 } else { 4 }
+    }
+    holds
+}
+
+/// Whether a mine starts in a chunk.
+@overflow(wrap) priv fn Sites.has_mine(s: Sites, x: i32, z: i32) -> bool {
+    let t = Twister.new((s.a * x.to_i64() ^ s.b * z.to_i64() ^ s.seed.to_i64()).to_u32())
+    let _ = t.next()
+    t.share() < 0.004 && t.below(80) < std.num.max(x.abs(), z.abs())
+}
+
+/// Remembers where mines start, which takes a while to find out.
+pub struct Mines { known: Vec<u64> }
+pub fn Mines.new() -> Mines { Mines { known: Vec.filled(16384, 0) } }
+
+priv fn Mines.has(mut m: Mines, s: Sites, x: i32, z: i32) -> bool {
+    let i = ((x & 127) * 128 + (z & 127)).to_u64()
+    // The place, and whether there is one. A place is never 0.
+    let key = place_key(x, z).wrapping_mul(4) | 2
+    if m.known[i] & ~1 != key { m.known[i] = if s.has_mine(x, z) { key | 1 } else { key } }
+    m.known[i] & 1 != 0
+}
+
+/// Lists all buildings that start at most `SITE_REACH` chunks and `more` away from a chunk, by their
+/// kind and place. There may be none at a place after all. What lies deep comes first, so it does
+/// not cut through the rest.
+pub fn Sites.around(s: Sites, mut mines: Mines, of: i32, cx: i32, cz: i32, more: i32) -> Vec<(Site, i32, i32)> {
+    let out: Vec<(Site, i32, i32)> = []
+    if of == realm.NETHER {
+        // Fortresses reach a little further than the rest.
+        for kind in DEEP_SITES { s.regions(kind, cx, cz, more, SITE_REACH + 1 + more, mut out) }
+        return out
+    }
+    let reach = SITE_REACH + more
+    for x in cx - reach..cx + reach + 1 { for z in cz - reach..cz + reach + 1 { if mines.has(s, x, z) { out.push((.Mine, x, z)) } } }
+    for (x, z) in s.strongholds { if (x - cx).abs() <= reach && (z - cz).abs() <= reach { out.push((.Stronghold, x, z)) } }
+    for kind in SITES { s.regions(kind, cx, cz, more, reach, mut out) }
+    out
+}
+
+priv fn Sites.regions(s: Sites, kind: Site, cx: i32, cz: i32, more: i32, far: i32, mut out: Vec<(Site, i32, i32)>) {
+    // What is small needs no look from far away.
+    let reach = if kind.small() { 2 + more } else { far }
+    let size = kind.spread().size
+    for rx in region_of(cx - reach, size)..region_of(cx + reach, size) + 1 {
+        for rz in region_of(cz - reach, size)..region_of(cz + reach, size) + 1 {
+            let (x, z) = kind.start(s.seed, rx, rz)
+            if (x - cx).abs() <= reach && (z - cz).abs() <= reach { out.push((kind, x, z)) }
+        }
+    }
+}
+
+/// Works out the building of a kind that starts in a chunk. It has no pieces when the biome is not
+/// right.
+pub fn Sites.plan(s: Sites, g: Ground, mut d: Digger, kind: Site, cx: i32, cz: i32) -> Plan {
+    s.kit.with { kit => if kind.realm() == realm.NETHER { plan_deep(kit, g, mut d, s.seed, kind, cx, cz) } else { plan_site(kit, g, mut d, s.seed, kind, cx, cz) } }
+}
+
+priv fn plan_deep(kit: Kit, g: Ground, mut d: Digger, seed: u64, kind: Site, cx: i32, cz: i32) -> Plan {
+    let r = Java.of_chunk(seed, cx, cz)
+    match kind {
+        .Bastion => {
+            if !has_bastion(seed, cx, cz) || g.deep_biome(cx * 4 + 2, cz * 4 + 2) == BASALT_DELTAS { return Plan {} }
+            assemble(kit, g, mut d, seed, parts.PLAN_BASTION_REMNANT, cx, cz)
+        },
+        .Fortress => if has_bastion(seed, cx, cz) { Plan {} } else { fortress(move r, cx, cz) },
+        .DeepPortal => deep_portal(kit, g, mut r, cx * 16, cz * 16),
+        _ => nether_fossil(kit, g, mut r, cx, cz),
+    }
+}
+
+priv fn plan_site(kit: Kit, g: Ground, mut d: Digger, seed: u64, kind: Site, cx: i32, cz: i32) -> Plan {
+    let (x, z) = (cx * 16, cz * 16)
+    let r = Java.of_chunk(seed, cx, cz)
+    if kind == .Stronghold { return stronghold(seed, cx, cz) }
+    let y = match kind { .Mine => 50, .AncientCity | .TrialChambers => -27, _ => d.height(g, x + 8, z + 8) }
+    let b = g.biome(mut d.m, x + 8, y, z + 8)
+    let pools: Option<u32> = match kind {
+        .Village => village_of(b),
+        .Outpost => if village_of(b) is .None && !is_mountain(b) { .None } else { .Some(parts.PLAN_PILLAGER_OUTPOST) },
+        .AncientCity => if b == DEEP_DARK { .Some(parts.PLAN_ANCIENT_CITY) } else { .None },
+        .TrialChambers => if b != DEEP_DARK { .Some(parts.PLAN_TRIAL_CHAMBERS) } else { .None },
+        .TrailRuins => match b {
+            TAIGA | SNOWY_TAIGA | PINE_TAIGA | SPRUCE_TAIGA | TALL_BIRCH_FOREST | JUNGLE => .Some(parts.PLAN_TRAIL_RUINS),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    if pools is .Some(number) { return assemble(kit, g, mut d, seed, number, cx, cz) }
+    let beach = b == BEACH || b == SNOWY_BEACH
+    match kind {
+        .Mine => {
+            if b == DEEP_DARK { return Plan {} }
+            let badlands = b == BADLANDS || b == WOODED_BADLANDS || b == ERODED_BADLANDS
+            mine(move r, cx, cz, badlands, if badlands { d.height(g, x + 8, z + 8) } else { 0 })
+        },
+        .Mansion => if b == DARK_FOREST || b == PALE_GARDEN { mansion(kit, g, mut d, mut r, cx, cz) } else { Plan {} },
+        .Monument => {
+            // It stands in deep oceans, with nothing but water around it.
+            if b != DEEP_OCEAN && !(b > WARM_OCEAN && b <= DEEP_FROZEN_OCEAN && b & 1 == 1) { return Plan {} }
+            for i in -1i32..2 {
+                for j in -1i32..2 {
+                    let near = g.biome(mut d.m, x + 8 + i * 29, 63, z + 8 + j * 29)
+                    if !is_ocean(near) && near != RIVER && near != FROZEN_RIVER { return Plan {} }
+                }
+            }
+            monument(mut r, cx, cz)
+        },
+        .Temple => match b {
+            SNOWY_PLAINS | SNOWY_TAIGA | SNOWY_SLOPES => igloo(kit, g, mut d, mut r, x, z),
+            DESERT => temple(g, mut d, mut r, .Pyramid, x, z),
+            JUNGLE | BAMBOO_JUNGLE => temple(g, mut d, mut r, .Jungle, x, z),
+            SWAMP => temple(g, mut d, mut r, .Hut, x, z),
+            _ => Plan {},
+        },
+        .Shipwreck => if is_ocean(b) || beach { shipwreck(kit, g, mut d, mut r, x, z, beach) } else { Plan {} },
+        .OceanRuin => if is_ocean(b) { ocean_ruins(kit, g, mut d, mut r, x, z, b >= WARM_OCEAN && b <= DEEP_LUKEWARM_OCEAN) } else { Plan {} },
+        .Portal => ruined_portal(kit, g, mut d, mut r, x, z, b, is_cold(b)),
+        .Treasure => if beach { buried_treasure(g, mut d, x + 9, z + 9) } else { Plan {} },
+        _ => Plan {},
+    }
+}
+
+/// Finds a building of a kind near a chunk, or gives up after some milliseconds. With `first` its
+/// first piece must be of that sort.
+pub fn Sites.locate(s: Sites, g: Ground, mut d: Digger, kind: Site, first: Option<Part>, cx: i32, cz: i32, millis: u64) -> Option<(i32, i32)> needs { std.sys.Clock } {
+    let best: Option<(i32, i32)> = .None
+    let least = 0i64
+    if kind == .Stronghold {
+        for (x, z) in s.strongholds {
+            let far = apart(x, z, cx, cz)
+            if best is .None || far < least {
+                least = far
+                best = .Some((x, z))
+            }
+        }
+        return best
+    }
+    let end = std.sys.Clock.now() + millis * 1_000_000
+    let size = kind.spread().size
+    let (mx, mz) = (region_of(cx, size), region_of(cz, size))
+    for ring in 0i32..1000 {
+        for rx in mx - ring..mx + ring + 1 {
+            for rz in mz - ring..mz + ring + 1 {
+                if std.num.max((rx - mx).abs(), (rz - mz).abs()) != ring || kind == .Mine && !s.has_mine(rx, rz) { continue }
+                let (x, z) = if kind == .Mine { (rx, rz) } else { kind.start(s.seed, rx, rz) }
+                let far = apart(x, z, cx, cz)
+                if best is .Some(_) && far >= least { continue }
+                if std.sys.Clock.now() > end { return best }
+                let p = s.plan(g, mut d, kind, x, z)
+                if p.pieces.is_empty() || first is .Some(part) && p.pieces[0].part != part { continue }
+                least = far
+                best = .Some((x, z))
+            }
+        }
+        if best is .Some(_) { break }
+    }
+    best
+}
+priv fn apart(x: i32, z: i32, cx: i32, cz: i32) -> i64 {
+    let (dx, dz) = ((x - cx).to_i64(), (z - cz).to_i64())
+    dx * dx + dz * dz
+}

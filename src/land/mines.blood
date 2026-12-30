@@ -1,0 +1,275 @@
+/// Abandoned mines: a room from which corridors, crossings and stairs lead away.
+namespace redback
+
+@derive(Copy, std.Eq) pub enum Mine { Room, Corridor, Crossing, Stairs }
+
+/// What a corridor has.
+priv const RAILS: i32 = 1
+priv const SPIDERS: i32 = 2
+
+/// A mine that grows, in the order of the game.
+priv struct Shaft { plan: Plan, r: Java, dark: bool }
+
+/// Works out all pieces of a mine. Those of the badlands have dark wood and lie higher, around the
+/// height of the `ground`.
+pub fn mine(move r: Java, cx: i32, cz: i32, badlands: bool, ground: i32) -> Plan {
+    let s = Shaft { plan: Plan {}, r: move r, dark: badlands }
+    let _ = s.r.unit()
+    let (x, z) = (cx * 16 + 2, cz * 16 + 2)
+    let x1 = x + 7 + s.r.below(6)
+    let y1 = 54 + s.r.below(6)
+    let z1 = z + 7 + s.r.below(6)
+    s.plan.pieces.push(Piece { part: .Mine(.Room), front: SOUTH, value: if badlands { 1 } else { 0 }, at: Extent { x0: x, y0: 50, z0: z, x1, y1, z1 } })
+    s.leave_room()
+    if badlands {
+        let (low, high) = s.plan.span()
+        s.plan.shift(if ground <= SEA { SEA } else { s.r.between(SEA, ground) } - (low + high + 1) / 2)
+    } else { s.plan.bury(mut s.r) }
+    let Shaft { plan, .. } = move s
+    move plan
+}
+
+priv fn Shaft.leave_room(mut s: Shaft) {
+    let e = s.plan.pieces[0].at
+    let up = std.num.max(e.y1 - e.y0 - 3, 1)
+    for side in [NORTH, SOUTH, WEST, EAST] {
+        let along = if side == NORTH || side == SOUTH { e.x1 - e.x0 + 1 } else { e.z1 - e.z0 + 1 }
+        let k = 0i32
+        while k < along {
+            k += s.r.below(along)
+            if k + 3 > along { break }
+            let y = e.y0 + s.r.below(up) + 1
+            match side {
+                NORTH => s.go(e.x0 + k, y, e.z0 - 1, side, 0),
+                SOUTH => s.go(e.x0 + k, y, e.z1 + 1, side, 0),
+                WEST => s.go(e.x0 - 1, y, e.z0 + k, side, 0),
+                _ => s.go(e.x1 + 1, y, e.z0 + k, side, 0),
+            }
+            k += 4
+        }
+    }
+}
+
+/// Adds a piece that starts at a place, `long` blocks to a side, from 0 to `right` or a little to
+/// the `left` across, and from `down` to `up`. Returns whether nothing is in the way.
+priv fn Shaft.place(mut s: Shaft, kind: Mine, x: i32, y: i32, z: i32, side: u8, long: i32, left: i32, right: i32, down: i32, up: i32) -> bool {
+    let e = Extent { x0: x + left, y0: y + down, z0: z + left, x1: x + right, y1: y + up, z1: z + right }
+    let at = match side {
+        NORTH => Extent { z0: z - long, z1: z, ..e },
+        SOUTH => Extent { z0: z, z1: z + long, ..e },
+        WEST => Extent { x0: x - long, x1: x, ..e },
+        _ => Extent { x0: x, x1: x + long, ..e },
+    }
+    if s.plan.hit(at) is .Some(_) { return false }
+    s.plan.pieces.push(Piece { part: .Mine(kind), front: side, value: if s.dark { 1 } else { 0 }, at })
+    true
+}
+
+/// Continues a mine at a place and all that follows from there.
+priv fn Shaft.go(mut s: Shaft, x: i32, y: i32, z: i32, side: u8, depth: i32) {
+    let first = s.plan.pieces[0].at
+    if depth > 8 || (x - first.x0).abs() > 80 || (z - first.z0).abs() > 80 { return }
+    let what = s.r.below(100)
+    let next = s.plan.pieces.len()
+    if what >= 80 {
+        let tall = if s.r.below(4) == 0 { 6i32 } else { 2 }
+        if s.place(.Crossing, x, y, z, side, 4, -1, 3, 0, tall) { s.cross(s.plan.pieces[next].at, side, depth + 1) }
+        return
+    }
+    if what >= 70 {
+        if !s.place(.Stairs, x, y, z, side, 8, 0, 2, -5, 2) { return }
+        let e = s.plan.pieces[next].at
+        match side {
+            NORTH => s.go(e.x0, e.y0, e.z0 - 1, side, depth + 1),
+            SOUTH => s.go(e.x0, e.y0, e.z1 + 1, side, depth + 1),
+            WEST => s.go(e.x0 - 1, e.y0, e.z0, side, depth + 1),
+            _ => s.go(e.x1 + 1, e.y0, e.z0, side, depth + 1),
+        }
+        return
+    }
+    let many = s.r.below(3) + 2
+    while many > 0 && !s.place(.Corridor, x, y, z, side, many * 5 - 1, 0, 2, 0, 2) { many -= 1 }
+    if many == 0 { return }
+    s.plan.pieces[next].more = if s.r.below(3) == 0 { RAILS } else if s.r.below(23) == 0 { SPIDERS } else { 0 }
+    s.follow(s.plan.pieces[next].at, side, depth + 1)
+}
+
+/// Goes on at the end of a corridor and at its sides.
+priv fn Shaft.follow(mut s: Shaft, e: Extent, side: u8, depth: i32) {
+    let way = s.r.below(4)
+    let y = e.y0 - 1 + s.r.below(3)
+    match side {
+        NORTH => match way {
+            2 => s.go(e.x0 - 1, y, e.z0, WEST, depth),
+            3 => s.go(e.x1 + 1, y, e.z0, EAST, depth),
+            _ => s.go(e.x0, y, e.z0 - 1, side, depth),
+        },
+        SOUTH => match way {
+            2 => s.go(e.x0 - 1, y, e.z1 - 3, WEST, depth),
+            3 => s.go(e.x1 + 1, y, e.z1 - 3, EAST, depth),
+            _ => s.go(e.x0, y, e.z1 + 1, side, depth),
+        },
+        WEST => match way {
+            2 => s.go(e.x0, y, e.z0 - 1, NORTH, depth),
+            3 => s.go(e.x0, y, e.z1 + 1, SOUTH, depth),
+            _ => s.go(e.x0 - 1, y, e.z0, side, depth),
+        },
+        _ => match way {
+            2 => s.go(e.x1 - 3, y, e.z0 - 1, NORTH, depth),
+            3 => s.go(e.x1 - 3, y, e.z1 + 1, SOUTH, depth),
+            _ => s.go(e.x1 + 1, y, e.z0, side, depth),
+        },
+    }
+    if depth >= 8 { return }
+    let across = side == WEST || side == EAST
+    let (at, end) = if across { (e.x0 + 3, e.x1) } else { (e.z0 + 3, e.z1) }
+    while at + 3 <= end {
+        let k = s.r.below(5)
+        if across {
+            if k == 0 { s.go(at, e.y0, e.z0 - 1, NORTH, depth + 1) } else if k == 1 { s.go(at, e.y0, e.z1 + 1, SOUTH, depth + 1) }
+        } else if k == 0 { s.go(e.x0 - 1, e.y0, at, WEST, depth + 1) } else if k == 1 { s.go(e.x1 + 1, e.y0, at, EAST, depth + 1) }
+        at += 5
+    }
+}
+
+priv fn Shaft.cross(mut s: Shaft, e: Extent, side: u8, depth: i32) {
+    if side != SOUTH { s.go(e.x0 + 1, e.y0, e.z0 - 1, NORTH, depth) }
+    if side != NORTH { s.go(e.x0 + 1, e.y0, e.z1 + 1, SOUTH, depth) }
+    if side != EAST { s.go(e.x0 - 1, e.y0, e.z0 + 1, WEST, depth) }
+    if side != WEST { s.go(e.x1 + 1, e.y0, e.z0 + 1, EAST, depth) }
+    if e.y1 - e.y0 <= 2 { return }
+    if s.r.coin() { s.go(e.x0 + 1, e.y0 + 4, e.z0 - 1, NORTH, depth) }
+    if s.r.coin() { s.go(e.x0 - 1, e.y0 + 4, e.z0 + 1, WEST, depth) }
+    if s.r.coin() { s.go(e.x1 + 1, e.y0 + 4, e.z0 + 1, EAST, depth) }
+    if s.r.coin() { s.go(e.x0 + 1, e.y0 + 4, e.z1 + 1, SOUTH, depth) }
+}
+
+// Drawing.
+
+/// Digs out a block. Water and lava stay, so mines do not run full.
+priv fn Plot.hew(mut p: Plot, x: i32, y: i32, z: i32) {
+    if !p.inside(x, z) || y <= BOTTOM + 1 { return }
+    let there = p.get(x, y, z)
+    if there == BLOCK_WATER || there == BLOCK_LAVA || there == BLOCK_BEDROCK { return }
+    if p.liquid(p.bare(x + 1, y, z)) || p.liquid(p.bare(x - 1, y, z)) || p.liquid(p.bare(x, y, z + 1)) || p.liquid(p.bare(x, y, z - 1)) || p.liquid(p.bare(x, y + 1, z)) { return }
+    p.put(x, y, z, AIR)
+}
+priv fn Plot.hollow(mut p: Plot, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+    for x in std.num.max(x0, p.cx * 16)..std.num.min(x1, p.cx * 16 + 15) + 1 {
+        for z in std.num.max(z0, p.cz * 16)..std.num.min(z1, p.cz * 16 + 15) + 1 { for y in y0..y1 + 1 { p.hew(x, y, z) } }
+    }
+}
+
+pub fn Plot.mine(mut p: Plot, kind: Mine, q: Piece) {
+    let e = q.at
+    let dark = q.value != 0
+    let planks = p.kit.with { k => k.block(if dark { parts.DARK_OAK_PLANKS } else { parts.OAK_PLANKS }, false, 0) }
+    match kind {
+        .Room => {
+            p.hollow(e.x0, e.y0 + 1, e.z0, e.x1, std.num.min(e.y0 + 3, e.y1), e.z1)
+            // A round ceiling.
+            for x in e.x0..e.x1 + 1 {
+                for z in e.z0..e.z1 + 1 {
+                    for y in e.y0 + 4..e.y1 + 1 {
+                        let a = (x * 2 - e.x0 - e.x1).to_f64() / (e.x1 - e.x0 + 1).to_f64()
+                        let b = (z * 2 - e.z0 - e.z1).to_f64() / (e.z1 - e.z0 + 1).to_f64()
+                        let c = (y - e.y0 - 4).to_f64() / (e.y1 - e.y0 - 3).to_f64()
+                        if a * a + b * b + c * c <= 1.05 { p.hew(x, y, z) }
+                    }
+                }
+            }
+        },
+        .Crossing => p.mine_crossing(e, planks),
+        .Stairs => {
+            for z in 0i32..9 {
+                let step = std.num.clamp(z - 2, 0, 5)
+                let low = if z < 2 { 5 } else if z > 6 { 0 } else { 5 - step - (if z < 6 { 1 } else { 0 }) }
+                let high = 7 - step
+                for x in 0i32..3 { for y in low..high + 1 { p.hew(q.x_of(x, z), e.y0 + y, q.z_of(x, z)) } }
+            }
+        },
+        .Corridor => p.corridor(q, dark, planks),
+    }
+}
+
+priv fn Plot.mine_crossing(mut p: Plot, e: Extent, planks: u16) {
+    if e.y1 - e.y0 > 3 {
+        p.hollow(e.x0 + 1, e.y0, e.z0, e.x1 - 1, e.y0 + 2, e.z1)
+        p.hollow(e.x0, e.y0, e.z0 + 1, e.x1, e.y0 + 2, e.z1 - 1)
+        p.hollow(e.x0 + 1, e.y1 - 2, e.z0, e.x1 - 1, e.y1, e.z1)
+        p.hollow(e.x0, e.y1 - 2, e.z0 + 1, e.x1, e.y1, e.z1 - 1)
+        p.hollow(e.x0 + 1, e.y0 + 3, e.z0 + 1, e.x1 - 1, e.y0 + 3, e.z1 - 1)
+    } else {
+        p.hollow(e.x0 + 1, e.y0, e.z0, e.x1 - 1, e.y1, e.z1)
+        p.hollow(e.x0, e.y0, e.z0 + 1, e.x1, e.y1, e.z1 - 1)
+    }
+    for (x, z) in [(e.x0 + 1, e.z0 + 1), (e.x1 - 1, e.z0 + 1), (e.x0 + 1, e.z1 - 1), (e.x1 - 1, e.z1 - 1)] {
+        if p.inside(x, z) && p.bare(x, e.y1 + 1, z) != AIR { for y in e.y0..e.y1 + 1 { p.put(x, y, z, planks) } }
+    }
+    for x in e.x0..e.x1 + 1 { for z in e.z0..e.z1 + 1 { p.bridge_over(x, e.y0 - 1, z, planks) } }
+}
+
+/// Lays planks where there is no floor.
+priv fn Plot.bridge_over(mut p: Plot, x: i32, y: i32, z: i32, planks: u16) {
+    if !p.inside(x, z) || p.get(x, y + 1, z) != AIR || p.opaque(p.get(x, y, z)) || p.liquid(p.get(x, y, z)) { return }
+    p.put(x, y, z, planks)
+}
+
+priv fn Plot.corridor(mut p: Plot, q: Piece, dark: bool, planks: u16) {
+    let ly = q.at.y0
+    let long = if q.upright() { q.at.z1 - q.at.z0 } else { q.at.x1 - q.at.x0 }
+    let more = q.more
+    let fence: u16 = if dark { parts.DARK_OAK_FENCE } else { parts.OAK_FENCE }
+    let wood: u16 = if dark { parts.DARK_OAK_PLANKS } else { parts.OAK_PLANKS }
+    for z in 0i32..long + 1 { for x in 0i32..3 {
+        let bx = q.x_of(x, z)
+        let bz = q.z_of(x, z)
+        if !p.inside(bx, bz) { continue }
+        p.hew(bx, ly, bz)
+        p.hew(bx, ly + 1, bz)
+        let r = p.chance(q, x, 2, z, 7)
+        if r.below(10) < 8 { p.hew(bx, ly + 2, bz) }
+        if more == SPIDERS {
+            for y in 0i32..2 {
+                if r.below(10) < 6 && p.get(bx, ly + y, bz) == AIR { p.put(bx, ly + y, bz, BLOCK_WEB) }
+            }
+        }
+        p.bridge_over(bx, ly - 1, bz, planks)
+    } }
+    for k in 0i32..(long + 1) / 5 {
+        let z = 2 + k * 5
+        let r = p.chance(q, 1, 2, z, 8)
+        let broken = r.one_in(4)
+        // A frame holds the ceiling, if there is one.
+        let mx = q.x_of(1, z)
+        let mz = q.z_of(1, z)
+        let near = mx >> 4 >= p.cx - 1 && mx >> 4 <= p.cx + 1 && mz >> 4 >= p.cz - 1 && mz >> 4 <= p.cz + 1
+        if near && p.opaque(p.bare(mx, ly + 3, mz)) {
+            p.box(q, 0, 0, z, 0, 1, z, fence)
+            p.box(q, 2, 0, z, 2, 1, z, fence)
+            if broken {
+                p.set(q, wood, 0, 2, z)
+                p.set(q, wood, 2, 2, z)
+            } else {
+                p.box(q, 0, 2, z, 2, 2, z, wood)
+                if r.one_in(20) { p.set(q, parts.TORCH_NORTH, 1, 2, z + 1) }
+                if r.one_in(20) { p.set(q, parts.TORCH_SOUTH, 1, 2, z - 1) }
+            }
+        }
+        for i in 0i32..8 {
+            let x: i32 = if i & 1 == 0 { 0 } else { 2 }
+            let dz: i32 = if i < 2 { -1 } else if i < 4 { 1 } else if i < 6 { -2 } else { 2 }
+            if r.below(100) < (if i < 4 { 10 } else { 5 }) && p.look(q, x, 2, z + dz) == AIR { p.set(q, parts.COBWEB, x, 2, z + dz) }
+        }
+        if r.one_in(100) { p.chest(q, parts.CHEST_WEST, 2, 0, z - 1, parts.LOOT_ABANDONED_MINESHAFT) }
+        if r.one_in(100) { p.chest(q, parts.CHEST_EAST, 0, 0, z + 1, parts.LOOT_ABANDONED_MINESHAFT) }
+        if more == SPIDERS && k == 0 { p.spawner(q, 1, 0, z - 1 + r.below(3), parts.MOB_CAVE_SPIDER) }
+    }
+    if more != RAILS { return }
+    for z in 0i32..long + 1 {
+        let r = p.chance(q, 1, 0, z, 9)
+        if r.below(10) < 8 && p.look(q, 1, 0, z) == AIR && p.opaque(p.look(q, 1, -1, z)) {
+            p.set(q, parts.RAIL_Z, 1, 0, z)
+        }
+    }
+}

@@ -1,0 +1,78 @@
+/// A shelf of things that take long to make and that several tasks need: the bare land of chunks
+/// and the plans of buildings. Each is made once, by whoever asks first, while others wait for it.
+/// What nobody asked for in the longest time makes room for new ones.
+namespace redback
+
+/// The keys, when each was last used, and what they stand for.
+priv linear struct Row<V> { keys: Vec<(u32, i32, i32)>, used: Vec<u64>, values: Vec<std.sync.Shared<V>>, clock: u64, places: u64 }
+
+pub struct Shelf<V> {
+    row: std.sync.Shared<std.sync.Mutex<Row<V>>>,
+    making: std.sync.SingleFlight<(u32, i32, i32), V, std.tasks.NoError>,
+}
+
+pub fn Shelf.new<V: std.Portable + std.Shareable>(places: u64) -> Shelf<V> {
+    Shelf { row: std.sync.Shared.new_mutex(Row { keys: [], used: [], values: Vec.new_linear<std.sync.Shared<V>>(), clock: 0, places }), making: std.sync.SingleFlight.new() }
+}
+
+/// What a key stands for, which `make` makes if it is not there. It is to be released.
+pub fn Shelf.get<V: std.Portable + std.Shareable>(s: Shelf<V>, key: (u32, i32, i32), make: () -> V) -> std.sync.Shared<V> {
+    match move s.find(key) {
+        .Some(v) => { return move v },
+        .None => {},
+    }
+    let made: Option<std.sync.Shared<V>> = match try s.making.run_shared(key, { => .Ok(make()) }) {
+        .Ok(.Ok(v)) => .Some(move v),
+        .Ok(.Err(e)) => {
+            std.sync.Shared.release(move e)
+            .None
+        },
+        .Err(_) => .None,
+    }
+    let v = made ?? std.sync.Shared.new(make())
+    s.keep(key, v)
+    move v
+}
+
+/// The place of a key, or the number of all when it is not there.
+priv fn place_of(keys: [(u32, i32, i32)], key: (u32, i32, i32)) -> u64 {
+    let i = 0u64
+    while i < keys.len() && keys[i] != key { i += 1 }
+    i
+}
+
+priv fn Shelf.find<V: std.Portable + std.Shareable>(s: Shelf<V>, key: (u32, i32, i32)) -> Option<std.sync.Shared<V>> {
+    s.row.with_mutex { mut r =>
+        r.clock += 1
+        let i = place_of(r.keys, key)
+        if i == r.keys.len() { return .None }
+        r.used[i] = r.clock
+        .Some(r.values[i].share())
+    }
+}
+
+priv fn Shelf.keep<V: std.Portable + std.Shareable>(s: Shelf<V>, key: (u32, i32, i32), v: std.sync.Shared<V>) {
+    s.row.with_mutex { mut r =>
+        if place_of(r.keys, key) < r.keys.len() { return }
+        if r.keys.len() < r.places {
+            r.keys.push(key)
+            r.used.push(r.clock)
+            r.values.push_linear(v.share())
+            return
+        }
+        let oldest = 0u64
+        for i in 0..r.used.len() { if r.used[i] < r.used[oldest] { oldest = i } }
+        r.keys[oldest] = key
+        r.used[oldest] = r.clock
+        std.sync.Shared.release(std.mem.replace(mut r.values[oldest], v.share()))
+    }
+}
+
+pub fn Shelf.free<V: std.Portable + std.Shareable>(move s: Shelf<V>) {
+    let Shelf { row, making } = move s
+    std.sync.SingleFlight.release(move making)
+    std.sync.Shared.release_mutex_with(move row) { move r =>
+        let Row { values, .. } = move r
+        Vec.drain_with(move values) { move v => std.sync.Shared.release(move v) }
+    }
+}

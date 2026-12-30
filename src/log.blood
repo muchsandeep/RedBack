@@ -1,0 +1,30 @@
+/// What the server has to say. Lines are collected here and written out by the main loop, so
+/// nothing in the game waits for a terminal.
+namespace redback
+
+pub struct Log { priv lines: Vec<str> }
+
+pub fn Log.new() -> Log { Log { lines: [] } }
+pub fn Log.info(mut l: Log, line: str) { l.lines.push("[INFO] $line") }
+pub fn Log.warn(mut l: Log, line: str) { l.lines.push("[WARN] $line") }
+pub fn Log.error(mut l: Log, line: str) { l.lines.push("[ERROR] $line") }
+pub fn Log.chat(mut l: Log, line: str) { l.lines.push("[CHAT] $line") }
+
+/// Text from outside, without anything that could start a new line or control a terminal.
+pub fn printable(data: [u8]) -> str {
+    let out = ""
+    for b in data { out.push_byte(if b < 32 || b > 126 { '?' } else { b }) }
+    out
+}
+
+/// Writes out all lines with the time of day.
+pub fn Log.flush(mut l: Log) needs { std.sys.Clock, std.sys.Stdio } {
+    if l.lines.len() == 0 { return }
+    let s = std.sys.Clock.wall().ns / 1000000000 % 86400
+    let time = "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}"
+    let out = ""
+    for line in l.lines { out.push("$time $line\n") }
+    l.lines.clear()
+    std.sys.Stdio.write_out_no_sigpipe(out) ?? ()
+}
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

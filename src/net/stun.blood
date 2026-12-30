@@ -1,0 +1,56 @@
+/// ICE connectivity checks, which are STUN binding requests (RFC 8489).
+namespace redback.net
+
+priv const COOKIE: u32 = 0x2112A442
+
+/// A check by a client: the name it uses and where in the packet its proof is.
+@derive(Copy) pub struct Check { pub name: [u8], priv proof: u64, pub nominated: bool }
+
+pub fn Check.parse(packet: [u8]) -> Option<Check> from { packet } {
+    let len = packet.len()
+    if len < 20 || std.bytes.load_u16_be(packet, 0) != 1 || std.bytes.load_u32_be(packet, 4) != COOKIE { return .None }
+    if std.bytes.load_u16_be(packet, 2).to_u64() + 20 != len { return .None }
+    let check = Check { name: packet[0..0], proof: 0, nominated: false }
+    let at: u64 = 20
+    while at + 4 <= len && check.proof == 0 {
+        let kind = std.bytes.load_u16_be(packet, at)
+        let size = std.bytes.load_u16_be(packet, at + 2).to_u64()
+        if at + 4 + size > len { return .None }
+        match kind {
+            0x0006 => { check.name = packet[at + 4..at + 4 + size] },
+            0x0025 => { check.nominated = true },
+            0x0008 => if size == 20 { check.proof = at },
+            _ => {},
+        }
+        at += 4 + padded(size)
+    }
+    // The server's name, a colon and the client's.
+    if check.proof == 0 || check.name.len() < 9 || check.name[8] != ':' { .None } else { .Some(check) }
+}
+
+/// Whether the sender knows the password that the server's answer gave to the client.
+pub fn Check.proves(c: Check, packet: [u8], password: str) -> bool needs { redback.crypto.OpenSsl } {
+    // The proof covers the message up to itself, with a length that ends right after it.
+    let covered = packet[..c.proof].to_vec()
+    covered.put_u16_be(2, (c.proof + 4).to_u16())
+    std.bytes.cmp(redback.crypto.hmac_sha1(password, covered), packet[c.proof + 4..c.proof + 24]) == .Equal
+}
+
+/// The response to a check: the address it came from, a proof and a checksum.
+pub fn response(packet: [u8], ip: u32, port: u16, password: str) -> Vec<u8> needs { redback.crypto.OpenSsl } {
+    let out: Vec<u8> = []
+    out.push_u32_be(0x01010024)
+    out.push_bytes(packet[4..20])
+    out.push_u32_be(0x00200008)
+    out.push_u16_be(1)
+    out.push_u16_be(port ^ 0x2112)
+    out.push_u32_be(ip ^ COOKIE)
+    let proof = redback.crypto.hmac_sha1(password, out)
+    out.push_u32_be(0x00080014)
+    out.push_bytes(proof)
+    out.put_u16_be(2, 44)
+    let sum = std.hash.crc32(out) ^ 0x5354554E
+    out.push_u32_be(0x80280004)
+    out.push_u32_be(sum)
+    out
+}

@@ -1,0 +1,208 @@
+/// Workstations: the anvil, the grindstone, the stonecutter and the smithing table. Like everything
+/// about items they work within item stack requests, see inventory.blood.
+namespace redback
+
+/// Prices from here on are too much for an anvil.
+priv const TOO_EXPENSIVE: i32 = 40
+
+/// What repairs an item at an anvil, by how the names begin.
+priv const REPAIRS: [(str, str); 13] = [
+    ("stone_", "cobblestone"), ("stone_", "cobbled_deepslate"), ("stone_", "blackstone"), ("iron_", "iron_ingot"), ("chainmail_", "iron_ingot"), ("golden_", "gold_ingot"), ("diamond_", "diamond"),
+    ("netherite_", "netherite_ingot"), ("copper_", "copper_ingot"), ("leather_", "leather"), ("turtle_", "turtle_scute"), ("elytra", "phantom_membrane"), ("mace", "breeze_rod"),
+]
+priv fn Item.repaired_with(item: Item, other: Item) -> bool {
+    if item.durability == 0 { return false }
+    if item.name.starts_with("wooden_") || item.name == "shield" { return other.name.ends_with("_planks") }
+    for (start, material) in REPAIRS { if item.name.starts_with(start) && other.name == material { return true } }
+    false
+}
+
+/// Puts the result of some work where the player can take it.
+priv fn Inventory.hand_out(mut v: Inventory, mut q: Request, made: Stack) -> bool {
+    q.crafting = true
+    v.put(CREATED, made)
+    true
+}
+/// Changes a slot of the station. The client knows it as `slot` of `container`.
+priv fn Inventory.leave(mut v: Inventory, mut q: Request, at: u64, container: u8, slot: u8, s: Stack) {
+    v.put(at, s)
+    touch(mut q, Touched { container, slot, at })
+}
+
+/// Repairs, joins or renames what is on the anvil. `name` is the new name, if there is one.
+pub fn Inventory.rework(mut v: Inventory, mut q: Request, name: Option<str>, charms: Charms, mut items: Items) -> bool {
+    let s = v.at(TABLE_ITEM)
+    let other = v.at(TABLE_SECOND)
+    if v.open != .Anvil || q.crafting || s.count == 0 { return false }
+    let made = items.part(s, s.count)
+    let before = items.tag(s).cost
+    let price: i32 = 0
+    let used = other.count
+    if other.count > 0 {
+        before += items.tag(other).cost
+        let durability = items.of(s.item).durability
+        if items.of(s.item).repaired_with(items.of(other.item)) {
+            // Each piece repairs a quarter.
+            used = 0
+            while used < other.count && made.damage > 0 {
+                made.damage -= std.num.min(made.damage, std.num.max(durability / 4, 1))
+                used += 1
+            }
+            if used == 0 { return false }
+            price = used.to_i32()
+        } else {
+            let book = other.magic & BOOK != 0
+            if !book && (s.item != other.item || durability == 0) { return false }
+            if !book && s.damage > 0 {
+                let whole = durability - s.damage + (durability - other.damage) + durability * 12 / 100
+                made.damage = durability - std.num.min(whole, durability)
+                price += 2
+            }
+            let (more, any) = charms.merge(mut made, other, items.of(s.item))
+            // Clients do not offer work that changes nothing.
+            if !any && (book || price == 0) { return false }
+            price += more
+            if s.count > 1 { price = TOO_EXPENSIVE }
+        }
+    }
+    let next = items.tag(s).to_owned()
+    let renamed = name is .Some(n) && clean_name(n) != next.name
+    if renamed && name is .Some(n) { next.name = clean_name(n) }
+    let only_renamed = price == 0
+    if only_renamed && !renamed { return false }
+    if renamed { price += 1 }
+    let total = price + before
+    if only_renamed { total = std.num.min(total, TOO_EXPENSIVE - 1) }
+    // Creative players have no levels.
+    if v.levels >= 0 && (total >= TOO_EXPENSIVE || v.levels < total) { return false }
+    if !only_renamed { next.cost = std.num.min(std.num.max(next.cost, if other.count > 0 { items.tag(other).cost } else { 0 }) * 2 + 1, 1000000) }
+    if !items.mark(mut made, move next) { return false }
+    v.leave(mut q, TABLE_ITEM, 0, 1, Stack.default())
+    if other.count > 0 { v.leave(mut q, TABLE_SECOND, 1, 2, other.with(other.count - used)) }
+    v.spent = if v.levels >= 0 { total } else { 0 }
+    v.worked = true
+    v.hand_out(mut q, made)
+}
+
+/// Adds the enchantments of one stack to another. Returns the price and whether anything was added.
+priv fn Charms.merge(t: Charms, mut made: Stack, other: Stack, item: Item) -> (i32, bool) {
+    let price: i32 = 0
+    let any = false
+    let book = other.magic & BOOK != 0
+    let had = made
+    for (kind, level) in other.charms() {
+        let rivals_there: i32 = 0
+        for (own, _) in had.charms() { if own != kind && rivals(own, kind) { rivals_there += 1 } }
+        price += rivals_there
+        if rivals_there > 0 || !(made.magic & BOOK != 0 || t.suits(kind, item)) { continue }
+        let now = made.level_of(kind)
+        let to = if now == level { std.num.min(level + 1, t.most(kind)) } else { std.num.max(now, level) }
+        if to <= now || !made.enchant(kind, to) { continue }
+        any = true
+        let each = t.price(kind)
+        price += (to - now) * if book { std.num.max(each / 2, 1) } else { each }
+    }
+    (price, any)
+}
+
+/// Takes enchantments off, and makes one item out of two.
+pub fn Inventory.grind(mut v: Inventory, mut q: Request, charms: Charms, items: Items) -> bool {
+    let a = v.at(TABLE_ITEM)
+    let b = v.at(TABLE_SECOND)
+    if v.open != .Grindstone || q.crafting || a.count > 1 || b.count > 1 || a.count + b.count == 0 { return false }
+    let s = if a.count > 0 { a } else { b }
+    let made = items.part(s, 1)
+    let durability = items.of(s.item).durability
+    if a.count > 0 && b.count > 0 {
+        if a.item != b.item || durability == 0 { return false }
+        let whole = durability - a.damage + (durability - b.damage) + durability / 20
+        made.damage = durability - std.num.min(whole, durability)
+    } else if s.magic == 0 { return false }
+    let worth: i32 = 0
+    let kept = made
+    kept.magic = made.magic & BOOK
+    for from_stack in [a, b] {
+        for (kind, level) in from_stack.charms() { if kind == BINDING || kind == VANISHING { let _ = kept.enchant(kind, level) } else { worth += charms.all[kind.to_u64()].cost + (level - 1) * charms.all[kind.to_u64()].step } }
+    }
+    made.magic = kept.magic
+    if made.magic == BOOK {
+        made.item = items.book
+        made.magic = 0
+    }
+    // The name stays, the price for more work at an anvil does not.
+    made.tag = 0
+    v.leave(mut q, TABLE_ITEM, 50, 16, Stack.default())
+    v.leave(mut q, TABLE_SECOND, 51, 17, Stack.default())
+    v.earned = (worth + 1) / 2
+    v.worked = true
+    v.hand_out(mut q, made)
+}
+
+/// Cuts a stone.
+pub fn Inventory.cut(mut v: Inventory, mut q: Request, recipe: Recipe, times: u32, items: Items) -> bool {
+    let s = v.at(TABLE_ITEM)
+    if recipe.place != .Stonecutter || q.crafting || times == 0 || recipe.inputs.len() != 1 || recipe.outputs.len() == 0 { return false }
+    let made = recipe.outputs[0]
+    if s.count < times || !recipe.inputs[0].choices.contains(s.item) || made.count * times > items.of(made.item).max_stack { return false }
+    v.leave(mut q, TABLE_ITEM, 53, 3, s.with(s.count - times))
+    v.worked = true
+    v.hand_out(mut q, items.stack(made.item, made.count * times, 0))
+}
+
+/// Improves or trims something at a smithing table.
+pub fn Inventory.smith(mut v: Inventory, mut q: Request, recipe: Recipe, mut items: Items) -> bool {
+    if (recipe.place != .Smithing && recipe.place != .Trimming) || q.crafting || recipe.inputs.len() != 3 { return false }
+    let places = [TABLE_ITEM, TABLE_SECOND, TABLE_THIRD]
+    for k in 0..3u64 { if v.at(places[k]).count == 0 || !recipe.inputs[k].choices.contains(v.at(places[k]).item) { return false } }
+    let s = v.at(TABLE_ITEM)
+    let made = items.part(s, 1)
+    if recipe.place == .Trimming {
+        let next = Tag { material: items.material_of(v.at(TABLE_SECOND).item), pattern: items.pattern_of(v.at(TABLE_THIRD).item), ..items.tag(s).to_owned() }
+        if next.material == 0 || next.pattern == 0 || !items.mark(mut made, move next) || made.tag == s.tag { return false }
+    } else { made.item = recipe.outputs[0].item }
+    let names: [(u8, u8); 3] = [(3, 51), (4, 52), (61, 53)]
+    for k in 0..3u64 { v.leave(mut q, places[k], names[k].0, names[k].1, v.at(places[k]).with(v.at(places[k]).count - 1)) }
+    v.worked = true
+    v.hand_out(mut q, made)
+}
+
+/// What work at a station does to the player and to the station.
+pub fn Game.settle_work(mut g: Game, i: u64) {
+    if !g.players[i].items.worked { return }
+    let (levels, earned) = (g.players[i].items.spent, g.players[i].items.earned)
+    g.players[i].items.worked = false
+    g.players[i].items.spent = 0
+    g.players[i].items.earned = 0
+    if levels > 0 {
+        let now = g.players[i].experience
+        g.players[i].learn(points_for(std.num.max(g.players[i].level() - levels, 0)) - now)
+    }
+    let (x, y, z) = (g.players[i].window_x, g.players[i].window_y, g.players[i].window_z)
+    match g.players[i].items.open {
+        .Enchanting => {
+            g.players[i].charm_seed = g.random.next()
+            g.sound_at("block.enchanting_table.use", x, y, z)
+        },
+        .Anvil => g.wear_anvil(i, x, y, z),
+        .Grindstone => {
+            g.sound_at("block.grindstone.use", x, y, z)
+            if earned > 0 { g.reward(earned + g.random.below(earned), x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5) }
+        },
+        .Stonecutter => g.sound_at("block.stonecutter.use", x, y, z),
+        .Smithing => g.sound_at("smithing_table.use", x, y, z),
+        .Trade => g.settle_deal(i),
+        _ => {},
+    }
+}
+/// Every eighth use or so damages an anvil.
+priv fn Game.wear_anvil(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    g.sound_at("random.anvil_use", x, y, z)
+    if g.players[i].mode == .Creative || g.random.below(100) >= 12 { return }
+    let next = g.gadgets.of(g.world.peek(x, y, z)).links[0]
+    if g.gadgets.kind(g.world.peek(x, y, z)) != .Anvil { return }
+    if next == 0 {
+        g.sound_at("random.anvil_break", x, y, z)
+        for j in 0..g.players.len() { if g.players[j].looks_into(x, y, z) { g.close_window(j, true) } }
+        g.change_block(x, y, z, AIR)
+    } else { g.change_block(x, y, z, next) }
+}

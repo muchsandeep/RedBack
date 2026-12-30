@@ -1,0 +1,144 @@
+/// Chests, furnaces and other blocks that hold items: what is in them and what goes on in a furnace.
+///
+/// A container is in memory while something uses it, and a while longer. Otherwise it is only a record
+/// in the world file.
+namespace redback
+
+priv const COOKING_TICKS: u32 = 200
+/// Ticks until a changed container is saved.
+priv const CONTAINER_SAVE_AFTER: u64 = 200
+/// Ticks until a container that nothing uses is closed.
+priv const IDLE_AFTER: u64 = 100
+
+/// Whether a block holds items that stay in it.
+pub fn Use.holds_items(kind: Use) -> bool { match kind { .Chest | .Barrel | .Furnace | .Hopper | .Dispenser | .Dropper | .Brewing => true, _ => false } }
+/// How many slots it has.
+pub fn Use.slots(kind: Use) -> u64 { match kind { .Furnace => 3, .Hopper | .Brewing => 5, .Dispenser | .Dropper => 9, _ => CHEST_SLOTS } }
+
+pub struct Container {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub kind: Use,
+    pub slots: Vec<Stack>,
+    pub users: u32,
+    /// Ticks the fuel still burns, ticks it burns in all and ticks the item has cooked.
+    pub burning: u32,
+    pub burns: u32,
+    pub cooked: u32,
+    changed: u64,
+    used: u64,
+    /// Whether nobody ever opened it.
+    pub fresh: bool,
+}
+
+pub struct Containers { pub open: Vec<Container>, index: Map<At, u64>, now: u64 }
+
+/// What a furnace did in a tick.
+pub struct Cooking { pub slots_changed: bool, pub lit_changed: bool }
+
+pub fn Containers.new() -> Containers { Containers { open: [], index: Map.new(), now: 0 } }
+
+pub fn Containers.find(c: Containers, x: i32, y: i32, z: i32) -> Option<u64> { c.index.lookup(At { x, y, z }) }
+
+/// The container at a place, read from the world file or new.
+pub fn Containers.need(mut c: Containers, world: World, items: Items, x: i32, y: i32, z: i32, kind: Use) -> u64 {
+    if c.find(x, y, z) is .Some(i) {
+        c.open[i].used = c.now
+        return i
+    }
+    let o = Container { x, y, z, kind, slots: Vec.filled(CHEST_SLOTS, Stack.default()), users: 0, burning: 0, burns: 0, cooked: 0, changed: 0, used: c.now, fresh: true }
+    if world.read(Key.container(x, y, z)) is .Some(data) {
+        o.fresh = false
+        let r = Reader.new(data)
+        // Before there were enchantments, stacks took less.
+        let charmed = data.len() == 12 + CHEST_SLOTS * 20
+        if charmed || data.len() == 12 + CHEST_SLOTS * 12 {
+            o.burning = r.u32()
+            o.burns = r.u32()
+            o.cooked = r.u32()
+            for s in 0..CHEST_SLOTS { o.slots[s] = r.stored(items, charmed) }
+        }
+    }
+    c.index.insert(At { x, y, z }, c.open.len())
+    c.open.push(move o)
+    c.open.len() - 1
+}
+
+pub fn Containers.touch(mut c: Containers, i: u64, now: u64) { if c.open[i].changed == 0 { c.open[i].changed = now } }
+
+priv fn Container.bytes(o: Container) -> Vec<u8> {
+    let b = Buf.new()
+    b.u32(o.burning)
+    b.u32(o.burns)
+    b.u32(o.cooked)
+    for s in o.slots { b.stored(s) }
+    b.bytes
+}
+priv fn Containers.save(mut c: Containers, mut world: World, i: u64) {
+    world.write(Key.container(c.open[i].x, c.open[i].y, c.open[i].z), c.open[i].bytes())
+    c.open[i].changed = 0
+}
+/// Forgets a container. The last one takes its place.
+priv fn Containers.close(mut c: Containers, i: u64) {
+    let _ = c.index.remove(At { x: c.open[i].x, y: c.open[i].y, z: c.open[i].z }) ?? 0
+    let _ = try c.open.swap_remove(i)
+    if i < c.open.len() { c.index.insert(At { x: c.open[i].x, y: c.open[i].y, z: c.open[i].z }, i) }
+}
+
+/// Removes a container whose block is gone and returns what was in it.
+pub fn Containers.destroy(mut c: Containers, mut world: World, i: u64) -> Vec<Stack> {
+    world.write(Key.container(c.open[i].x, c.open[i].y, c.open[i].z), [0])
+    let left = std.mem.take(mut c.open[i].slots)
+    c.close(i)
+    left
+}
+
+/// Saves what changed a while ago and closes what nobody uses.
+pub fn Containers.tend(mut c: Containers, mut world: World, now: u64) {
+    let i: u64 = 0
+    c.now = now
+    while i < c.open.len() {
+        let idle = c.open[i].users == 0 && c.open[i].burning == 0 && now - c.open[i].used > IDLE_AFTER
+        if c.open[i].changed != 0 && (idle || now - c.open[i].changed > CONTAINER_SAVE_AFTER) { c.save(mut world, i) }
+        if idle { c.close(i) } else { i += 1 }
+    }
+}
+pub fn Containers.save_all(mut c: Containers, mut world: World) { for i in 0..c.open.len() { if c.open[i].changed != 0 { c.save(mut world, i) } } }
+
+/// Runs a furnace for a tick.
+pub fn Containers.cook(mut c: Containers, i: u64, items: Items, now: u64) -> Cooking {
+    let was_lit = c.open[i].burning > 0
+    let changed = c.open[i].cook(items)
+    let lit = c.open[i].burning > 0
+    if changed || (was_lit && now % 100 == 0) { c.touch(i, now) }
+    Cooking { slots_changed: changed, lit_changed: was_lit != lit }
+}
+
+/// Returns whether the slots have changed.
+priv fn Container.cook(mut o: Container, items: Items) -> bool {
+    let input = o.slots[INGREDIENT]
+    let result = o.slots[RESULT]
+    let product = if input.item == 0 { 0 } else { items.of(input.item).smelted }
+    let room = product != 0 && (result.item == 0 || (result.item == product && result.count < items.of(product).max_stack))
+    let changed = false
+    if o.burning > 0 { o.burning -= 1 }
+    let fuel = o.slots[FUEL]
+    if o.burning == 0 && room && fuel.item != 0 && items.of(fuel.item).fuel > 0 {
+        o.burning = items.of(fuel.item).fuel
+        o.burns = o.burning
+        let leftover = items.of(fuel.item).leftover
+        o.slots[FUEL] = if fuel.count == 1 && leftover != 0 { items.stack(leftover, 1, 0) } else { fuel.with(fuel.count - 1) }
+        changed = true
+    }
+    if o.burning > 0 && room {
+        o.cooked += 1
+        if o.cooked >= COOKING_TICKS {
+            o.cooked = 0
+            o.slots[RESULT] = if result.item == 0 { items.stack(product, 1, 0) } else { result.with(result.count + 1) }
+            o.slots[INGREDIENT] = input.with(input.count - 1)
+            changed = true
+        }
+    } else { o.cooked = if o.cooked > 2 && room { o.cooked - 2 } else { 0 } }
+    changed
+}

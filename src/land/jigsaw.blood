@@ -1,0 +1,285 @@
+/// Puts buildings together from pools of pieces: villages, outposts, ancient cities, trail ruins,
+/// trial chambers and bastions. Pieces have joints, and a joint asks for a piece from a pool that
+/// has a joint which fits. The order in which random numbers are drawn is that of the game.
+namespace redback
+
+/// Shuffles as the game does.
+priv fn Java.shuffle<T>(mut r: Java, mut xs: [T]) {
+    let i = xs.len().to_i32()
+    while i > 1 {
+        let j = r.below(i)
+        i -= 1
+        if i != j { std.slice.swap(mut xs, i.to_u64(), j.to_u64()) }
+    }
+}
+
+/// The numbers of the elements of a pool. Some are followed by more that belong to them.
+priv fn Kit.choices(k: Kit, pool: Pool) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let belongs = false
+    for i in pool.first..pool.first + pool.count {
+        if !belongs { all.push(i) }
+        belongs = k.element(i).more
+    }
+    all
+}
+
+/// The joints of an element at a place, in the order in which they are tried.
+priv fn Kit.joints(k: Kit, mut r: Java, e: Element, x: i32, y: i32, z: i32, turn: i32) -> Vec<Joint> {
+    let all: Vec<Joint> = []
+    match e.part {
+        .Single | .Legacy => {
+            for j in k.form(e.value.to_u32()).joints {
+                let (dx, dz) = turned_step(j.x, j.z, turn)
+                all.push(Joint { x: x + dx, y: y + j.y, z: z + dz, front: turned_side(j.front, turn), top: turned_side(j.top, turn), ..j })
+            }
+        },
+        .Feature => return [Joint { x, y, z, front: 0, top: SOUTH, rolls: true, select: 0, place: 0, name: parts.WORD_BOTTOM.to_u16(), target: 0, pool: 0 }],
+        _ => return all,
+    }
+    r.shuffle(mut all[..])
+    // The higher priority goes first. This keeps the order of equals.
+    all.sort_by_key { j => -j.select }
+    all
+}
+
+/// The first and last blocks of an element at a place.
+priv fn Kit.measure(k: Kit, number: u32, x: i32, y: i32, z: i32, turn: i32) -> Extent {
+    let all: Option<Extent> = .None
+    let n = number
+    loop {
+        let e = k.element(n)
+        let own = match e.part { .Single | .Legacy => k.form(e.value.to_u32()).extent(x, y, z, turn), _ => Extent { x0: x, y0: y, z0: z, x1: x, y1: y, z1: z } }
+        all = .Some(match all { .Some(a) => a.joined(own), .None => own })
+        if !e.more { break }
+        n += 1
+    }
+    all ?? Extent {}
+}
+
+/// The first and last blocks of a template whose corner is at a place.
+pub fn Form.extent(f: Form, x: i32, y: i32, z: i32, turn: i32) -> Extent {
+    let (dx, dz) = turned_step(f.width - 1, f.depth - 1, turn)
+    Extent {
+        x0: std.num.min(x, x + dx), y0: y, z0: std.num.min(z, z + dz), x1: std.num.max(x, x + dx), y1: y + std.num.max(f.height - 1, 0), z1: std.num.max(z, z + dz),
+    }
+}
+
+/// Room for pieces: everything within a box, without the boxes that are taken.
+priv struct Room { within: Extent, taken: Vec<Extent> }
+
+priv fn Room.fits(r: Room, e: Extent) -> bool {
+    let w = r.within
+    e.x0 >= w.x0 && e.y0 >= w.y0 && e.z0 >= w.z0 && e.x1 <= w.x1 && e.y1 <= w.y1 && e.z1 <= w.z1 && !r.taken.any { t => t.touches(e) }
+}
+
+/// A piece whose joints are still open, and the number of the room around it.
+@derive(Copy) priv struct Waiting { piece: u64, room: u64, depth: i32, priority: i32 }
+
+priv struct Assembly {
+    r: Java,
+    rooms: Vec<Room>,
+    waiting: Vec<Waiting>,
+    /// Pairs of pools: one that is asked for and the one that is meant.
+    aliases: Vec<(u16, u16)>,
+    depth: i32,
+    expand: bool,
+    plan: Plan,
+}
+
+priv fn Assembly.meant(a: Assembly, pool: u16) -> u16 {
+    for (asked, meant) in a.aliases { if asked == pool { return meant } }
+    pool
+}
+
+/// Chooses which pools stand for others in this building.
+priv fn Assembly.choose_aliases(mut a: Assembly, o: Outline, seed: u64, x: i32, y: i32, z: i32) {
+    if o.aliases.is_empty() { return }
+    let base = Java.new(seed)
+    let r = Java.new(position_seed(x, y, z) ^ base.long())
+    for group in o.aliases {
+        let total = 0i32
+        for (weight, _) in group { total += weight }
+        let left = r.below(total)
+        for (weight, pairs) in group {
+            if left >= 0 && left < weight { for p in pairs { a.aliases.push(p) } }
+            left -= weight
+        }
+    }
+}
+
+/// The elements of a pool to try, each as often as its weight says.
+priv fn Assembly.draw(mut a: Assembly, kit: Kit, pool: Pool, mut out: Vec<u32>) {
+    let all: Vec<u32> = []
+    for n in kit.choices(pool) { for _ in 0..kit.element(n).weight { all.push(n) } }
+    a.r.shuffle(mut all[..])
+    out.append_copy(all)
+}
+
+/// The height of the tallest element of a pool.
+pub fn Kit.tallest(k: Kit, pool: Pool) -> i32 {
+    let most = 0i32
+    for n in k.choices(pool) {
+        if k.element(n).part == .Empty { continue }
+        let e = k.measure(n, 0, 0, 0, 0)
+        most = std.num.max(most, e.y1 - e.y0 + 1)
+    }
+    most
+}
+
+/// The room that has to be left above an element for what will stand on top of it.
+priv fn Assembly.headroom(a: Assembly, kit: Kit, at: Extent, joints: [Joint]) -> i32 {
+    let most = 0i32
+    if !a.expand || at.y1 - at.y0 >= 16 { return most }
+    for o in joints {
+        let side = o.front.to_u64()
+        if !at.holds(o.x + SIDE_X[side], o.y + SIDE_Y[side], o.z + SIDE_Z[side]) { continue }
+        let pool = kit.pool(a.meant(o.pool))
+        most = std.num.max(most, pool.tall)
+        if pool.fallback is .Some(spare) { most = std.num.max(most, kit.pool(spare).tall) }
+    }
+    most
+}
+
+priv fn attaches(a: Joint, b: Joint) -> bool {
+    // Sides come in pairs: down and up, north and south, west and east.
+    a.front ^ 1 == b.front && (a.rolls || a.top == b.top) && a.target == b.name
+}
+
+/// Tries to put something at every joint of a piece.
+priv fn Assembly.extend(mut a: Assembly, kit: Kit, g: Ground, mut d: Digger, w: Waiting) {
+    let me = a.plan.pieces[w.piece]
+    let inner: Option<u64> = .None
+    for j in kit.joints(mut a.r, kit.element(me.element), me.x, me.y, me.z, me.turn) {
+        let front = j.front.to_u64()
+        let (tx, ty, tz) = (j.x + SIDE_X[front], j.y + SIDE_Y[front], j.z + SIDE_Z[front])
+        let number = a.meant(j.pool)
+        let pool = kit.pool(number)
+        if number != EMPTY_POOL && pool.total == 0 { continue }
+        let .Some(spare) = pool.fallback else { continue }
+        let room = w.room
+        if me.at.holds(tx, ty, tz) {
+            if inner is .Some(own) { room = own } else {
+                room = a.rooms.len()
+                inner = .Some(room)
+                a.rooms.push(Room { within: me.at, taken: [] })
+            }
+        }
+        let choice: Vec<u32> = []
+        if w.depth != a.depth { a.draw(kit, pool, mut choice) }
+        a.draw(kit, kit.pool(spare), mut choice)
+        a.join(kit, g, mut d, w, room, me, j, (tx, ty, tz), choice)
+    }
+}
+
+/// Puts the first of the chosen elements that fits at the joint `j` of a piece, whose other side is
+/// at `to`.
+priv fn Assembly.join(mut a: Assembly, kit: Kit, g: Ground, mut d: Digger, w: Waiting, room: u64, me: Piece, j: Joint, to: (i32, i32, i32), choice: [u32]) {
+    let (tx, ty, tz) = to
+    let low = me.at.y0
+    let along = j.y - low
+    // The ground at the joint, once somebody asks for it.
+    let surface: Option<i32> = .None
+    for number in choice {
+        let e = kit.element(number)
+        if e.part == .Empty { return }
+        let turns: [i32; 4] = [0, 1, 2, 3]
+        a.r.shuffle(mut turns[..])
+        for turn in turns {
+            let joints = kit.joints(mut a.r, e, 0, 0, 0, turn)
+            let headroom = a.headroom(kit, kit.measure(number, 0, 0, 0, turn), joints)
+            for o in joints {
+                if !attaches(j, o) { continue }
+                let (x, y, z) = (tx - o.x, ty - o.y, tz - o.z)
+                let at = kit.measure(number, x, y, z, turn)
+                let step = along - o.y + SIDE_Y[j.front.to_u64()]
+                let wanted = low + step
+                if me.follows || e.follows {
+                    let level = surface ?? d.height(g, j.x, j.z)
+                    surface = .Some(level)
+                    wanted = level - o.y
+                }
+                let lift = wanted - at.y0
+                at = at.shifted(lift)
+                if headroom > 0 { at.y1 = std.num.max(at.y1, at.y0 + headroom + 1) }
+                if !a.rooms[room].fits(at) { continue }
+                a.rooms[room].taken.push(at)
+                let level = if e.follows { 1 } else { me.ground - step }
+                let next = a.plan.pieces.len()
+                a.plan.pieces.push(Piece {
+                    part: e.part, value: e.value.to_u32(), x, y: y + lift, z, turn, rules: e.rules.to_u32(), at, ground: level, follows: e.follows, element: number,
+                })
+                let meet = if !me.follows { low + along } else if !e.follows { wanted + o.y } else { (surface ?? 0) + step / 2 }
+                a.plan.junctions.push(Junction { x: tx, y: meet - along + me.ground, z: tz, piece: w.piece })
+                a.plan.junctions.push(Junction { x: j.x, y: meet - o.y + level, z: j.z, piece: next })
+                if w.depth + 1 <= a.depth { a.waiting.push(Waiting { piece: next, room, depth: w.depth + 1, priority: j.place }) }
+                return
+            }
+        }
+    }
+}
+
+/// Builds the plan with a number, starting in a chunk. The result has no pieces when it cannot
+/// stand there.
+pub fn assemble(kit: Kit, g: Ground, mut d: Digger, seed: u64, number: u32, cx: i32, cz: i32) -> Plan {
+    let o = kit.outline(number)
+    let a = Assembly {
+        r: Java.of_chunk(seed, cx, cz), rooms: [], waiting: [], aliases: [], depth: o.depth, expand: o.expand, plan: Plan { adapt: o.adapt, dry: o.dry },
+    }
+    let base = if o.highest > o.lowest { a.r.between(o.lowest, o.highest) } else { o.lowest }
+    let (x, z) = (cx * 16, cz * 16)
+    a.choose_aliases(o, seed, x, base, z)
+    let turn = a.r.below(4)
+    let pool = kit.pool(a.meant(o.pool))
+    let left = a.r.below(pool.total)
+    let first = pool.first
+    for n in kit.choices(pool) {
+        left -= kit.element(n).weight
+        if left < 0 {
+            first = n
+            break
+        }
+    }
+    let e = kit.element(first)
+    if e.part == .Empty { return Plan {} }
+    // Some start with one of their joints rather than with their corner.
+    let (dx, dy, dz) = (0i32, 0i32, 0i32)
+    if o.joint is .Some(name) {
+        for j in kit.joints(mut a.r, e, 0, 0, 0, turn) {
+            if j.name == name {
+                dx = j.x
+                dy = j.y
+                dz = j.z
+                break
+            }
+        }
+    }
+    let at = kit.measure(first, x - dx, base - dy, z - dz, turn)
+    let p = Piece {
+        part: e.part, value: e.value.to_u32(), x: x - dx, y: base - dy, z: z - dz, turn, rules: e.rules.to_u32(), at, ground: 1, follows: e.follows, element: first,
+    }
+    let (mx, mz) = ((at.x0 + at.x1) / 2, (at.z0 + at.z1) / 2)
+    let level = if o.on_ground { base + d.height(g, mx, mz) } else { base - dy }
+    p.shift(level - at.y0 - 1)
+    let my = level + dy
+    let floor = (if number == parts.PLAN_BASTION_REMNANT { 0 } else { BOTTOM }) + o.padding
+    let roof = BOTTOM + HEIGHT - o.padding
+    if o.padding > 0 && (p.at.y0 < floor || p.at.y1 >= roof) { return Plan {} }
+    a.rooms.push(Room {
+        within: Extent {
+            x0: mx - o.far, y0: std.num.max(my - o.far, floor), z0: mz - o.far,
+            x1: mx + o.far, y1: std.num.min(my + o.far, roof - 1), z1: mz + o.far,
+        },
+        taken: [p.at],
+    })
+    a.plan.pieces.push(p)
+    a.extend(kit, g, mut d, Waiting { piece: 0, room: 0, depth: 0, priority: 0 })
+    // The highest priority goes first, and of these the one that waits longest.
+    while !a.waiting.is_empty() {
+        let best = 0u64
+        for i in 1..a.waiting.len() { if a.waiting[i].priority > a.waiting[best].priority { best = i } }
+        let .Some(w) = a.waiting.try_remove(best) else { break }
+        a.extend(kit, g, mut d, w)
+    }
+    a.plan
+}

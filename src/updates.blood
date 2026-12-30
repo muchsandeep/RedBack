@@ -1,0 +1,77 @@
+/// Blocks that have to be looked at again soon because something next to them changed.
+///
+/// Every kind of update has its own delay, so each queue is in order by itself.
+namespace redback
+
+@derive(Copy, std.Eq, std.EnumTag) pub enum Task {
+    /// Plants, torches, fires and portals that may have lost their hold.
+    Loose,
+    Falling,
+    Water,
+    Lava,
+    /// The faster lava of the Nether.
+    QuickLava,
+    /// Fires that spread or burn out.
+    Burning,
+    /// Wood that is gone, so that the leaves around it may fall.
+    Felled,
+    /// Redstone and machines, by the ticks they wait.
+    Second,
+    Fourth,
+    Sixth,
+    Eighth,
+    Soon,
+    Late,
+}
+/// Ticks until the work of a kind is done, in the order above.
+priv const DELAYS: [u32; 13] = [1, 2, 5, 30, 10, 35, 1, 2, 4, 6, 8, 20, 30]
+/// Remembered places, to not queue one twice. A power of two.
+priv const REMEMBERED: u64 = 65536
+
+@derive(Copy) priv struct Update { x: i32, y: i32, z: i32, due: u32 }
+priv struct Queue { waiting: Vec<Update>, head: u64 }
+
+pub struct Updates { queues: Vec<Queue>, recent: Vec<Update> }
+
+pub fn Updates.new() -> Updates {
+    let queues: Vec<Queue> = []
+    for _ in 0..DELAYS.len() { queues.push(Queue { waiting: [], head: 0 }) }
+    Updates { queues: move queues, recent: Vec.filled(REMEMBERED, Update { x: 0, y: 0, z: 0, due: 0 }) }
+}
+
+@overflow(wrap) priv fn memory_slot(x: i32, y: i32, z: i32, task: u64) -> u64 {
+    let k = x.to_u32().to_u64() * 0x9E37_79B9_7F4A_7C15 + z.to_u32().to_u64() * 0xC2B2_AE3D_27D4_EB4F + y.to_u32().to_u64() * 0x1656_67B1_9E37_79F9 + task
+    ((k ^ k >> 29) * 0xBF58_476D_1CE4_E5B9) >> 48
+}
+
+pub fn Updates.add(mut u: Updates, task: Task, x: i32, y: i32, z: i32, now: u64) {
+    let kind = task.tag()
+    let update = Update { x, y, z, due: now.to_u32() + DELAYS[kind] }
+    let slot = memory_slot(x, y, z, kind)
+    let seen = u.recent[slot]
+    if seen.x == x && seen.y == y && seen.z == z && seen.due > now.to_u32() { return }
+    u.recent[slot] = update
+    u.queues[kind].waiting.push(update)
+}
+
+/// Takes the next update of a kind that is due.
+pub fn Updates.next(mut u: Updates, task: Task, now: u64) -> Option<(i32, i32, i32)> { u.queues[task.tag()].next(now.to_u32()) }
+
+priv fn Queue.next(mut q: Queue, now: u32) -> Option<(i32, i32, i32)> {
+    if q.head == q.waiting.len() {
+        // Everything is done: start over at the front.
+        q.waiting.clear()
+        q.head = 0
+        return .None
+    }
+    let u = q.waiting[q.head]
+    if u.due > now { return .None }
+    q.head += 1
+    if q.head > 65536 && q.head * 2 > q.waiting.len() {
+        let left = q.waiting.len() - q.head
+        q.waiting.copy_within(0, q.head, left)
+        q.waiting.truncate(left)
+        q.head = 0
+    }
+    .Some((u.x, u.y, u.z))
+}

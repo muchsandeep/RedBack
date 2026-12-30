@@ -1,0 +1,471 @@
+/// Strongholds: stairs that lead down into a maze of halls with one room that holds the portal.
+namespace redback
+
+/// The rooms, in the order in which they are chosen. The last only closes gaps.
+@derive(Copy, std.Eq, std.EnumTag) pub enum Hold { Hall, Prison, TurnLeft, TurnRight, Crossing, Steep, Stairs, Fork, Chest, Library, Portal, Filler }
+priv const HOLDS: [Hold; 11] = [.Hall, .Prison, .TurnLeft, .TurnRight, .Crossing, .Steep, .Stairs, .Fork, .Chest, .Library, .Portal]
+
+/// How likely a room is, how many there may be (0 is any number) and how deep it must be.
+priv fn Hold.rule(room: Hold) -> (i32, i32, i32) {
+    match room {
+        .Hall => (40, 0, 0),
+        .TurnLeft | .TurnRight => (20, 0, 0),
+        .Crossing => (10, 6, 0),
+        .Fork | .Chest => (5, 4, 0),
+        .Library => (10, 2, 5),
+        .Portal => (20, 1, 6),
+        .Prison | .Steep | .Stairs | .Filler => (5, 5, 0),
+    }
+}
+
+priv fn Hold.size(room: Hold) -> Size {
+    match room {
+        .Hall | .Chest => Size { w: 5, h: 5, l: 7 },
+        .Prison => Size { w: 9, h: 5, l: 11 },
+        .TurnLeft | .TurnRight => Size { w: 5, h: 5, l: 5 },
+        .Crossing => Size { w: 11, h: 7, l: 11, left: 4 },
+        .Steep => Size { w: 5, h: 11, l: 8, down: 7 },
+        .Stairs => Size { w: 5, h: 11, l: 5, down: 7 },
+        .Fork => Size { w: 10, h: 9, l: 11, left: 4, down: 3 },
+        .Library => Size { w: 14, h: 11, l: 15, left: 4 },
+        .Portal => Size { w: 11, h: 8, l: 16, left: 4 },
+        .Filler => Size { w: 5, h: 5, l: 4 },
+    }
+}
+
+/// A stronghold that grows. `more` of a piece is the kind of its door.
+priv struct Maze {
+    plan: Plan,
+    r: Java,
+    /// The rooms whose doors lead nowhere yet.
+    waiting: Vec<u64> = [],
+    placed: [i32; 11] = [0; 11],
+    last: Option<Hold> = .None,
+    /// The room that comes next if there is space for it.
+    wanted: Option<Hold> = .Some(.Fork),
+    portal: bool = false,
+}
+
+@overflow(wrap) pub fn stronghold(seed: u64, cx: i32, cz: i32) -> Plan {
+    let (x, z) = (cx * 16 + 2, cz * 16 + 2)
+    for salt in 0..1000u64 {
+        let m = Maze { plan: Plan { adapt: .Bury }, r: Java.of_chunk(seed.wrapping_add(salt), cx, cz) }
+        let front = m.r.side()
+        m.plan.pieces.push(Piece { part: .Hold(.Stairs), front, at: Extent { x0: x, y0: 64, z0: z, x1: x + 4, y1: 74, z1: z + 4 } })
+        m.follow(0)
+        while !m.waiting.is_empty() {
+            let k = m.r.below(m.waiting.len().to_i32()).to_u64()
+            let .Some(i) = m.waiting.try_remove(k) else { break }
+            m.follow(i)
+        }
+        if !m.portal { continue }
+        m.plan.bury(mut m.r)
+        let Maze { plan, .. } = move m
+        return move plan
+    }
+    Plan {}
+}
+
+/// Adds a room of a kind at a door if there is space for it.
+priv fn Maze.build(mut m: Maze, room: Hold, x: i32, y: i32, z: i32, side: u8, depth: i32) -> bool {
+    let at = room.size().at(x, y, z, side)
+    if room == .Library && (at.y0 <= 10 || m.plan.hit(at) is .Some(_)) {
+        // Without the upper floor it may fit.
+        at = Size { h: 6, ..room.size() }.at(x, y, z, side)
+    }
+    if at.y0 <= 10 || m.plan.hit(at) is .Some(_) { return false }
+    let q = Piece { part: .Hold(room), front: side, at, depth }
+    if room == .Portal { m.portal = true } else {
+        q.more = m.r.below(5)
+        q.flags = m.flags_of(room)
+    }
+    m.waiting.push(m.plan.pieces.len())
+    m.plan.pieces.push(q)
+    true
+}
+
+/// What is special about a room: the open sides of a hall, what stands in the middle of a crossing
+/// and the ways out of a fork.
+priv fn Maze.flags_of(mut m: Maze, room: Hold) -> i32 {
+    let flags = 0i32
+    match room {
+        .Hall => {
+            if m.r.below(2) == 0 { flags = 1 }
+            if m.r.below(2) == 0 { flags += 2 }
+        },
+        .Crossing => { flags = m.r.below(5) },
+        .Fork => {
+            for bit in [1i32, 2, 4] { if m.r.coin() { flags += bit } }
+            if m.r.below(3) > 0 { flags += 8 }
+        },
+        _ => {},
+    }
+    flags
+}
+
+/// Whether there may be no more of a room.
+priv fn Maze.spent(m: Maze, room: Hold) -> bool {
+    let (_, most, _) = room.rule()
+    most > 0 && m.placed[room.tag()] >= most
+}
+
+/// Continues at a door.
+priv fn Maze.go(mut m: Maze, x: i32, y: i32, z: i32, side: u8, before: i32) {
+    let first = m.plan.pieces[0].at
+    if before > 50 || (x - first.x0).abs() > 112 || (z - first.z0).abs() > 112 { return }
+    let depth = before + 1
+    // The maze ends when nothing is left of which there may only be a few.
+    let total = 0i32
+    let some = false
+    for room in HOLDS {
+        if m.spent(room) { continue }
+        let (weight, most, _) = room.rule()
+        total += weight
+        if most > 0 { some = true }
+    }
+    if !some { return }
+    if m.wanted is .Some(room) {
+        m.wanted = .None
+        if m.build(room, x, y, z, side, depth) { return }
+    }
+    for _ in 0..5 {
+        let left = m.r.below(total)
+        for room in HOLDS {
+            if m.spent(room) { continue }
+            let (weight, _, deep) = room.rule()
+            left -= weight
+            if left >= 0 { continue }
+            if depth < deep || m.last == .Some(room) { break }
+            if m.build(room, x, y, z, side, depth) {
+                m.placed[room.tag()] += 1
+                m.last = .Some(room)
+                return
+            }
+        }
+    }
+    // A short passage to the room in the way.
+    let gap = Hold.Filler.size()
+    let b = gap.at(x, y, z, side)
+    let .Some(other) = m.plan.hit(b) else { return }
+    let o = m.plan.pieces[other].at
+    if o.y0 != b.y0 || b.y0 <= 1 { return }
+    for long in [2i32, 1] {
+        let c = Size { l: long, ..gap }.at(x, y, z, side)
+        if c.x1 >= o.x0 && c.x0 <= o.x1 && c.z1 >= o.z0 && c.z0 <= o.z1 { continue }
+        m.waiting.push(m.plan.pieces.len())
+        m.plan.pieces.push(Piece { part: .Hold(.Filler), front: side, at: Size { l: long + 1, ..gap }.at(x, y, z, side), depth })
+        return
+    }
+}
+
+/// Continues at a door of a room: `up` blocks above its floor and `along` its wall.
+priv fn Maze.door(mut m: Maze, q: Piece, way: Exit, along: i32, up: i32) {
+    let (x, y, z, side) = q.door(way, along, up)
+    m.go(x, y, z, side, q.depth)
+}
+
+/// Continues at all doors of a room.
+priv fn Maze.follow(mut m: Maze, i: u64) {
+    let q = m.plan.pieces[i]
+    let .Hold(room) = q.part else { return }
+    let near = q.front == NORTH || q.front == EAST
+    match room {
+        .TurnLeft => m.door(q, if near { .Left } else { .Right }, 1, 1),
+        .TurnRight => m.door(q, if near { .Right } else { .Left }, 1, 1),
+        .Crossing => for way in [Exit.Ahead, .Left, .Right] { m.door(q, way, 4, 1) },
+        .Fork => {
+            let (low, high) = if q.front == WEST || q.front == NORTH { (5i32, 3i32) } else { (3i32, 5i32) }
+            m.door(q, .Ahead, 5, 1)
+            if q.flags & 1 != 0 { m.door(q, .Left, 1, low) }
+            if q.flags & 2 != 0 { m.door(q, .Left, 7, high) }
+            if q.flags & 4 != 0 { m.door(q, .Right, 1, low) }
+            if q.flags & 8 != 0 { m.door(q, .Right, 7, high) }
+        },
+        .Library | .Portal | .Filler => {},
+        .Hall | .Prison | .Steep | .Stairs | .Chest => {
+            m.door(q, .Ahead, 1, 1)
+            if room == .Hall && q.flags & 1 != 0 { m.door(q, .Left, 2, 1) }
+            if room == .Hall && q.flags & 2 != 0 { m.door(q, .Right, 2, 1) }
+        },
+    }
+}
+
+// Drawing.
+
+priv fn Plot.old_bricks(mut p: Plot, q: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) { p.bricks(q, x0, y0, z0, x1, y1, z1, false) }
+
+/// A box of old bricks. With `broken` there are none where it meets a cave.
+priv fn Plot.bricks(mut p: Plot, q: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, broken: bool) {
+    for x in x0..x1 + 1 { for z in z0..z1 + 1 {
+        let bx = q.x_of(x, z)
+        let bz = q.z_of(x, z)
+        if !p.inside(bx, bz) { continue }
+        for y in y0..y1 + 1 {
+            if broken && p.get(bx, q.y_of(y), bz) == AIR { continue }
+            let edge = x == x0 || x == x1 || y == y0 || y == y1 || z == z0 || z == z1
+            let r = p.chance(q, x, y, z, 12)
+            let v = r.below(100)
+            p.set(q, if !edge { parts.AIR } else if v < 20 { parts.CRACKED_STONE_BRICKS } else if v < 50 { parts.MOSSY_STONE_BRICKS } else if v < 55 { parts.INFESTED_STONE_BRICKS } else { parts.STONE_BRICKS }, x, y, z)
+        }
+    } }
+}
+
+priv fn Plot.hold_door(mut p: Plot, q: Piece, kind: i32, x: i32, y: i32, z: i32) {
+    p.box(q, x, y, z, x + 2, y + 2, z, parts.AIR)
+    if kind < 2 { return }
+    let frame: u16 = if kind == 3 { parts.IRON_BARS_X } else { parts.STONE_BRICKS }
+    p.box(q, x, y, z, x, y + 2, z, frame)
+    p.box(q, x + 2, y, z, x + 2, y + 2, z, frame)
+    p.set(q, frame, x + 1, y + 2, z)
+    if kind == 3 { return }
+    p.set(q, if kind == 2 { parts.OAK_DOOR_LOWER } else { parts.IRON_DOOR_LOWER }, x + 1, y, z)
+    p.set(q, if kind == 2 { parts.OAK_DOOR_UPPER } else { parts.IRON_DOOR_UPPER }, x + 1, y + 1, z)
+    if kind == 2 { return }
+    p.set(q, parts.STONE_BUTTON_NORTH, x + 2, y + 1, z + 1)
+    p.set(q, parts.STONE_BUTTON_SOUTH, x + 2, y + 1, z - 1)
+}
+
+/// A torch that is not always there.
+priv fn Plot.hold_torch(mut p: Plot, q: Piece, s: u16, x: i32, y: i32, z: i32) {
+    let r = p.chance(q, x, y, z, 13)
+    if r.below(10) == 0 { p.set(q, s, x, y, z) }
+}
+
+pub fn Plot.hold(mut p: Plot, room: Hold, q: Piece) {
+    let kind = q.more
+    let flags = q.flags
+    let near = q.front == NORTH || q.front == EAST
+    if room == .Filler {
+        let long = if q.upright() { q.at.z1 - q.at.z0 } else { q.at.x1 - q.at.x0 }
+        for z in 0i32..long + 1 {
+            p.room(q, 0, 0, z, 4, 4, z, parts.STONE_BRICKS, parts.STONE_BRICKS)
+            p.box(q, 1, 1, z, 3, 3, z, parts.AIR)
+        }
+        return
+    }
+    let size = room.size()
+    let top = q.at.y1 - q.at.y0
+    p.bricks(q, 0, 0, 0, size.w - 1, top, size.l - 1, true)
+    if room == .Stairs {
+        p.hold_door(q, kind, 1, 7, 0)
+        p.hold_door(q, 0, 1, 1, 4)
+        let steps: [i32; 33] = [2, 6, 1, 1, 5, 1, 1, 5, 2, 1, 4, 3, 2, 4, 3, 3, 3, 3, 3, 3, 2, 3, 2, 1, 2, 2, 1, 1, 1, 1, 1, 1, 2]
+        for i in 0..11u64 { p.set(q, parts.STONE_BRICKS, steps[i * 3], steps[i * 3 + 1], steps[i * 3 + 2]) }
+        let slabs: [i32; 18] = [1, 6, 1, 1, 5, 3, 3, 4, 3, 3, 3, 1, 1, 2, 1, 1, 1, 3]
+        for i in 0..6u64 { p.set(q, parts.SMOOTH_STONE_SLAB, slabs[i * 3], slabs[i * 3 + 1], slabs[i * 3 + 2]) }
+    } else if room == .Steep {
+        p.hold_door(q, kind, 1, 7, 0)
+        p.hold_door(q, 0, 1, 1, 7)
+        for i in 0i32..6 {
+            p.box(q, 1, 6 - i, 1 + i, 3, 6 - i, 1 + i, parts.COBBLESTONE_STAIRS_SOUTH)
+            if i < 5 { p.box(q, 1, 5 - i, 1 + i, 3, 5 - i, 1 + i, parts.STONE_BRICKS) }
+        }
+    } else if room == .Hall {
+        p.hold_door(q, kind, 1, 1, 0)
+        p.hold_door(q, 0, 1, 1, 6)
+        p.hold_torch(q, parts.TORCH_EAST, 1, 2, 1)
+        p.hold_torch(q, parts.TORCH_WEST, 3, 2, 1)
+        p.hold_torch(q, parts.TORCH_EAST, 1, 2, 5)
+        p.hold_torch(q, parts.TORCH_WEST, 3, 2, 5)
+        if flags & 1 != 0 { p.box(q, 0, 1, 2, 0, 3, 4, parts.AIR) }
+        if flags & 2 != 0 { p.box(q, 4, 1, 2, 4, 3, 4, parts.AIR) }
+    } else if room == .Chest {
+        p.hold_door(q, kind, 1, 1, 0)
+        p.hold_door(q, 0, 1, 1, 6)
+        p.box(q, 3, 1, 2, 3, 1, 4, parts.STONE_BRICKS)
+        p.set(q, parts.SMOOTH_STONE_SLAB, 3, 1, 1)
+        p.set(q, parts.SMOOTH_STONE_SLAB, 3, 1, 5)
+        p.set(q, parts.SMOOTH_STONE_SLAB, 3, 2, 2)
+        p.set(q, parts.SMOOTH_STONE_SLAB, 3, 2, 4)
+        p.box(q, 2, 1, 2, 2, 1, 4, parts.SMOOTH_STONE_SLAB)
+        p.chest(q, parts.CHEST_WEST, 3, 2, 3, parts.LOOT_STRONGHOLD_CORRIDOR)
+    } else if room == .TurnLeft || room == .TurnRight {
+        p.hold_door(q, kind, 1, 1, 0)
+        let x: i32 = if near == (room == .TurnLeft) { 0 } else { 4 }
+        p.box(q, x, 1, 1, x, 3, 3, parts.AIR)
+    } else if room == .Prison {
+        p.hold_door(q, kind, 1, 1, 0)
+        p.box(q, 1, 1, 10, 3, 3, 10, parts.AIR)
+        let walls: [i32; 4] = [1, 3, 7, 9]
+        for z in walls { p.box(q, 4, 1, z, 4, 3, z, parts.STONE_BRICKS) }
+        p.box(q, 4, 1, 4, 4, 3, 6, parts.IRON_BARS_Z)
+        p.box(q, 5, 1, 5, 7, 3, 5, parts.IRON_BARS_X)
+        for i in 0i32..2 {
+            let z = 2 + i * 6
+            p.set(q, parts.IRON_BARS_Z, 4, 3, z)
+            p.set(q, parts.IRON_DOOR_LOWER_WEST, 4, 1, z)
+            p.set(q, parts.IRON_DOOR_UPPER_WEST, 4, 2, z)
+        }
+    } else if room == .Crossing { p.hold_crossing(q, kind, flags) } else if room == .Fork {
+        p.hold_door(q, kind, 4, 3, 0)
+        if flags & 1 != 0 { p.box(q, 0, 3, 1, 0, 5, 3, parts.AIR) }
+        if flags & 4 != 0 { p.box(q, 9, 3, 1, 9, 5, 3, parts.AIR) }
+        if flags & 2 != 0 { p.box(q, 0, 5, 7, 0, 7, 9, parts.AIR) }
+        if flags & 8 != 0 { p.box(q, 9, 5, 7, 9, 7, 9, parts.AIR) }
+        p.box(q, 5, 1, 10, 7, 3, 10, parts.AIR)
+        p.old_bricks(q, 1, 2, 1, 8, 2, 6)
+        p.old_bricks(q, 4, 1, 5, 4, 4, 9)
+        p.old_bricks(q, 8, 1, 5, 8, 4, 9)
+        p.old_bricks(q, 1, 4, 7, 3, 4, 9)
+        p.old_bricks(q, 1, 3, 5, 3, 3, 6)
+        p.box(q, 1, 3, 4, 3, 3, 4, parts.SMOOTH_STONE_SLAB)
+        p.box(q, 1, 4, 6, 3, 4, 6, parts.SMOOTH_STONE_SLAB)
+        p.old_bricks(q, 5, 1, 7, 7, 1, 8)
+        p.box(q, 5, 1, 9, 7, 1, 9, parts.SMOOTH_STONE_SLAB)
+        p.box(q, 5, 2, 7, 7, 2, 7, parts.SMOOTH_STONE_SLAB)
+        p.box(q, 4, 5, 7, 4, 5, 9, parts.SMOOTH_STONE_SLAB)
+        p.box(q, 8, 5, 7, 8, 5, 9, parts.SMOOTH_STONE_SLAB)
+        p.box(q, 5, 5, 7, 7, 5, 9, parts.SMOOTH_STONE)
+        p.set(q, parts.TORCH_SOUTH, 6, 5, 6)
+    } else if room == .Library { p.library(q, kind, top > 6) } else { p.hold_portal(q) }
+}
+
+priv fn Plot.hold_crossing(mut p: Plot, q: Piece, kind: i32, what: i32) {
+    let c = parts.COBBLESTONE
+    p.hold_door(q, kind, 4, 1, 0)
+    p.box(q, 4, 1, 10, 6, 3, 10, parts.AIR)
+    p.box(q, 0, 1, 4, 0, 3, 6, parts.AIR)
+    p.box(q, 10, 1, 4, 10, 3, 6, parts.AIR)
+    if what == 0 {
+        p.box(q, 4, 1, 4, 6, 1, 6, parts.SMOOTH_STONE_SLAB)
+        p.box(q, 5, 1, 5, 5, 3, 5, parts.STONE_BRICKS)
+        p.set(q, parts.TORCH_WEST, 4, 3, 5)
+        p.set(q, parts.TORCH_EAST, 6, 3, 5)
+        p.set(q, parts.TORCH_SOUTH, 5, 3, 4)
+        p.set(q, parts.TORCH_NORTH, 5, 3, 6)
+    } else if what == 1 {
+        p.box(q, 3, 1, 3, 3, 1, 7, parts.STONE_BRICKS)
+        p.box(q, 7, 1, 3, 7, 1, 7, parts.STONE_BRICKS)
+        p.box(q, 3, 1, 3, 7, 1, 3, parts.STONE_BRICKS)
+        p.box(q, 3, 1, 7, 7, 1, 7, parts.STONE_BRICKS)
+        p.box(q, 5, 1, 5, 5, 3, 5, parts.STONE_BRICKS)
+        p.set(q, parts.WATER, 5, 4, 5)
+    } else if what == 2 {
+        p.box(q, 1, 3, 1, 1, 3, 9, c)
+        p.box(q, 9, 3, 1, 9, 3, 9, c)
+        p.box(q, 1, 3, 1, 9, 3, 1, c)
+        p.box(q, 1, 3, 9, 9, 3, 9, c)
+        for i in 0i32..2 {
+            let y = 1 + i * 2
+            p.set(q, c, 5, y, 4)
+            p.set(q, c, 5, y, 6)
+            p.set(q, c, 4, y, 5)
+            p.set(q, c, 6, y, 5)
+            for k in 0i32..2 {
+                let z = 4 + k * 2
+                p.box(q, 4 + i * 2, 1, z, 4 + i * 2, 3, z, c)
+            }
+        }
+        p.set(q, parts.TORCH, 5, 3, 5)
+        p.box(q, 2, 3, 2, 3, 3, 8, parts.OAK_PLANKS)
+        p.box(q, 7, 3, 2, 8, 3, 8, parts.OAK_PLANKS)
+        p.box(q, 4, 3, 2, 6, 3, 3, parts.OAK_PLANKS)
+        p.box(q, 4, 3, 7, 6, 3, 8, parts.OAK_PLANKS)
+        p.box(q, 9, 1, 3, 9, 3, 3, parts.LADDER_WEST)
+        p.chest(q, parts.CHEST_NORTH, 3, 4, 8, parts.LOOT_STRONGHOLD_CROSSING)
+    }
+}
+
+priv fn Plot.library(mut p: Plot, q: Piece, kind: i32, tall: bool) {
+    let wood = parts.OAK_PLANKS
+    let books = parts.BOOKSHELF
+    let fence = parts.OAK_FENCE
+    p.hold_door(q, kind, 4, 1, 0)
+    for x in 2i32..12 { for z in 1i32..14 { for y in 1i32..5 {
+        let r = p.chance(q, x, y, z, 14)
+        if r.below(100) < 7 { p.set(q, parts.COBWEB, x, y, z) }
+    } } }
+    for z in 1i32..14 {
+        let k = z
+        let s: u16 = if (k - 1) % 4 == 0 { wood } else { books }
+        p.box(q, 1, 1, k, 1, 4, k, s)
+        p.box(q, 12, 1, k, 12, 4, k, s)
+        if s == wood {
+            p.set(q, parts.TORCH_EAST, 2, 3, k)
+            p.set(q, parts.TORCH_WEST, 11, 3, k)
+        }
+        if tall {
+            p.box(q, 1, 6, k, 1, 9, k, s)
+            p.box(q, 12, 6, k, 12, 9, k, s)
+        }
+    }
+    for i in 0i32..5 {
+        let z = 3 + i * 2
+        p.box(q, 3, 1, z, 4, 3, z, books)
+        p.box(q, 6, 1, z, 7, 3, z, books)
+        p.box(q, 9, 1, z, 10, 3, z, books)
+    }
+    if tall {
+        p.box(q, 1, 5, 1, 3, 5, 13, wood)
+        p.box(q, 10, 5, 1, 12, 5, 13, wood)
+        p.box(q, 4, 5, 1, 9, 5, 2, wood)
+        p.box(q, 4, 5, 12, 9, 5, 13, wood)
+        p.set(q, wood, 9, 5, 11)
+        p.set(q, wood, 8, 5, 11)
+        p.set(q, wood, 9, 5, 10)
+        p.box(q, 3, 6, 2, 3, 6, 12, fence)
+        p.box(q, 10, 6, 2, 10, 6, 10, fence)
+        p.box(q, 4, 6, 2, 9, 6, 2, fence)
+        p.box(q, 4, 6, 12, 8, 6, 12, fence)
+        p.set(q, fence, 8, 6, 11)
+        p.set(q, fence, 9, 6, 11)
+        p.set(q, fence, 9, 6, 10)
+        p.box(q, 10, 1, 13, 10, 7, 13, parts.LADDER_NORTH)
+        // parts.AIR chandelier.
+        p.box(q, 6, 7, 7, 7, 9, 7, fence)
+        p.set(q, fence, 5, 7, 7)
+        p.set(q, fence, 8, 7, 7)
+        p.box(q, 6, 7, 6, 7, 7, 6, fence)
+        p.box(q, 6, 7, 8, 7, 7, 8, fence)
+        p.set(q, parts.TORCH, 5, 8, 7)
+        p.set(q, parts.TORCH, 8, 8, 7)
+        p.box(q, 6, 8, 6, 7, 8, 6, parts.TORCH)
+        p.box(q, 6, 8, 8, 7, 8, 8, parts.TORCH)
+        p.set(q, parts.AIR, 12, 9, 1)
+        p.chest(q, parts.CHEST_WEST, 12, 8, 1, parts.LOOT_STRONGHOLD_LIBRARY)
+    }
+    p.chest(q, parts.CHEST_NORTH, 3, 3, 5, parts.LOOT_STRONGHOLD_LIBRARY)
+}
+
+priv fn Plot.hold_portal(mut p: Plot, q: Piece) {
+    p.hold_door(q, 3, 4, 1, 0)
+    p.old_bricks(q, 1, 6, 1, 1, 6, 14)
+    p.old_bricks(q, 9, 6, 1, 9, 6, 14)
+    p.old_bricks(q, 2, 6, 1, 8, 6, 2)
+    p.old_bricks(q, 2, 6, 14, 8, 6, 14)
+    p.old_bricks(q, 1, 1, 1, 2, 1, 4)
+    p.old_bricks(q, 8, 1, 1, 9, 1, 4)
+    p.box(q, 1, 1, 1, 1, 1, 3, parts.LAVA)
+    p.box(q, 9, 1, 1, 9, 1, 3, parts.LAVA)
+    p.old_bricks(q, 3, 1, 8, 7, 1, 12)
+    p.box(q, 4, 1, 9, 6, 1, 11, parts.LAVA)
+    for i in 0i32..6 {
+        let z = 3 + i * 2
+        p.box(q, 0, 3, z, 0, 4, z, parts.IRON_BARS_Z)
+        p.box(q, 10, 3, z, 10, 4, z, parts.IRON_BARS_Z)
+    }
+    for i in 0i32..4 {
+        let x = 2 + i * 2
+        p.box(q, x, 3, 15, x, 4, 15, parts.IRON_BARS_X)
+    }
+    p.old_bricks(q, 4, 1, 5, 6, 1, 7)
+    p.old_bricks(q, 4, 2, 6, 6, 2, 7)
+    p.old_bricks(q, 4, 3, 7, 6, 3, 7)
+    for i in 0i32..3 { p.box(q, 4, 1 + i, 4 + i, 6, 1 + i, 4 + i, parts.STONE_BRICK_STAIRS_NORTH) }
+    let frames: [u16; 4] = [parts.END_FRAME_NORTH, parts.END_FRAME_SOUTH, parts.END_FRAME_EAST, parts.END_FRAME_WEST]
+    let filled: [u16; 4] = [parts.END_FRAME_NORTH_EYE, parts.END_FRAME_SOUTH_EYE, parts.END_FRAME_EAST_EYE, parts.END_FRAME_WEST_EYE]
+    // The eyes depend on the room alone, as all chunks must agree about them.
+    let r = p.chance(q, 0, 0, 0, 15)
+    let eyes: i32 = 0
+    for i in 0i32..12 {
+        let k = i
+        let edge = k / 3
+        let eye = r.below(10) == 0
+        if eye { eyes += 1 }
+        let s: u16 = if eye { filled[edge.to_u64()] } else { frames[edge.to_u64()] }
+        let n = k % 3
+        if edge < 2 { p.set(q, s, 4 + n, 3, 8 + edge * 4) } else { p.set(q, s, 3 + (edge - 2) * 4, 3, 9 + n) }
+    }
+    if eyes == 12 { p.box(q, 4, 3, 9, 6, 3, 11, parts.END_PORTAL) }
+    p.spawner(q, 5, 3, 6, parts.MOB_SILVERFISH)
+}

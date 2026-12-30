@@ -1,0 +1,298 @@
+/// A player: who it is, where it is, how it is doing and what it has.
+namespace redback
+
+/// The steps of a session.
+@derive(Copy, std.Eq) pub enum Stage { Nobody, Connected, Login, Packs, Loading, Playing }
+
+pub const FULL_HEALTH: f32 = 20.0
+pub const FULL_FOOD: i32 = 20
+/// The version of saved players, and the size of what comes before the items.
+priv const PLAYER_FORMAT: u32 = 2
+/// The slots of the ender chest are saved with these numbers.
+priv const ENDER_SLOTS: u64 = 100
+priv const PLAYER_HEAD: u64 = 60
+/// The side of the grid that remembers which chunks a player has.
+priv const GRID_SIDE: i32 = 64
+
+pub struct Player {
+    pub stage: Stage = .Nobody,
+    pub compressed: bool = false,
+    pub since: u64 = 0,
+    /// Whether the login was accepted, so that the four below are known.
+    pub known: bool = false,
+    pub name: str = "",
+    pub xuid: str = "",
+    pub uuid: [u8; 16] = [0; 16],
+    /// The message that adds this player to a player list. The player has another number there, so
+    /// there is one more, which is sent once.
+    pub listing: Option<redback.net.Handle> = .None,
+    pub own_listing: Option<redback.net.Handle> = .None,
+    /// Packets that go out at the end of the tick.
+    pub out: Buf,
+
+    /// Eye position and rotation.
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub z: f32 = 0.0,
+    pub pitch: f32 = 0.0,
+    pub yaw: f32 = 0.0,
+    pub head: f32 = 0.0,
+    pub on_ground: bool = false,
+    pub moved: bool = false,
+    /// Movement is ignored until the client has arrived where it was teleported.
+    pub teleporting: bool = false,
+    pub teleported: u64 = 0,
+    /// Counts the changes between realms, for the loading screen of the client.
+    pub screen: u32 = 0,
+    pub jumped: bool = false,
+
+    pub mode: Mode = .Survival,
+    pub flying: bool = false,
+    pub flags: u64 = 0,
+
+    pub health: f32 = FULL_HEALTH,
+    pub food: i32 = FULL_FOOD,
+    pub saturation: f32 = 5.0,
+    pub exhaustion: f32 = 0.0,
+    pub air: i32 = FULL_AIR,
+    pub effects: Vec<Effect> = [],
+    /// Yellow hearts, which go first.
+    pub padding: f32 = 0.0,
+    /// The bed that the player sleeps in, since when, and the one where it wakes up after a death.
+    pub bed: Option<(i32, i32, i32)> = .None,
+    pub asleep_since: u64 = 0,
+    pub home: Option<(i32, i32, i32)> = .None,
+    /// All experience since the last death. Levels follow from it.
+    pub experience: i32 = 0,
+    /// The ticks of the last orb and of the last thing thrown.
+    pub learned: u64 = 0,
+    pub thrown_at: u64 = 0,
+    pub dead: bool = false,
+    /// The client has to hear about the numbers above.
+    pub stats_changed: bool = false,
+    /// Ticks until health changes because of food.
+    pub food_ticks: i32 = 80,
+    /// The height where a fall began.
+    pub fall_from: f32 = 0.0,
+    /// Until this tick only stronger attacks than the last one hurt.
+    pub safe_until: u64 = 0,
+    pub last_damage: f32 = 0.0,
+    /// Since when an item is being eaten, or 0.
+    pub using_since: u64 = 0,
+    /// Ticks the player goes on burning.
+    pub burning: i32 = 0,
+
+    /// The block that is being broken and since when, or 0.
+    pub mine_x: i32 = 0,
+    pub mine_y: i32 = 0,
+    pub mine_z: i32 = 0,
+    pub mining_since: u64 = 0,
+
+    pub items: Inventory,
+    pub inventory_open: bool = false,
+    /// The number of the open window, or 0, its type for the client and the block it belongs to.
+    pub window: u8 = 0,
+    pub window_kind: u8 = 0,
+    pub window_x: i32 = 0,
+    pub window_y: i32 = 0,
+    pub window_z: i32 = 0,
+    /// The second half of a double chest.
+    pub window_other: Option<At> = .None,
+    /// What the next offers of an enchanting table are made from.
+    pub charm_seed: u64 = 0,
+    pub windows: u8 = 0,
+    /// The villager with whom the player trades, or 0.
+    pub trader: i64 = 0,
+    /// What the player sits on, or 0, where, and whether the client moves it.
+    pub ride: i64 = 0,
+    pub seat: Option<(f32, f32, f32)> = .None,
+    pub rows: bool = false,
+
+    /// Chat messages that may be sent right now. It refills slowly.
+    pub chat_budget: i32 = 5,
+    pub operator: bool = false,
+
+    /// How far the player sees, or 0 before the client has said so.
+    pub radius: i32 = 0,
+    pub chunk_x: i32 = 0,
+    pub chunk_z: i32 = 0,
+    /// Ticks spent in a portal, and whether it was the way here, so that it does not work yet.
+    pub in_portal: i32 = 0,
+    pub portal_used: bool = true,
+    /// The tick when the player came to another realm.
+    pub arrival: u64 = 0,
+    /// The chunks the client has, by the low bits of their position. The grid is larger than the
+    /// largest view, so chunks never collide. A chunk is given by its key, and 0 is none.
+    grid: Vec<u64> = [],
+    /// All chunks before this one, in the order of their distance, have been sent.
+    pub cursor: u64 = 0,
+    /// Sections the client may still request.
+    pub requests: i32 = 0,
+    /// How much of the scene of this tick has been passed on.
+    pub scene_from: u64 = 0,
+    /// For each player whether this client currently shows them.
+    pub seen: Vec<bool> = [],
+}
+
+pub fn Player.new() -> Player { Player { out: Buf.new(), items: Inventory.new() } }
+
+// Experience.
+
+/// The experience it takes to get from a level to the next one.
+priv fn level_step(level: i32) -> i32 { if level < 16 { 2 * level + 7 } else if level < 31 { 5 * level - 38 } else { 9 * level - 158 } }
+/// The experience that a level stands for, starting from nothing.
+pub fn points_for(level: i32) -> i32 {
+    if level <= 16 { return level * level + 6 * level }
+    if level <= 31 { return (5 * level * level - 81 * level + 720) / 2 }
+    (9 * level * level - 325 * level + 4440) / 2
+}
+
+pub fn Player.level(p: Player) -> i32 {
+    let low: i32 = 0
+    let high: i32 = 21000
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if points_for(middle) <= p.experience { low = middle } else { high = middle - 1 }
+    }
+    low
+}
+/// How much of the way to the next level is done, from 0 to 1.
+pub fn Player.progress(p: Player) -> f32 {
+    let level = p.level()
+    (p.experience - points_for(level)).to_f32() / level_step(level).to_f32()
+}
+pub fn Player.learn(mut p: Player, points: i32) {
+    p.experience = std.num.min(std.num.max(p.experience.saturating_add(points), 0), 1900000000)
+    p.stats_changed = true
+}
+
+// How the player is doing.
+
+/// Whether the player can get hurt and hungry.
+pub fn Player.mortal(p: Player) -> bool { p.mode.mortal() }
+pub fn Player.realm(p: Player) -> i32 { realm.of(block_of(p.y)) }
+pub fn Player.feet(p: Player) -> f32 { p.y - EYES }
+pub fn Player.vitals(p: Player) -> Vitals { Vitals { health: p.health, full: p.full_health(), padding: p.padding, food: p.food, saturation: p.saturation, exhaustion: p.exhaustion, level: p.level(), progress: p.progress() } }
+
+/// Makes the player as good as new.
+pub fn Player.heal(mut p: Player) {
+    p.health = p.full_health()
+    p.food = FULL_FOOD
+    p.saturation = 5.0
+    p.exhaustion = 0.0
+    p.air = FULL_AIR
+    p.stats_changed = true
+}
+
+/// Makes the player hungrier.
+pub fn Player.tire(mut p: Player, points: f32) {
+    if !p.mortal() { return }
+    p.exhaustion += points
+    while p.exhaustion >= 4.0 {
+        p.exhaustion -= 4.0
+        if p.saturation > 0.0 { p.saturation = std.num.max(p.saturation - 1.0, 0.0) } else if p.food > 0 { p.food -= 1 }
+        p.stats_changed = true
+    }
+}
+
+// Chunks.
+
+priv fn grid_slot(x: i32, z: i32) -> u64 { ((x & GRID_SIDE - 1) * GRID_SIDE + (z & GRID_SIDE - 1)).to_u64() }
+/// The key of a chunk in the grid, which is never 0.
+@overflow(wrap) priv fn grid_key(x: i32, z: i32) -> u64 { place_key(x + 0x800_0000, z + 0x800_0000) }
+
+pub fn Player.has_chunk(p: Player, x: i32, z: i32) -> bool { p.grid[grid_slot(x, z)] == grid_key(x, z) }
+pub fn Player.note_chunk(mut p: Player, x: i32, z: i32) { p.grid[grid_slot(x, z)] = grid_key(x, z) }
+/// Forgets the chunks that are out of view, as the client does.
+pub fn Player.forget_chunks(mut p: Player) {
+    for i in 0..p.grid.len() {
+        let key = p.grid[i]
+        if key == 0 { continue }
+        let dx = (key >> 32).to_i32().wrapping_sub(0x800_0000).wrapping_sub(p.chunk_x)
+        let dz = key.to_i32().wrapping_sub(0x800_0000).wrapping_sub(p.chunk_z)
+        if !in_view(dx, dz, p.radius) { p.grid[i] = 0 }
+    }
+}
+
+// Saving.
+
+pub fn Player.bytes(p: Player) -> Vec<u8> {
+    let b = Buf.new()
+    b.u32(PLAYER_FORMAT)
+    b.vec3(p.x, p.y, p.z)
+    b.f32(p.pitch)
+    b.f32(p.yaw)
+    b.f32(p.head)
+    b.u32(p.mode.number().to_u32())
+    b.f32(if p.dead { 0.0 } else { p.health })
+    b.u32(p.food.to_u32())
+    b.f32(p.saturation)
+    b.f32(p.exhaustion)
+    b.u32(p.items.held.to_u32())
+    b.u32(if p.flying { 1 } else { 0 })
+    b.u32(p.experience.to_u32())
+    let (hx, hy, hz) = p.home ?? (0, 0, 0)
+    b.flag(p.home.is_some())
+    for v in [hx, hy, hz] { b.u32(v.to_u32()) }
+    b.f32(p.padding)
+    b.u8(p.effects.len().to_u8())
+    for e in p.effects {
+        b.u8(e.kind)
+        b.u32(e.level.to_u32())
+        b.u32(e.left.to_u32())
+    }
+    for i in 0..SLOTS { save_slot(mut b, i, p.items.at(i)) }
+    for i in 0..p.items.ender.len() { save_slot(mut b, ENDER_SLOTS + i, p.items.ender[i]) }
+    b.bytes
+}
+
+priv fn save_slot(mut b: Buf, i: u64, s: Stack) {
+    if s.count == 0 { return }
+    b.u32(i.to_u32())
+    b.stored(s)
+}
+
+/// Restores a player who has been here before. A player who died before leaving comes back without a
+/// health above 0.
+pub fn Player.restore(mut p: Player, data: [u8], items: Items) -> bool {
+    let r = Reader.new(data)
+    let format = r.u32()
+    if data.len() < PLAYER_HEAD || format == 0 || format > PLAYER_FORMAT { return false }
+    p.x = r.f32()
+    p.y = r.f32()
+    p.z = r.f32()
+    p.pitch = r.f32()
+    p.yaw = r.f32()
+    p.head = r.f32()
+    p.mode = Mode.of(r.i32())
+    p.health = r.f32()
+    p.food = r.i32()
+    p.saturation = r.f32()
+    p.exhaustion = r.f32()
+    p.items.held = r.u32().to_u64() % 9
+    p.flying = r.u32() != 0
+    p.experience = r.i32()
+    if format > 1 {
+        let homely = r.flag()
+        let place = (r.i32(), r.i32(), r.i32())
+        if homely { p.home = .Some(place) }
+        p.padding = r.f32()
+        for _ in 0..r.u8() {
+            let e = Effect { kind: r.u8(), level: r.i32(), left: r.i32() }
+            if r.ok && e.kind > 0 && e.kind <= 30 && e.level > 0 && e.level <= 256 { p.effects.push(e) }
+        }
+        if p.under(INVISIBILITY) > 0 { p.flags = p.flags | INVISIBLE }
+    }
+    while r.left() >= 16 {
+        let slot = r.u32().to_u64()
+        let s = r.stored(items, format > 1)
+        if s.count == 0 { continue }
+        if slot < SLOTS { p.items.put(slot, s) } else if slot >= ENDER_SLOTS && slot < ENDER_SLOTS + CHEST_SLOTS { p.items.ender[slot - ENDER_SLOTS] = s }
+    }
+    true
+}
+
+// Items.
+
+pub fn Player.send_items(mut p: Player, items: Items) { p.items.send(mut p.out, items) }
+pub fn Player.send_held(mut p: Player, items: Items) { p.items.send_slot(mut p.out, p.items.held, items) }

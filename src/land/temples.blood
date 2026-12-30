@@ -1,0 +1,300 @@
+/// Pyramids in the desert, temples in the jungle and huts in swamps.
+namespace redback
+
+@derive(Copy, std.Eq) pub enum Temple { Pyramid, Jungle, Hut }
+
+pub fn temple(g: Ground, mut d: Digger, mut r: Java, kind: Temple, x: i32, z: i32) -> Plan {
+    let front = r.side()
+    let (w, l, h) = match kind { .Pyramid => (21i32, 21i32, 15i32), .Jungle => (12i32, 15i32, 10i32), .Hut => (7i32, 9i32, 7i32) }
+    let across = front == WEST || front == EAST
+    let at = Extent { x0: x, z0: z, x1: x + (if across { l } else { w }) - 1, z1: z + (if across { w } else { l }) - 1 }
+    let (mean, least) = d.levels(g, at, false)
+    let y = if kind == .Pyramid { least - r.below(3) } else { mean }
+    Plan { pieces: [Piece { part: .Temple(kind), front, at: Extent { y0: y, y1: y + h - 1, ..at } }] }
+}
+
+pub fn Plot.temple(mut p: Plot, kind: Temple, q: Piece) {
+    match kind { .Pyramid => p.pyramid(q), .Jungle => p.jungle_temple(q), .Hut => p.hut(q) }
+}
+
+/// The pattern on the towers of a pyramid: three columns of seven blocks from the bottom up.
+priv fn Plot.tower_pattern(mut p: Plot, q: Piece, x: i32, z: i32, dx: i32, dz: i32) {
+    let rows: [u16; 14] = [parts.CUT_SANDSTONE, parts.ORANGE_TERRACOTTA, parts.CUT_SANDSTONE, parts.ORANGE_TERRACOTTA, parts.ORANGE_TERRACOTTA, parts.CHISELED_SANDSTONE, parts.CUT_SANDSTONE, parts.ORANGE_TERRACOTTA, parts.ORANGE_TERRACOTTA, parts.CHISELED_SANDSTONE, parts.ORANGE_TERRACOTTA, parts.ORANGE_TERRACOTTA, parts.CUT_SANDSTONE, parts.CUT_SANDSTONE]
+    for y in 0i32..7 {
+        for k in -1i32..2 {
+            p.set(q, rows[(y * 2 + (if k == 0 { 1 } else { 0 })).to_u64()], x + dx * k, y + 2, z + dz * k)
+        }
+    }
+}
+
+priv fn Plot.pyramid(mut p: Plot, q: Piece) {
+    let north = parts.SANDSTONE_STAIRS_NORTH
+    let south = parts.SANDSTONE_STAIRS_SOUTH
+    let east = parts.SANDSTONE_STAIRS_EAST
+    let west = parts.SANDSTONE_STAIRS_WEST
+    p.box(q, 0, -4, 0, 20, 0, 20, parts.SANDSTONE)
+    for i in 1i32..10 {
+        p.box(q, i, i, i, 20 - i, i, 20 - i, parts.SANDSTONE)
+        p.box(q, i + 1, i, i + 1, 19 - i, i, 19 - i, parts.AIR)
+    }
+    for x in 0i32..21 {
+        for z in 0i32..21 { p.stand(q, parts.SANDSTONE, x, -5, z) }
+    }
+    for k in 0i32..2 {
+        let x = k * 16
+        p.room(q, x, 0, 0, x + 4, 9, 4, parts.SANDSTONE, parts.AIR)
+        p.box(q, x + 1, 10, 1, x + 3, 10, 3, parts.SANDSTONE)
+        p.set(q, north, x + 2, 10, 0)
+        p.set(q, south, x + 2, 10, 4)
+        p.set(q, east, x, 10, 2)
+        p.set(q, west, x + 4, 10, 2)
+    }
+    // The way in and the passages to the towers.
+    p.room(q, 8, 0, 0, 12, 4, 4, parts.SANDSTONE, parts.AIR)
+    p.box(q, 9, 1, 0, 11, 3, 4, parts.AIR)
+    for y in 1i32..4 {
+        p.set(q, parts.CUT_SANDSTONE, 9, y, 1)
+        p.set(q, parts.CUT_SANDSTONE, 11, y, 1)
+    }
+    p.set(q, parts.CUT_SANDSTONE, 10, 3, 1)
+    p.room(q, 4, 1, 1, 8, 3, 3, parts.SANDSTONE, parts.AIR)
+    p.box(q, 4, 1, 2, 8, 2, 2, parts.AIR)
+    p.room(q, 12, 1, 1, 16, 3, 3, parts.SANDSTONE, parts.AIR)
+    p.box(q, 12, 1, 2, 16, 2, 2, parts.AIR)
+    p.box(q, 5, 4, 5, 15, 4, 15, parts.SANDSTONE)
+    p.box(q, 9, 4, 9, 11, 4, 11, parts.AIR)
+    for i in 0i32..4 {
+        let x = 8 + i % 2 * 4
+        let z = 8 + i / 2 * 4
+        p.box(q, x, 1, z, x, 3, z, parts.CUT_SANDSTONE)
+    }
+    for k in 0i32..2 {
+        let m = k == 1
+        let far: i32 = if m { 20 } else { 0 }
+        let s: i32 = if m { -1 } else { 1 }
+        // Both sides are mirror images; `x(n)` counts from the side.
+        p.box(q, std.num.min(far + s, far + s * 4), 1, 5, std.num.max(far + s, far + s * 4), 4, 11, parts.SANDSTONE)
+        p.box(q, far + s * 6, 7, 9, far + s * 6, 7, 11, parts.SANDSTONE)
+        p.box(q, far + s * 5, 5, 9, far + s * 5, 7, 11, parts.CUT_SANDSTONE)
+        p.set(q, parts.AIR, far + s * 5, 5, 10)
+        p.set(q, parts.AIR, far + s * 5, 6, 10)
+        p.set(q, parts.AIR, far + s * 6, 6, 10)
+        p.box(q, far + s * 2, 4, 4, far + s * 2, 6, 4, parts.AIR)
+        p.set(q, north, far + s * 2, 4, 5)
+        p.set(q, north, far + s * 2, 3, 4)
+        p.box(q, std.num.min(far + s, far + s * 2), 1, 3, std.num.max(far + s, far + s * 2), 2, 3, parts.SANDSTONE)
+        p.set(q, parts.SANDSTONE, far + s, 1, 2)
+        p.set(q, parts.SANDSTONE_SLAB, far + s, 2, 2)
+        p.set(q, if m { east } else { west }, far + s * 2, 1, 2)
+        p.box(q, far + s * 4, 3, 5, far + s * 4, 3, 17, parts.SANDSTONE)
+        p.box(q, std.num.min(far + s * 3, far + s * 4), 1, 5, std.num.max(far + s * 3, far + s * 4), 2, 16, parts.AIR)
+        for i in 0i32..7 {
+            p.set(q, parts.CUT_SANDSTONE, far + s * 4, 1, 5 + i * 2)
+            p.set(q, parts.CHISELED_SANDSTONE, far + s * 4, 2, 5 + i * 2)
+        }
+        p.tower_pattern(q, far, 2, 0, 1)
+        p.tower_pattern(q, far + s * 2, 0, 1, 0)
+    }
+    let dots: [i32; 24] = [10, 7, 10, 8, 9, 9, 11, 9, 8, 10, 12, 10, 7, 10, 13, 10, 9, 11, 11, 11, 10, 12, 10, 13]
+    for i in 0..12u64 { p.set(q, parts.ORANGE_TERRACOTTA, dots[i * 2], 0, dots[i * 2 + 1]) }
+    p.set(q, parts.BLUE_TERRACOTTA, 10, 0, 10)
+    p.box(q, 8, 4, 0, 12, 6, 0, parts.CUT_SANDSTONE)
+    p.set(q, parts.AIR, 8, 6, 0)
+    p.set(q, parts.AIR, 12, 6, 0)
+    p.set(q, parts.ORANGE_TERRACOTTA, 9, 5, 0)
+    p.set(q, parts.CHISELED_SANDSTONE, 10, 5, 0)
+    p.set(q, parts.ORANGE_TERRACOTTA, 11, 5, 0)
+    // The shaft with the treasure.
+    p.box(q, 8, -14, 8, 12, -11, 12, parts.CUT_SANDSTONE)
+    p.box(q, 8, -10, 8, 12, -10, 12, parts.CHISELED_SANDSTONE)
+    p.box(q, 8, -9, 8, 12, -9, 12, parts.CUT_SANDSTONE)
+    p.box(q, 8, -8, 8, 12, -1, 12, parts.SANDSTONE)
+    p.box(q, 9, -11, 9, 11, -1, 11, parts.AIR)
+    p.set(q, parts.STONE_PRESSURE_PLATE, 10, -11, 10)
+    p.box(q, 9, -13, 9, 11, -13, 11, parts.TNT)
+    let chests: [u16; 4] = [parts.CHEST_EAST, parts.CHEST_WEST, parts.CHEST_SOUTH, parts.CHEST_NORTH]
+    for i in 0i32..4 {
+        let dx: i32 = if i == 0 { -1 } else if i == 1 { 1 } else { 0 }
+        let dz: i32 = if i == 2 { 1 } else if i == 3 { -1 } else { 0 }
+        p.set(q, parts.AIR, 10 + dx * 2, -10, 10 + dz * 2)
+        p.set(q, parts.CHISELED_SANDSTONE, 10 + dx * 3, -10, 10 + dz * 3)
+        p.set(q, parts.CUT_SANDSTONE, 10 + dx * 3, -11, 10 + dz * 3)
+        p.chest(q, chests[i.to_u64()], 10 + dx * 2, -11, 10 + dz * 2, parts.LOOT_DESERT_PYRAMID)
+    }
+    // The buried room, full of sand that hides things.
+    p.room(q, 13, -5, 11, 19, -1, 17, parts.CUT_SANDSTONE, parts.SAND)
+    for i in 0i32..7 {
+        let r = p.chance(q, 0, i, 0, 5)
+        let x = 14 + r.below(5)
+        let z = 12 + r.below(5)
+        p.set(q, parts.SUSPICIOUS_SAND, x, -4 + r.below(2), z)
+    }
+}
+priv fn std.num.min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn std.num.max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// Cobblestone, more than half of it mossy.
+priv fn Plot.rubble(mut p: Plot, q: Piece, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) {
+    for x in x0..x1 + 1 { for y in y0..y1 + 1 { for z in z0..z1 + 1 {
+        let r = p.chance(q, x, y, z, 6)
+        p.set(q, if r.below(10) < 4 { parts.COBBLESTONE } else { parts.MOSSY_COBBLESTONE }, x, y, z)
+    } } }
+}
+
+priv fn Plot.jungle_temple(mut p: Plot, q: Piece) {
+    let north = parts.COBBLESTONE_STAIRS_NORTH
+    let south = parts.COBBLESTONE_STAIRS_SOUTH
+    p.rubble(q, 0, -4, 0, 11, 0, 14)
+    for x in 0i32..12 {
+        for z in 0i32..15 { p.stand(q, parts.COBBLESTONE, x, -5, z) }
+    }
+    p.rubble(q, 2, 1, 2, 9, 2, 2)
+    p.rubble(q, 2, 1, 12, 9, 2, 12)
+    p.rubble(q, 2, 1, 3, 2, 2, 11)
+    p.rubble(q, 9, 1, 3, 9, 2, 11)
+    p.rubble(q, 1, 3, 1, 10, 6, 1)
+    p.rubble(q, 1, 3, 13, 10, 6, 13)
+    p.rubble(q, 1, 3, 2, 1, 6, 12)
+    p.rubble(q, 10, 3, 2, 10, 6, 12)
+    p.rubble(q, 2, 3, 2, 9, 3, 12)
+    p.rubble(q, 2, 6, 2, 9, 6, 12)
+    p.rubble(q, 3, 7, 3, 8, 7, 11)
+    p.rubble(q, 4, 8, 4, 7, 8, 10)
+    p.box(q, 3, 1, 3, 8, 2, 11, parts.AIR)
+    p.box(q, 4, 3, 6, 7, 3, 9, parts.AIR)
+    p.box(q, 2, 4, 2, 9, 5, 12, parts.AIR)
+    p.box(q, 4, 6, 5, 7, 6, 9, parts.AIR)
+    p.box(q, 5, 7, 6, 6, 7, 8, parts.AIR)
+    p.box(q, 5, 1, 2, 6, 2, 2, parts.AIR)
+    p.box(q, 5, 2, 12, 6, 2, 12, parts.AIR)
+    p.box(q, 5, 5, 1, 6, 5, 1, parts.AIR)
+    p.box(q, 5, 5, 13, 6, 5, 13, parts.AIR)
+    p.set(q, parts.AIR, 1, 5, 5)
+    p.set(q, parts.AIR, 10, 5, 5)
+    p.set(q, parts.AIR, 1, 5, 9)
+    p.set(q, parts.AIR, 10, 5, 9)
+    for k in 0i32..2 {
+        let z = k * 14
+        p.rubble(q, 2, 4, z, 2, 5, z)
+        p.rubble(q, 4, 4, z, 4, 5, z)
+        p.rubble(q, 7, 4, z, 7, 5, z)
+        p.rubble(q, 9, 4, z, 9, 5, z)
+        let x = k * 11
+        for j in 1i32..7 { p.rubble(q, x, 4, j * 2, x, 5, j * 2) }
+        p.rubble(q, x, 6, 5, x, 6, 5)
+        p.rubble(q, x, 6, 9, x, 6, 9)
+        let edge = 2 + k * 10
+        p.rubble(q, 2, 7, edge, 2, 9, edge)
+        p.rubble(q, 9, 7, edge, 9, 9, edge)
+        p.rubble(q, 4, 9, 4 + k * 6, 4, 9, 4 + k * 6)
+        p.rubble(q, 7, 9, 4 + k * 6, 7, 9, 4 + k * 6)
+        p.set(q, north, 5 + k, 9, 6)
+        p.set(q, south, 5 + k, 9, 8)
+        for i in 0i32..3 { p.set(q, north, 4 + k * 3, 1 + i, 8 + i) }
+    }
+    p.rubble(q, 5, 6, 0, 6, 6, 0)
+    p.rubble(q, 5, 9, 7, 6, 9, 7)
+    for x in 4i32..8 { p.set(q, north, x, 0, 0) }
+    p.rubble(q, 4, 1, 9, 4, 1, 9)
+    p.rubble(q, 7, 1, 9, 7, 1, 9)
+    p.rubble(q, 4, 1, 10, 7, 2, 10)
+    p.rubble(q, 5, 4, 5, 6, 4, 5)
+    p.set(q, parts.COBBLESTONE_STAIRS_EAST, 4, 4, 5)
+    p.set(q, parts.COBBLESTONE_STAIRS_WEST, 7, 4, 5)
+    // Below are the traps.
+    for k in 0i32..4 {
+        p.set(q, south, 5, -k, 6 + k)
+        p.set(q, south, 6, -k, 6 + k)
+        p.box(q, 5, -k, 7 + k, 6, -k, 9 + k, parts.AIR)
+    }
+    p.box(q, 1, -3, 12, 10, -1, 13, parts.AIR)
+    p.box(q, 1, -3, 1, 3, -1, 13, parts.AIR)
+    p.box(q, 1, -3, 1, 9, -1, 5, parts.AIR)
+    for i in 0i32..7 { p.rubble(q, 1, -3, 1 + i * 2, 1, -2, 1 + i * 2) }
+    for i in 1i32..7 { p.rubble(q, 1, -1, i * 2, 3, -1, i * 2) }
+    p.rubble(q, 2, -2, 1, 5, -2, 1)
+    p.rubble(q, 7, -2, 1, 9, -2, 1)
+    p.rubble(q, 6, -3, 1, 6, -3, 1)
+    p.rubble(q, 6, -1, 1, 6, -1, 1)
+    p.set(q, parts.TRIPWIRE_HOOK_EAST, 1, -3, 8)
+    p.set(q, parts.TRIPWIRE_HOOK_WEST, 4, -3, 8)
+    p.set(q, parts.TRIPWIRE, 2, -3, 8)
+    p.set(q, parts.TRIPWIRE, 3, -3, 8)
+    for z in 2i32..8 { p.set(q, parts.REDSTONE_WIRE, 5, -3, z) }
+    p.set(q, parts.REDSTONE_WIRE, 5, -3, 1)
+    p.set(q, parts.REDSTONE_WIRE, 4, -3, 1)
+    p.set(q, parts.MOSSY_COBBLESTONE, 3, -3, 1)
+    p.chest(q, parts.DISPENSER_NORTH, 3, -2, 1, parts.LOOT_JUNGLE_TEMPLE_DISPENSER)
+    p.set(q, parts.VINE_SOUTH, 3, -2, 2)
+    p.set(q, parts.TRIPWIRE_HOOK_NORTH, 7, -3, 1)
+    p.set(q, parts.TRIPWIRE_HOOK_SOUTH, 7, -3, 5)
+    for z in 2i32..5 { p.set(q, parts.TRIPWIRE, 7, -3, z) }
+    p.set(q, parts.REDSTONE_WIRE, 8, -3, 6)
+    p.set(q, parts.REDSTONE_WIRE, 9, -3, 6)
+    p.set(q, parts.REDSTONE_WIRE, 9, -3, 5)
+    p.set(q, parts.MOSSY_COBBLESTONE, 9, -3, 4)
+    p.set(q, parts.REDSTONE_WIRE, 9, -2, 4)
+    p.chest(q, parts.DISPENSER_WEST, 9, -2, 3, parts.LOOT_JUNGLE_TEMPLE_DISPENSER)
+    p.set(q, parts.VINE_EAST, 8, -1, 3)
+    p.set(q, parts.VINE_EAST, 8, -2, 3)
+    p.chest(q, parts.CHEST_SOUTH, 8, -3, 3, parts.LOOT_JUNGLE_TEMPLE)
+    p.set(q, parts.MOSSY_COBBLESTONE, 9, -3, 2)
+    p.set(q, parts.MOSSY_COBBLESTONE, 8, -3, 1)
+    p.set(q, parts.MOSSY_COBBLESTONE, 4, -3, 5)
+    p.set(q, parts.MOSSY_COBBLESTONE, 5, -2, 5)
+    p.set(q, parts.MOSSY_COBBLESTONE, 5, -1, 5)
+    p.set(q, parts.MOSSY_COBBLESTONE, 6, -3, 5)
+    p.set(q, parts.MOSSY_COBBLESTONE, 7, -2, 5)
+    p.set(q, parts.MOSSY_COBBLESTONE, 7, -1, 5)
+    p.set(q, parts.MOSSY_COBBLESTONE, 8, -3, 5)
+    p.rubble(q, 9, -1, 1, 9, -1, 5)
+    // The levers and the hidden chest.
+    p.box(q, 8, -3, 8, 10, -1, 10, parts.AIR)
+    for x in 8i32..11 {
+        p.set(q, parts.CHISELED_STONE_BRICKS, x, -2, 11)
+        p.set(q, parts.LEVER_NORTH, x, -2, 12)
+    }
+    p.rubble(q, 8, -3, 8, 8, -3, 10)
+    p.rubble(q, 10, -3, 8, 10, -3, 10)
+    p.set(q, parts.MOSSY_COBBLESTONE, 10, -2, 9)
+    p.set(q, parts.REDSTONE_WIRE, 8, -2, 9)
+    p.set(q, parts.REDSTONE_WIRE, 8, -2, 10)
+    p.set(q, parts.REDSTONE_WIRE, 10, -1, 9)
+    p.set(q, parts.STICKY_PISTON_UP, 9, -2, 8)
+    p.set(q, parts.STICKY_PISTON_WEST, 10, -2, 8)
+    p.set(q, parts.STICKY_PISTON_WEST, 10, -1, 8)
+    p.set(q, parts.REPEATER_NORTH, 10, -2, 10)
+    p.chest(q, parts.CHEST_NORTH, 9, -3, 10, parts.LOOT_JUNGLE_TEMPLE)
+}
+
+priv fn Plot.hut(mut p: Plot, q: Piece) {
+    let wood = parts.SPRUCE_PLANKS
+    p.box(q, 1, 1, 1, 5, 1, 7, wood)
+    p.box(q, 1, 4, 2, 5, 4, 7, wood)
+    p.box(q, 2, 1, 0, 4, 1, 0, wood)
+    p.box(q, 2, 2, 2, 3, 3, 2, wood)
+    p.box(q, 1, 2, 3, 1, 3, 6, wood)
+    p.box(q, 5, 2, 3, 5, 3, 6, wood)
+    p.box(q, 2, 2, 7, 4, 3, 7, wood)
+    p.box(q, 2, 2, 3, 4, 3, 6, parts.AIR)
+    for i in 0i32..4 {
+        let x = 1 + i % 2 * 4
+        let z = 2 + i / 2 * 5
+        p.box(q, x, 0, z, x, 3, z, parts.OAK_LOG)
+        p.stand(q, parts.OAK_LOG, x, -1, z)
+    }
+    p.set(q, parts.OAK_FENCE, 2, 3, 2)
+    p.set(q, parts.OAK_FENCE, 3, 3, 7)
+    p.set(q, parts.AIR, 1, 3, 4)
+    p.set(q, parts.AIR, 5, 3, 4)
+    p.set(q, parts.AIR, 5, 3, 5)
+    p.set(q, parts.POTTED_RED_MUSHROOM, 1, 3, 5)
+    p.set(q, parts.CRAFTING_TABLE, 3, 2, 6)
+    p.set(q, parts.CAULDRON, 4, 2, 6)
+    p.set(q, parts.OAK_FENCE, 1, 2, 1)
+    p.set(q, parts.OAK_FENCE, 5, 2, 1)
+    p.box(q, 0, 4, 1, 6, 4, 1, parts.SPRUCE_STAIRS_NORTH)
+    p.box(q, 0, 4, 2, 0, 4, 7, parts.SPRUCE_STAIRS_EAST)
+    p.box(q, 6, 4, 2, 6, 4, 7, parts.SPRUCE_STAIRS_WEST)
+    p.box(q, 0, 4, 8, 6, 4, 8, parts.SPRUCE_STAIRS_SOUTH)
+}

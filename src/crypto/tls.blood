@@ -1,0 +1,83 @@
+/// The client side of TLS, for a server whose certificate has to be trusted.
+namespace redback.crypto
+
+priv const VERIFY_PEER: i32 = 1
+priv const SET_HOSTNAME: i32 = 55
+priv const TLS_1_2: i64 = 0x0303
+priv const CLOSED_CLEANLY: i32 = 6
+
+/// What came in goes in with `feed` and what is to be sent comes out with `output`.
+pub linear struct Tls { priv ctx: Ctx, priv s: Ssl, priv input: Bio, priv wire: Bio }
+
+pub enum Progress { Waiting, Done, Failed, Untrusted }
+
+/// With `own_roots`, the environment says which authorities to trust instead of the system.
+pub fn Tls.new(host: std.ffi.CStr, own_roots: bool) -> Tls needs { OpenSsl } {
+    let ctx = OpenSsl.ctx_new(OpenSsl.tls_client())
+    let _ = OpenSsl.ctx_ctrl(ctx, SET_MIN_VERSION, TLS_1_2, .None)
+    OpenSsl.ctx_verify(ctx, VERIFY_PEER, .None)
+    let _ = OpenSsl.ctx_default_roots(ctx)
+    if !own_roots {
+        // Where systems keep the authorities they trust. OpenSSL may not know the place.
+        let _ = OpenSsl.ctx_roots(ctx, c"/etc/ssl/certs/ca-certificates.crt")
+        let _ = OpenSsl.ctx_roots(ctx, c"/etc/pki/tls/certs/ca-bundle.crt")
+        let _ = OpenSsl.ctx_roots(ctx, c"/etc/ssl/ca-bundle.pem")
+        let _ = OpenSsl.ctx_roots(ctx, c"/etc/ssl/cert.pem")
+    }
+    let s = OpenSsl.ssl_new(ctx)
+    let input = OpenSsl.bio_new(OpenSsl.bio_mem())
+    let wire = OpenSsl.bio_new(OpenSsl.bio_mem())
+    let _ = OpenSsl.bio_ctrl(input, SET_EOF_RETURN, -1, .None)
+    let _ = OpenSsl.bio_ctrl(wire, SET_EOF_RETURN, -1, .None)
+    OpenSsl.ssl_bio(s, input, wire)
+    OpenSsl.ssl_connect_state(s)
+    // Without the name to check, any trusted certificate would do.
+    let named = OpenSsl.ssl_host(s, host) == 1 && OpenSsl.ssl_name(s, SET_HOSTNAME, 0, host) == 1
+    assert named
+    Tls { ctx, s, input, wire }
+}
+
+pub fn Tls.free(move t: Tls) needs { OpenSsl } {
+    let Tls { ctx, s, .. } = move t
+    OpenSsl.clear_errors()
+    OpenSsl.ssl_free(s)
+    OpenSsl.ctx_free(ctx)
+}
+
+pub fn Tls.feed(t: Tls, data: [u8]) needs { OpenSsl } { let _ = OpenSsl.bio_write(t.input, data, data.len().to_i32()) }
+
+/// Appends what is to be sent.
+pub fn Tls.output(t: Tls, mut out: Vec<u8>) needs { OpenSsl } {
+    let part: [u8; 4096] = [0; 4096]
+    while true {
+        let n = OpenSsl.bio_read(t.wire, mut part, 4096)
+        if n <= 0 { return }
+        out.push_bytes(part[..n.to_u64()])
+    }
+}
+
+pub fn Tls.handshake(t: Tls) -> Progress needs { OpenSsl } {
+    OpenSsl.clear_errors()
+    let r = OpenSsl.ssl_handshake(t.s)
+    if r == 1 { return .Done }
+    let e = OpenSsl.ssl_error(t.s, r)
+    if e == WANT_READ || e == WANT_WRITE { .Waiting } else if OpenSsl.ssl_verified(t.s) != 0 { .Untrusted } else { .Failed }
+}
+
+pub fn Tls.write(t: Tls, data: [u8]) needs { OpenSsl } { let _ = OpenSsl.ssl_write(t.s, data, data.len().to_i32()) }
+
+/// Appends what the server has sent. It is done when the server has said that there is no more.
+pub fn Tls.read(t: Tls, mut out: Vec<u8>) -> Progress needs { OpenSsl } {
+    let part: [u8; 4096] = [0; 4096]
+    while true {
+        OpenSsl.clear_errors()
+        let n = OpenSsl.ssl_read(t.s, mut part, 4096)
+        if n > 0 {
+            out.push_bytes(part[..n.to_u64()])
+            continue
+        }
+        let e = OpenSsl.ssl_error(t.s, n)
+        return if e == WANT_READ || e == WANT_WRITE { .Waiting } else if e == CLOSED_CLEANLY { .Done } else { .Failed }
+    }
+    .Failed
+}

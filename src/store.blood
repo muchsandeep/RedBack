@@ -1,0 +1,181 @@
+/// The world file: everything that has to outlast the server, as records with a kind and a key.
+///
+/// Records are only ever added at the end, so a crash can at most cut off the last one, and saving
+/// one chunk costs the same in a small and in a huge world. The newest record of a key counts. When
+/// most of the file is out of date, the next start writes a new one.
+///
+/// A record is a magic number, kind, key (two numbers), length and CRC-32 of the data, then the data
+/// itself.
+namespace redback
+
+priv const FOLDER: str = "world"
+pub const WORLD_PATH: str = "world/world.rbk"
+priv const NEW_PATH: str = "world/world.rbk.new"
+/// "RBK2" and "RBKr" as little-endian numbers.
+priv const MAGIC: u32 = 0x324B_4252
+priv const RECORD_MAGIC: u32 = 0x724B_4252
+priv const RECORD_HEAD: u64 = 32
+priv const FILE_HEAD: u64 = 8
+/// Files below this size are not worth tidying up.
+priv const TIDY_SIZE: u64 = 67108864
+
+@derive(Copy, std.Eq, std.Hash) pub struct Key { pub kind: u32, pub a: u64, pub b: u64 }
+
+pub fn Key.chunk(x: i32, z: i32) -> Key { Key { kind: 1, a: place_key(x, z), b: 0 } }
+pub fn Key.player(uuid: [u8]) -> Key { Key { kind: 2, a: std.bytes.load_u64_le(uuid, 0), b: std.bytes.load_u64_le(uuid, 8) } }
+pub const LEVEL: Key = Key { kind: 3, a: 0, b: 0 }
+pub fn Key.container(x: i32, y: i32, z: i32) -> Key { Key { kind: 4, a: place_key(x, z), b: y.to_u32().to_u64() } }
+pub const PORTALS: Key = Key { kind: 5, a: 0, b: 0 }
+pub fn Key.creatures(x: i32, z: i32) -> Key { Key { kind: 6, a: place_key(x, z), b: 0 } }
+
+/// Where the data of a record is.
+@derive(Copy) priv struct Slice { offset: u64, len: u64 }
+
+pub linear struct Store {
+    file: std.os.Fd,
+    end: u64,
+    /// Bytes in records that count.
+    live: u64,
+    index: Map<Key, Slice>,
+}
+
+/// Why the world cannot be used, for the log.
+pub struct Unusable { pub reason: str }
+
+/// Opens the file, or creates it.
+pub fn Store.open(mut log: Log) -> Store needs { std.sys.Fs } fails { Unusable } {
+    std.sys.Fs.make_dir_all(FOLDER) catch { _ => { fail Unusable { reason: "Cannot make the folder $FOLDER." } } }
+    let file = std.sys.Fs.open(WORLD_PATH, .ReadWriteCreate) catch { _ => { fail Unusable { reason: "Cannot open $WORLD_PATH." } } }
+    let s = Store { file: move file, end: FILE_HEAD, live: 0, index: Map.new() }
+    s.prepare(mut log) catch { e => {
+        s.close()
+        fail e
+    } }
+    s
+}
+
+priv fn Store.prepare(mut s: Store, mut log: Log) needs { std.sys.Fs } fails { Unusable } {
+    std.sys.Fs.lock(s.file, .ExclusiveNonBlocking) catch { _ => { fail Unusable { reason: "Another server is using this world." } } }
+    s.scan(mut log)?
+    if s.end > TIDY_SIZE && s.live * 2 < s.end {
+        log.info("Tidying up the world file.")
+        if !s.compact() { log.warn("Could not tidy up the world file. It stays as it is.") }
+    }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { file, .. } = move s
+    std.sys.Fs.close_quiet(move file)
+}
+
+priv fn file_head() -> Vec<u8> {
+    let head: Vec<u8> = []
+    head.push_u32_le(MAGIC)
+    // Block states are numbered per game version.
+    head.push_u32_le(PROTOCOL_VERSION)
+    head
+}
+
+/// Finds all records.
+priv fn Store.scan(mut s: Store, mut log: Log) needs { std.sys.Fs } fails { Unusable } {
+    let total = std.sys.Fs.size(s.file) catch { _ => { fail Unusable { reason: "Cannot read $WORLD_PATH." } } }
+    if total == 0 {
+        let _ = std.sys.Fs.write_at(s.file, 0, file_head()) catch { _ => { fail Unusable { reason: "Cannot write to $WORLD_PATH." } } }
+        return
+    }
+    let head = s.fetch(Slice { offset: 0, len: FILE_HEAD }) ?? fail_unusable("$WORLD_PATH is not a RedBack world.")?
+    if std.bytes.load_u32_le(head, 0) != MAGIC { fail Unusable { reason: "$WORLD_PATH is not a RedBack world." } }
+    if std.bytes.load_u32_le(head, 4) != PROTOCOL_VERSION { fail Unusable { reason: "$WORLD_PATH was saved for another Minecraft version." } }
+    while s.end + RECORD_HEAD <= total {
+        let .Some(h) = s.fetch(Slice { offset: s.end, len: RECORD_HEAD }) else { break }
+        let data = Slice { offset: s.end + RECORD_HEAD, len: std.bytes.load_u32_le(h, 24).to_u64() }
+        let end = data.offset + data.len
+        if std.bytes.load_u32_le(h, 0) != RECORD_MAGIC || end > total { break }
+        // Only the last record can be half written, and it is the only one worth the time.
+        if end == total && !(s.fetch(data) is .Some(d) && std.hash.crc32(d) == std.bytes.load_u32_le(h, 28)) { break }
+        s.note(Key { kind: std.bytes.load_u32_le(h, 4), a: std.bytes.load_u64_le(h, 8), b: std.bytes.load_u64_le(h, 16) }, data)
+        s.end = end
+    }
+    if s.end != total {
+        log.warn("The end of $WORLD_PATH was damaged, probably by a crash, and has been removed.")
+        std.sys.Fs.truncate(s.file, s.end) ?? ()
+    }
+}
+priv fn fail_unusable(reason: str) -> Vec<u8> fails { Unusable } { fail Unusable { reason: reason.clone() } }
+
+/// Reads a part of the file, unless there is not enough of it.
+priv fn Store.fetch(s: Store, at: Slice) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(at.len)
+    while out.len() < at.len {
+        let n = std.sys.Fs.read_at(s.file, at.offset + out.len(), at.len - out.len(), mut out) ?? 0
+        if n == 0 { return .None }
+    }
+    .Some(out.into_vec())
+}
+
+priv fn Store.note(mut s: Store, key: Key, at: Slice) {
+    if s.index.replace(key, at) is .Some(old) { s.live -= RECORD_HEAD + old.len }
+    s.live += RECORD_HEAD + at.len
+}
+
+pub fn Store.has(s: Store, key: Key) -> bool { s.index.contains(key) }
+
+/// Reads a record, if there is one.
+pub fn Store.read(s: Store, key: Key) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if s.index.lookup(key) is .Some(at) { s.fetch(at) } else { .None }
+}
+
+/// Adds a record. When the disk is full, the old one stays valid.
+pub fn Store.write(mut s: Store, key: Key, data: [u8]) -> bool needs { std.sys.Fs } {
+    let r = Vec.with_capacity<u8>(RECORD_HEAD + data.len())
+    r.push_u32_le(RECORD_MAGIC)
+    r.push_u32_le(key.kind)
+    r.push_u64_le(key.a)
+    r.push_u64_le(key.b)
+    r.push_u32_le(data.len().to_u32())
+    r.push_u32_le(std.hash.crc32(data))
+    r.push_bytes(data)
+    let _ = std.sys.Fs.write_at(s.file, s.end, r) catch { _ => {
+        std.sys.Fs.truncate(s.file, s.end) ?? ()
+        return false
+    } }
+    s.note(key, Slice { offset: s.end + RECORD_HEAD, len: data.len() })
+    s.end += r.len()
+    true
+}
+
+pub fn Store.sync(s: Store) -> bool needs { std.sys.Fs } { (try std.sys.Fs.sync(s.file, .Stable)).is_ok() }
+
+/// Copies the records that count to a new file, which then takes the place of this one.
+priv fn Store.compact(mut s: Store) -> bool needs { std.sys.Fs } {
+    let fresh = std.sys.Fs.open(NEW_PATH, .ReadWriteCreateTrunc) catch { _ => { return false } }
+    let index: Map<Key, Slice> = Map.with_capacity(s.index.len())
+    let end = FILE_HEAD
+    let done = try {
+        std.sys.Fs.lock(fresh, .ExclusiveNonBlocking)?
+        let _ = std.sys.Fs.write_at(fresh, 0, file_head())?
+        let whole = true
+        for (key, at) in s.index.entries() {
+            let .Some(record) = s.fetch(Slice { offset: at.offset - RECORD_HEAD, len: RECORD_HEAD + at.len }) else {
+                whole = false
+                break
+            }
+            let _ = std.sys.Fs.write_at(fresh, end, record)?
+            index.insert(key, Slice { offset: end + RECORD_HEAD, len: at.len })
+            end += record.len()
+        }
+        std.sys.Fs.sync(fresh, .Stable)?
+        if whole { std.sys.Fs.rename(NEW_PATH, WORLD_PATH)? }
+        whole
+    } catch { _ => false }
+    if !done {
+        std.sys.Fs.close_quiet(move fresh)
+        return false
+    }
+    let old = std.mem.replace(mut s.file, move fresh)
+    std.sys.Fs.close_quiet(move old)
+    s.index = move index
+    s.live = end - FILE_HEAD
+    s.end = end
+    true
+}

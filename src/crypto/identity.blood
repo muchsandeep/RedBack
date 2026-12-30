@@ -1,0 +1,81 @@
+/// The long-lived key that clients remember this server by.
+namespace redback.crypto
+
+pub linear struct Identity {
+    priv key: Key,
+    /// The public key as tokens carry it: base64 of its DER form.
+    priv encoded: str,
+    /// The coordinates of the public key.
+    priv x: str,
+    priv y: str,
+}
+
+pub enum KeyFileError { Unreadable, Invalid, Unwritable }
+
+/// Reads the key from the PEM file at `path`, or makes one and writes it there.
+pub fn Identity.open(path: str) -> Identity needs { OpenSsl, std.sys.Fs } fails { KeyFileError } {
+    if std.sys.Fs.exists(path) ?? false {
+        let pem = std.sys.Fs.read(path) catch { _ => { fail .Unreadable } }
+        let found = with_bytes(pem) { bio => OpenSsl.pem_read(bio, .None, .None, .None) }
+        OpenSsl.clear_errors()
+        let .Some(raw) = found else { fail .Invalid }
+        return Identity.of(Key { raw })
+    }
+    let .Some(key) = generate(c"P-384") else { fail .Invalid }
+    errdefer key.free()
+    let raw = key.raw
+    let pem = bytes_from { bio => { let _ = OpenSsl.pem_write(bio, raw, .None, .None, 0, .None, .None) } }
+    write_private(path, pem) catch { _ => { fail .Unwritable } }
+    Identity.of(move key)
+}
+
+/// Writes a file that only its owner can read.
+priv fn write_private(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    file.write_all(data) catch { e => { file.abort(); fail e } }
+    file.commit_durable(.Stable)?
+}
+
+/// What `f` writes to a memory buffer of OpenSSL.
+priv fn bytes_from(f: Bio -> () from { f }) -> Vec<u8> needs { OpenSsl } {
+    let out: [u8; 2048] = [0; 2048]
+    let bio = OpenSsl.bio_new(OpenSsl.bio_mem())
+    f(bio)
+    let n = OpenSsl.bio_read(bio, mut out, 2048)
+    let _ = OpenSsl.bio_free(bio)
+    if n > 0 { out[..n.to_u64()].to_vec() } else { [] }
+}
+
+priv fn Identity.of(move key: Key) -> Identity needs { OpenSsl } {
+    let raw = key.raw
+    let der = bytes_from { bio => { let _ = OpenSsl.key_write(bio, raw) } }
+    // The coordinates, 48 bytes each, are the end of the DER form.
+    let n = der.len()
+    Identity { key: move key, encoded: std.enc.base64_str(der, .Standard), x: url64(der[n - 96..n - 48]), y: url64(der[n - 48..]) }
+}
+
+pub fn url64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// A token that states the server's public key, signed by that key.
+priv fn Identity.token(id: Identity, now: i64) -> str needs { OpenSsl } {
+    let head = "{\"alg\":\"ES384\",\"x5u\":\"${id.encoded}\"}"
+    let claims = "{\"exp\":${now + 60},\"iat\":$now,\"cpk\":{\"kty\":\"EC\",\"crv\":\"P-384\",\"x\":\"${id.x}\",\"y\":\"${id.y}\"}}"
+    let signed = "${url64(head)}.${url64(claims)}"
+    "$signed.${url64(id.key.sign_es384(signed))}"
+}
+
+/// The `a=identity` value that ties the DTLS certificate with `fingerprint` to this server: base64
+/// of a JSON document with the token and a signature over the fingerprint.
+pub fn Identity.assertion(id: Identity, fingerprint: str, now: i64) -> str needs { OpenSsl } {
+    let payload = "{\"fingerprint\":[{\"algorithm\":\"sha-256\",\"digest\":\"$fingerprint\"}]}"
+    let head = url64("{\"alg\":\"ES384\"}")
+    // A detached signature covers "header.payload" but leaves the payload out.
+    let proof = url64(id.key.sign_es384("$head.${url64(payload)}"))
+    let inner = "{\\\"fingerprints\\\":\\\"$head..$proof\\\",\\\"token\\\":\\\"${id.token(now)}\\\"}"
+    std.enc.base64_str("{\"assertion\":\"$inner\",\"idp\":{\"domain\":\"self\",\"protocol\":\"default\"}}", .Standard)
+}
+
+pub fn Identity.free(move id: Identity) needs { OpenSsl } {
+    let Identity { key, .. } = move id
+    key.free()
+}

@@ -1,0 +1,37 @@
+/// Signed tokens, `header.claims.signature`, in which each part is base64.
+namespace redback.auth
+
+pub struct Token { pub signed: str, pub header: Vec<u8>, pub claims: Vec<u8>, pub signature: Vec<u8> }
+
+@derive(Copy, Show) pub struct NotAToken {}
+
+/// Decodes base64 of either alphabet, with or without padding.
+pub fn unbase64(text: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let url = false
+    for c in text { if c == '-' || c == '_' { url = true } }
+    std.enc.base64_decode_vec_with(text, if url { .UrlNoPad } else { .StandardNoPad }, .Lenient)?
+}
+
+pub fn Token.parse(text: str) -> Token fails { NotAToken } {
+    let parts = text.split(".")
+    if parts.len() != 3 { fail NotAToken {} }
+    let decoded = Token {
+        signed: "${parts[0]}.${parts[1]}",
+        header: unbase64(parts[0]) catch { _ => { fail NotAToken {} } },
+        claims: unbase64(parts[1]) catch { _ => { fail NotAToken {} } },
+        signature: unbase64(parts[2]) catch { _ => { fail NotAToken {} } },
+    }
+    // Such a header lists rules that must be understood, and none are.
+    let rules = std.json.Cursor.new(decoded.header).get_field("crit") catch { _ => { fail NotAToken {} } }
+    if rules.is_some() { fail NotAToken {} }
+    decoded
+}
+
+/// A text among the claims or in the header, or an empty one.
+pub fn text_of(json: [u8], key: str) -> str { std.json.Cursor.new(json).str_or(key, "") ?? "" }
+pub fn number_of(json: [u8], key: str) -> i64 { std.json.Cursor.new(json).i64_or(key, 0) ?? 0 }
+
+/// Whether the owner of the P-384 `key` signed the token.
+pub fn Token.signed_by(t: Token, key: redback.crypto.Key) -> bool needs { redback.crypto.OpenSsl } {
+    text_of(t.header, "alg") == "ES384" && key.verify_es384(t.signature, t.signed)
+}

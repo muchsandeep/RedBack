@@ -1,0 +1,52 @@
+/// The game rules: switches that operators change while the server runs.
+namespace redback
+
+pub const RULE_DAYLIGHT: u32 = 0x1
+pub const RULE_WEATHER: u32 = 0x2
+pub const RULE_SPAWNING: u32 = 0x4
+pub const RULE_FIRE: u32 = 0x8
+pub const RULE_GRIEFING: u32 = 0x10
+pub const RULE_MOB_LOOT: u32 = 0x20
+pub const RULE_TILE_DROPS: u32 = 0x40
+pub const RULE_KEEP_INVENTORY: u32 = 0x80
+pub const RULE_REGENERATION: u32 = 0x100
+pub const RULE_FALL_DAMAGE: u32 = 0x200
+pub const RULE_FIRE_DAMAGE: u32 = 0x400
+pub const RULE_DROWNING: u32 = 0x800
+pub const RULE_PVP: u32 = 0x1000
+pub const RULE_TNT: u32 = 0x2000
+pub const RULE_COORDINATES: u32 = 0x4000
+pub const RULE_DEATH_MESSAGES: u32 = 0x8000
+pub const RULE_RESPAWN: u32 = 0x1_0000
+
+/// The names of the rules, in the order of their bits.
+pub const RULE_NAMES: [str; 17] = [
+    "doDaylightCycle", "doWeatherCycle", "doMobSpawning", "doFireTick", "mobGriefing", "doMobLoot", "doTileDrops", "keepInventory", "naturalRegeneration",
+    "fallDamage", "fireDamage", "drowningDamage", "pvp", "tntExplodes", "showCoordinates", "showDeathMessages", "doImmediateRespawn",
+]
+/// The most random moments per section and tick.
+pub const FASTEST: i64 = 4096
+
+@derive(Copy) pub struct Rules {
+    /// Everything but keeping the inventory and coming back at once.
+    pub values: u32 = 0xFF7F,
+    /// Those that somebody has set. The others follow redback.conf.
+    pub chosen: u32 = 0,
+    /// Random moments per section and tick.
+    pub speed: i32 = 1,
+}
+
+pub fn Rules.on(r: Rules, rule: u32) -> bool { r.values & rule != 0 }
+priv fn Rules.put(mut r: Rules, rule: u32, on: bool) { r.values = if on { r.values | rule } else { r.values & ~rule } }
+pub fn Rules.set(mut r: Rules, rule: u32, on: bool) {
+    r.put(rule, on)
+    r.chosen = r.chosen | rule
+}
+/// Applies a setting from redback.conf, unless an operator has chosen something else.
+pub fn Rules.follow(mut r: Rules, rule: u32, on: bool) { if r.chosen & rule == 0 { r.put(rule, on) } }
+
+/// The rule with a name. Case does not matter.
+pub fn rule_named(name: str) -> Option<u32> {
+    for i in 0..RULE_NAMES.len() { if std.text.eq_ignore_ascii_case(RULE_NAMES[i], name) { return .Some(1u32 << i.to_u32()) } }
+    .None
+}

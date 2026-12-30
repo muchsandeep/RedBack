@@ -1,0 +1,17 @@
+/// The words of the buildings: names of creatures, plants in pots and more that notes refer to.
+namespace redback
+
+pub struct Words { all: Vec<Vec<u8>> }
+
+/// The table of data/buildings.bin that has the words.
+priv const WORDS: u64 = 7
+
+pub fn Words.parse(d: [u8]) -> Words {
+    let all: Vec<Vec<u8>> = []
+    for i in 0..kit_count(d, WORDS) {
+        let p = kit_entry(d, WORDS, i)
+        all.push(d[p + 4..p + 4 + std.bytes.load_u32_le(d, p).to_u64()].to_vec())
+    }
+    Words { all: move all }
+}
+pub fn Words.word(w: Words, i: u32) -> [u8] from { w } { w.all[i.to_u64()] }

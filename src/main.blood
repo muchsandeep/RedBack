@@ -1,0 +1,289 @@
+/// Starts the server, and runs it until something asks it to stop.
+///
+/// One thread waits for the network, answers what arrives and runs the game twenty times a second.
+/// Tasks beside it make, load and save the world and fetch the keys that verify logins; see
+/// `workers`.
+namespace redback
+
+// What the poller reports. Numbers from `redback.net.FIRST_CONNECTION` on are HTTP connections.
+priv const GAME_SOCKET: u64 = 0
+priv const HTTP_SOCKET: u64 = 1
+priv const STOP_SIGNAL: u64 = 2
+priv const CONSOLE: u64 = 3
+priv const TASKS: u64 = 4
+
+/// Connections beyond the player limit, for players who are joining or being told it is full.
+priv const SPARE_PEERS: u64 = 32
+/// How long a tick may be late before the game goes on from there instead of catching up.
+priv const TICK_NANOS: u64 = 50000000
+priv const MOST_LATE: u64 = 500000000
+
+/// Why the server cannot start.
+priv struct Trouble { message: str }
+
+pub fn main() -> u8
+needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    provide { redback.crypto.OpenSsl, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let log = Log.new()
+        log.info("RedBack - Minecraft Bedrock Server Software In Blood")
+        let ran = try run(mut log)
+        if ran is .Err(t) { log.error(t.message) }
+        log.flush()
+        if ran.is_ok() { 0 } else { 1 }
+    }
+}
+
+priv struct Data { welcome: Welcome, items: Items, blocks: Blocks, life: Life, ground: (Blocks, Life), land: Vec<u8>, buildings: Vec<u8>, gadgets: Gadgets }
+
+/// Loads the generated data.
+priv fn Data.load() -> Data needs { std.sys.Fs } fails { MissingData, WrongData } {
+    let blocks = data_file("blocks")?
+    let life = data_file("life")?
+    let items = Items.load(data_file("items")?, data_file("creative_content")?, data_file("placement")?, data_file("recipes")?, data_file("item_registry")?)?
+    if !items.learn_trims(data_file("trim_data")?) { fail WrongData {} }
+    let (own_blocks, own_life) = (Blocks.parse(blocks)?, Life.parse(life)?)
+    let gadgets = Gadgets.load(data_file("gadgets")?, data_file("brewing")?, mut own_blocks, mut own_life, mut items)?
+    // The terrain has to agree with the game about every block.
+    let ground = (own_blocks.clone(), own_life.clone())
+    Data {
+        welcome: Welcome.load()?, items: move items, blocks: move own_blocks, life: move own_life, gadgets: move gadgets, ground: move ground, land: data_file("terrain")?,
+        buildings: data_file("buildings")?,
+    }
+}
+
+/// Everything from the first line in the log to the last.
+priv fn run(mut log: Log)
+needs {
+    redback.crypto.OpenSsl, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} fails { Trouble } {
+    let begin = std.sys.Clock.now()
+    let config = Config.load(mut log) catch { b => { fail Trouble { message: "redback.conf: ${b.key} ${b.problem}." } } }
+    let data = Data.load() catch {
+        MissingData { path } => { fail Trouble { message: "Cannot read $path. Start RedBack in the folder that contains data/." } },
+        WrongData { .. } => { fail Trouble { message: "The files in data/ do not belong to this version." } },
+    }
+    let game_socket = open_udp(config.port) catch { _ => { fail Trouble { message: PORT_IN_USE.clone() } } }
+    errdefer std.sys.Net.close_quiet(move game_socket)
+    let http_socket = open_tcp(config.port) catch { _ => { fail Trouble { message: PORT_IN_USE.clone() } } }
+    errdefer std.sys.Net.close_quiet(move http_socket)
+    let identity = redback.crypto.Identity.open("server.key") catch { _ => { fail Trouble { message: "Cannot use server.key." } } }
+    errdefer identity.free()
+    // Signals have to be watched before there are more threads, or those would die of them.
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { _ => { fail Trouble { message: "Cannot watch for signals." } } }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let store = Store.open(mut log) catch { u => { fail Trouble { message: u.reason } } }
+    errdefer store.close()
+
+    let old: Option<Level> = if store.read(LEVEL) is .Some(saved) { Level.parse(saved) } else { .None }
+    let fresh = old.is_none()
+    let level = old ?? Level.new(config.seed ?? parse_seed("${std.sys.Clock.wall().ns}"), config.flat)
+    let Data { welcome, items, blocks, life, ground, land, buildings, gadgets } = move data
+    let (ground_blocks, ground_life) = move ground
+    let terrain = Terrain.new(level.seed, level.flat, move ground_blocks, move ground_life, move land, buildings)
+    defer terrain.free()
+
+    let poll = std.sys.Poll.open() catch { _ => { fail Trouble { message: "Cannot wait for the network." } } }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = poll.waker(std.sys.Token { raw: TASKS }) catch { _ => { fail Trouble { message: "Cannot wait for the network." } } }
+    defer waker.release()
+    watch(mut poll, game_socket.borrow(), GAME_SOCKET)?
+    watch(mut poll, http_socket.borrow(), HTTP_SOCKET)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut poll, fd, STOP_SIGNAL)? }
+    // Not every kind of input can be waited for. A file, for one, cannot.
+    let _ = try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: CONSOLE }, std.sys.Interest.of(.Readable))
+
+    let port = config.port
+    let online = config.online
+    let public: Vec<std.sys.Ipv4Addr> = if config.public_address is .Some(a) { [a] } else { std.sys.Net.local_addrs() ?? [] }
+    let peers = redback.net.Peers.new(move game_socket, port, config.max_players + SPARE_PEERS, move public, online, move identity)
+    let http = redback.net.Signal.new(move http_socket)
+    let keys = redback.auth.Keys.new(online)
+    if online && std.sys.Env.var("REDBACK_TEST_KEYS") is .Some(path) && !keys.fix(std.sys.Fs.read(path) ?? []) { log.warn("There are no keys in $path.") }
+    let lists = Lists.load()
+
+    let files: std.sync.Channel<Store> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move files) { move s => s.close() }
+    match files.send(move store) {
+        .Ok(_) => {},
+        .Err(.Full { item } | .Closed { item }) => item.close(),
+    }
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move orders)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move answers)
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move news)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let asks: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move asks)
+    let documents: std.sync.Channel<Option<Vec<u8>>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move documents)
+    let route = redback.net.Route.from_env()
+    let seed = std.sys.Clock.now() ^ level.seed
+    let game = Game.new(move peers, World.new(Ends.of(orders, answers, news, jobs), move blocks, move life, move level), move items, move config, std.mem.replace(mut log, Log.new()), move lists, move keys, seed, move welcome, buildings, terrain.nursery(), move gadgets)
+    scope {
+        let helpers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        helpers.push_linear(fork { keep(files, orders, answers, news, jobs, terrain, waker) })
+        // The game and the file each keep a processor busy at times.
+        for _ in 0..std.num.max(std.tasks.Tasks.width(), 3) - 2 { helpers.push_linear(fork { make_chunks(jobs, news, terrain, waker) }) }
+        let messenger = fork { fetch_when_asked(asks, documents, route, waker) }
+        if fresh { game.world.choose_spawn(terrain.start()) }
+        game.log.info("Minecraft $GAME_VERSION on port $port (TCP and UDP), ready in ${(std.sys.Clock.now() - begin) / 1000000} ms.")
+        if !online { game.log.warn("online-mode is off: anybody can join under any name, including that of an operator.") }
+        game.load_portals()
+        game.load_tags()
+        serve(mut game, mut http, mut poll, signals, asks, documents)
+        shut_down(mut game)
+        std.tasks.Task.cancel(move messenger)
+        http.free()
+        // Without the game the other tasks finish their work and end.
+        log = game.free()
+        Vec.drain_with(move helpers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv const PORT_IN_USE: str = "The port is already in use. Choose another one in redback.conf or stop the other server."
+
+priv fn anywhere(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.UNSPECIFIED), port) }
+priv fn open_udp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.bind(socket, anywhere(port))?
+    std.sys.Net.set_nonblocking(socket, true)?
+    move socket
+}
+priv fn open_tcp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(anywhere(port), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    move socket
+}
+priv fn watch(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { Trouble } {
+    std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable)) catch { _ => { fail Trouble { message: "Cannot wait for the network." } } }
+}
+
+/// Fetches the keys that verify logins whenever the game asks for them.
+priv fn fetch_when_asked(asks: std.sync.Channel<bool>, documents: std.sync.Channel<Option<Vec<u8>>>, route: redback.net.Route, waker: std.sys.Waker) needs { redback.crypto.OpenSsl, std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    while (try asks.recv()).is_ok() {
+        let _ = documents.send((try redback.net.fetch_keys(route)).ok())
+        waker.wake()
+    }
+}
+
+/// Serves until something asks the server to stop.
+priv fn serve(mut g: Game, mut http: redback.net.Signal, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, asks: std.sync.Channel<bool>, documents: std.sync.Channel<Option<Vec<u8>>>)
+needs { redback.crypto.OpenSsl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let next = start + TICK_NANOS
+    let second = start
+    // Zero means "no time" in several places, so the clock starts at one second.
+    g.now = 1000
+    while !g.stopping {
+        if g.keys.wanted(g.now) { let _ = asks.send(true) }
+        g.log.flush()
+        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(next.saturating_sub(std.sys.Clock.now())))
+        g.now = (std.sys.Clock.now() - start) / 1000000 + 1000
+        g.time = std.sys.Clock.wall().ns / 1000000000
+        g.net.tick(g.now)
+        for e in events {
+            match e.token.raw {
+                // Leave a flood in the socket for the next round, so the game goes on.
+                GAME_SOCKET => for _ in 0..32 { if !g.net.receive() { break } },
+                HTTP_SOCKET => http.accept(mut poll, g.now),
+                STOP_SIGNAL => if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { g.stopping = true },
+                CONSOLE => if !g.read_console(mut input) { std.sys.Poll.deregister(mut poll, 0) ?? () },
+                TASKS => {
+                    g.world.collect(mut g.log)
+                    g.take_keys(documents)
+                },
+                _ => http.progress(e.token, mut poll, mut g.net, g.time),
+            }
+        }
+        for i in std.mem.take(mut g.net.touched) {
+            g.receive(i)
+            g.net.pump(i)
+        }
+
+        let before = std.sys.Clock.now()
+        if before >= next {
+            g.tick()
+            g.follow_weather()
+            g.grow_nearby()
+            g.settle_blocks()
+            g.settle_mobs()
+            g.move_mobs()
+            g.move_rides()
+            if g.ticks % 10 == 0 { g.end_trades() }
+            g.move_shots()
+            g.burn_fuses()
+            g.survival()
+            g.finish_tick()
+            g.lists.save(mut g.log)
+            let after = std.sys.Clock.now()
+            g.tick_nanos = (g.tick_nanos * 15 + (after - before)) / 16
+            next += TICK_NANOS
+            if after > next + MOST_LATE { next = after + TICK_NANOS }
+            if g.ticks % 20 == 0 {
+                g.tps = 20000000000.0 / (after - second).to_f64()
+                second = after
+                http.tend(g.now)
+            }
+        }
+        if g.status_changed {
+            g.status_changed = false
+            http.status = g.status()
+        }
+    }
+}
+
+priv fn Game.take_keys(mut g: Game, documents: std.sync.Channel<Option<Vec<u8>>>) needs { redback.crypto.OpenSsl } {
+    let .Ok(document) = documents.with_receiver { r => r.try_recv() } else { return }
+    match g.keys.arrived(document, g.now) {
+        .Some(true) => g.log.info("Players can log in."),
+        .Some(false) => g.log.warn(if g.keys.any() { "Could not renew the keys that verify logins. Trying again soon." } else { "Could not get the keys that verify logins, so nobody can join yet. Trying again soon." }),
+        .None => {},
+    }
+}
+
+@derive(std.Json) priv struct Status { name: str, protocol: u32, version: str, level: str, players: u64, maxPlayers: u64, gameType: i32 }
+
+/// The entry in the server list.
+priv fn Game.status(g: Game) -> str {
+    // The list only knows survival, creative and adventure.
+    let kind = if g.config.mode == .Spectator { 1 } else { g.config.mode.number() }
+    std.json.encode(Status {
+        name: g.config.motd.clone(), protocol: PROTOCOL_VERSION, version: GAME_VERSION.clone(), level: "RedBack", players: g.online, maxPlayers: g.config.max_players, gameType: kind,
+    })
+}
+
+/// Runs the commands typed into the console. Returns false when the console is closed.
+priv fn Game.read_console(mut g: Game, mut input: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { return false }
+    let text = std.text.from_utf8_lossy(input)
+    let end = text.rfind("\n") ?? 0
+    if end == 0 { return true }
+    for line in text[..end].lines() {
+        if line.trim().len() == 0 { continue }
+        let reply = g.run_command(.None, line.trim())
+        g.log.info(reply.text)
+    }
+    let rest = text[end + 1..].clone()
+    input.clear()
+    input.push_str(rest)
+    true
+}
+
+/// Says goodbye to everyone and saves the world.
+priv fn shut_down(mut g: Game) needs { redback.crypto.OpenSsl, std.sys.Fs, std.sys.Net } {
+    g.log.info("Stopping.")
+    g.save_mobs()
+    let saved = g.save_all()
+    for i in 0..g.players.len() { if g.players[i].stage != .Nobody { g.kick(i, KICKED, "The server has stopped.") } }
+    for i in 0..g.players.len() { g.net.pump(i) }
+    // Players are saved again when they leave, and what they held may have fallen.
+    if !g.save_all() || !saved { g.log.error("Not everything could be saved. Is the disk full?") }
+    g.lists.save(mut g.log)
+}

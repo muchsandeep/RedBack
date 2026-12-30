@@ -1,0 +1,430 @@
+/// Health, hunger, fights, death and furnaces.
+namespace redback
+
+/// How far players can hit. The game itself allows less, but both may be moving.
+priv const ATTACK_REACH: f32 = 6.0
+/// Ticks without another hit after one.
+pub const SAFE_TICKS: u64 = 10
+/// Ticks an item takes to eat, a little less than the client needs.
+priv const EATING_TICKS: u64 = 28
+/// Ticks that players go on burning after they touched fire, and lava.
+priv const AFTER_FIRE: i32 = 160
+priv const AFTER_LAVA: i32 = 300
+/// Ticks a client gets to load another realm before what is there can hurt the player.
+priv const ARRIVAL: u64 = 200
+/// The speed of one step downwards that still counts as climbing or sinking.
+priv const SLOW_FALL: f32 = 0.25
+/// The square of the distance from which players can look into a container.
+priv const WINDOW_REACH: f32 = 144.0
+/// Less than what shows as half a heart is nothing.
+priv const NO_HEALTH: f32 = 0.0078125
+
+pub fn Game.survival(mut g: Game) {
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing { continue }
+        if !g.players[i].dead { g.surroundings(i) }
+        if !g.players[i].dead { g.feel(i) }
+        if g.players[i].mortal() && !g.players[i].dead { g.digest(i) }
+        if g.players[i].stats_changed {
+            g.players[i].stats_changed = false
+            g.players[i].out.attributes(g.players[i].vitals(), false)
+        }
+        let p = g.players[i]
+        if p.window != 0 && p.trader == 0 && square(p.window_x.to_f32() + 0.5 - p.x, p.window_y.to_f32() + 0.5 - p.y, p.window_z.to_f32() + 0.5 - p.z) >= WINDOW_REACH { g.close_window(i, true) }
+    }
+    g.move_things()
+    g.furnaces()
+    g.brew_all()
+    if g.ticks % 10 == 0 { g.sleep() }
+}
+
+/// What the place a player is at does to the player.
+priv fn Game.surroundings(mut g: Game, i: u64) {
+    let x = block_of(g.players[i].x)
+    let z = block_of(g.players[i].z)
+    let eyes = g.players[i].y
+    if realm.lost(block_of(eyes)) {
+        if g.players[i].mortal() { let _ = g.hurt(i, 4.0, "fell out of the world", .Plain) } else { g.to_spawn(i) }
+        return
+    }
+    g.follow_portal(i)
+    if !g.players[i].mortal() {
+        g.set_burning(i, 0)
+        return
+    }
+    if g.players[i].teleporting && g.players[i].arrival != 0 && g.ticks - g.players[i].arrival < ARRIVAL { return }
+    let head = g.world.peek(x, block_of(eyes), z)
+    let feet = g.world.peek(x, block_of(eyes - 1.5), z)
+    g.heat(i, head, feet, g.world.peek(x, block_of(eyes - EYES - 0.125), z))
+    if g.players[i].dead { return }
+    if g.world.blocks.of(head).liquid() || g.world.blocks.of(feet).liquid() { g.players[i].fall_from = g.players[i].y }
+    let before = g.players[i].air
+    if g.world.blocks.of(head).water && g.players[i].under(WATER_BREATHING) + g.players[i].under(CONDUIT_POWER) == 0 {
+        let lungs = g.players[i].items.at(ARMOUR).charm(RESPIRATION)
+        if lungs == 0 || g.random.one_in(lungs + 1) { g.players[i].air -= 1 }
+        if g.players[i].air <= -20 {
+            g.players[i].air = 0
+            if g.world.level.rules.on(RULE_DROWNING) { let _ = g.hurt(i, 2.0, "drowned", .Plain) }
+        }
+    } else if before < FULL_AIR { g.players[i].air = if before < 0 { 0 } else { std.num.min(before + 4, FULL_AIR) } }
+    let air = g.players[i].air
+    if air != before && (g.ticks % 10 == 0 || air == FULL_AIR || before == FULL_AIR) { g.players[i].out.player_data(SELF, g.players[i].flags, air) }
+}
+
+/// What fire, lava and hot stone at the head, at the feet and below them do to a player.
+priv fn Game.heat(mut g: Game, i: u64, head: u16, feet: u16, below: u16) {
+    if !g.world.level.rules.on(RULE_FIRE_DAMAGE) {
+        g.set_burning(i, 0)
+        return
+    }
+    let burning = std.num.max(g.players[i].burning - 1, 0)
+    if is_fire(head) || is_fire(feet) {
+        burning = std.num.max(burning, AFTER_FIRE)
+        let _ = g.hurt(i, if head == BLOCK_SOUL_FIRE || feet == BLOCK_SOUL_FIRE { 2.0 } else { 1.0 }, "went up in flames", .Fire)
+    } else if burning % 20 == 19 { let _ = g.hurt(i, 1.0, "burned to death", .Burn) }
+    let (at_head, at_feet) = (g.world.blocks.of(head), g.world.blocks.of(feet))
+    if at_head.lava || at_feet.lava {
+        burning = AFTER_LAVA
+        let _ = g.hurt(i, 4.0, "tried to swim in lava", .Fire)
+    }
+    if at_head.water || at_feet.water || g.players[i].dead || (burning > 0 && g.wet_by_rain(g.players[i].x, g.players[i].y, g.players[i].z)) { burning = 0 }
+    g.set_burning(i, burning)
+    if below == BLOCK_MAGMA && g.players[i].on_ground && g.players[i].flags & SNEAKING == 0 { let _ = g.hurt(i, 1.0, "discovered the floor was lava", .Burn) }
+}
+
+priv fn Game.set_burning(mut g: Game, i: u64, ticks: i32) {
+    g.players[i].burning = ticks
+    if (g.players[i].flags & ON_FIRE != 0) == (ticks > 0) { return }
+    g.players[i].flags = g.players[i].flags ^ ON_FIRE
+    g.players[i].out.player_data(SELF, g.players[i].flags, g.players[i].air)
+    g.show_flags(i)
+}
+/// Sets a player on fire.
+pub fn Game.singe(mut g: Game, i: u64, ticks: i32) { if g.players[i].mortal() && !g.players[i].dead && g.players[i].burning < ticks { g.set_burning(i, ticks) } }
+
+/// Turns food into health, or the lack of it into the opposite.
+priv fn Game.digest(mut g: Game, i: u64) {
+    g.players[i].food_ticks -= 1
+    if g.players[i].food_ticks > 0 { return }
+    let quick = g.players[i].food == FULL_FOOD && g.players[i].saturation > 0.0
+    g.players[i].food_ticks = if quick { 10 } else { 80 }
+    if g.players[i].food == 0 {
+        if g.players[i].health > 1.0 { let _ = g.hurt(i, 1.0, "starved to death", .Plain) }
+        return
+    }
+    let full = g.players[i].full_health()
+    if g.players[i].food < 18 || !g.world.level.rules.on(RULE_REGENERATION) || g.players[i].health >= full { return }
+    g.players[i].health = std.num.min(g.players[i].health + 1.0, full)
+    g.players[i].stats_changed = true
+    g.players[i].tire(6.0)
+}
+
+/// What hurts. Armour helps against the first four, and nothing against the last.
+@derive(Copy, std.Eq) pub enum Harm { Blow, Shot, Blast, Fire, Burn, Fall, Magic, Plain }
+
+/// Takes health from a player. `cause` completes the sentence that begins with the name. Armour helps
+/// against some kinds of harm. Returns whether it hurt.
+pub fn Game.hurt(mut g: Game, i: u64, amount: f32, cause: str, harm: Harm) -> bool {
+    if !g.players[i].mortal() || g.players[i].dead || amount <= 0.0 { return false }
+    if (harm == .Fire || harm == .Burn) && g.players[i].under(FIRE_RESISTANCE) > 0 { return false }
+    g.wake_up(i)
+    let damage = amount
+    if g.ticks < g.players[i].safe_until {
+        if amount <= g.players[i].last_damage { return false }
+        damage = amount - g.players[i].last_damage
+    } else { g.players[i].safe_until = g.ticks + SAFE_TICKS }
+    g.players[i].last_damage = amount
+    if harm == .Blow || harm == .Shot || harm == .Blast || harm == .Fire {
+        damage *= 1.0 - g.players[i].items.defence(g.items).to_f32() * 0.04
+        let wear = std.num.max((amount / 4.0).to_u32(), 1)
+        for s in ARMOUR..ARMOUR + 4 {
+            // Unbreaking helps armour less than tools.
+            let firm = g.players[i].items.at(s).charm(UNBREAKING)
+            if firm == 0 || g.random.below(100) < 60 + 40 / (firm + 1) { let _ = g.players[i].items.wear(s, wear, mut g.players[i].out, g.items) }
+        }
+    }
+    if harm != .Plain { damage *= std.num.max(1.0 - g.players[i].under(RESISTANCE).to_f32() * 0.2, 0.0) * (1.0 - g.players[i].items.protection(harm).to_f32() * 0.04) }
+    let padded = std.num.min(damage, g.players[i].padding)
+    g.players[i].padding -= padded
+    g.players[i].health -= damage - padded
+    g.players[i].stats_changed = true
+    g.players[i].tire(0.1)
+    let fatal = g.players[i].health < NO_HEALTH
+    let event = if fatal { DEATH } else { HURT }
+    g.players[i].out.actor_event(SELF, event)
+    let b = Buf.new()
+    b.actor_event(entity_of(i), event)
+    g.show(i, b)
+    if fatal { g.die(i, cause) }
+    true
+}
+
+priv fn Game.die(mut g: Game, i: u64, cause: str) {
+    g.close_window(i, true)
+    g.get_off(i)
+    g.stop_mining(i)
+    let keep = g.world.level.rules.on(RULE_KEEP_INVENTORY)
+    g.players[i].health = 0.0
+    g.players[i].dead = true
+    g.players[i].using_since = 0
+    g.players[i].burning = 0
+    g.relieve_all(i)
+    g.players[i].stats_changed = false
+    let points = std.num.min(g.players[i].level() * 7, 100)
+    if !keep { g.players[i].experience = 0 }
+    g.players[i].out.attributes(g.players[i].vitals(), false)
+    if !keep {
+        g.reward(points, g.players[i].x, g.players[i].y - 1.0, g.players[i].z)
+        g.players[i].items.empty(true)
+        g.players[i].items.armour_changed = false
+        g.players[i].send_items(g.items)
+        g.spill(i, true)
+    }
+    let line = "${g.players[i].name} $cause"
+    g.players[i].out.death_info(line)
+    if g.world.level.rules.on(RULE_DEATH_MESSAGES) { g.announce(line) }
+    if g.world.level.rules.on(RULE_RESPAWN) { g.respawn(i) }
+}
+
+/// The name of a creature as people write it: `cave_spider` becomes `Cave Spider`.
+pub fn display_name(kind: str) -> str {
+    let out = ""
+    for word in kind.split("_") {
+        // Some names end with a version.
+        if word == "v2" || word.len() == 0 { continue }
+        if out.len() > 0 { out.push(" ") }
+        let first = std.text.ascii_upper_str(word[..1].clone())
+        out.push("$first${word[1..]}")
+    }
+    out
+}
+
+pub fn Game.to_spawn(mut g: Game, i: u64) {
+    let l = g.world.level
+    g.teleport(i, l.spawn_x.to_f32() + 0.5, l.spawn_y.to_f32() + EYES, l.spawn_z.to_f32() + 0.5)
+}
+
+/// Brings a dead player back.
+pub fn Game.respawn(mut g: Game, i: u64) {
+    if !g.players[i].dead { return }
+    g.players[i].dead = false
+    g.players[i].heal()
+    g.players[i].safe_until = g.ticks + 40
+    g.players[i].last_damage = 1000.0
+    g.players[i].flags = 0
+    // Others have to see a new body instead of the dead one.
+    for j in 0..g.players.len() {
+        if j == i || g.players[j].stage != .Playing || !g.players[j].seen[i] { continue }
+        g.players[j].out.remove_actor(entity_of(i))
+        g.players[j].seen[i] = false
+    }
+    if g.homecoming(i) is .Some((x, y, z)) { g.teleport(i, x, y, z) } else { g.to_spawn(i) }
+    g.players[i].awake(g.items)
+    g.update_visibility(i)
+}
+/// Tells a client that its player is back.
+priv fn Player.awake(mut p: Player, items: Items) {
+    p.out.respawn(p.x, p.y, p.z)
+    p.out.player_data(SELF, 0, FULL_AIR)
+    p.out.update_abilities(p.mode, p.flying)
+    p.items.send(mut p.out, items)
+}
+
+/// Follows the falls and the effort of a player who moved from another place.
+pub fn Game.has_moved(mut g: Game, i: u64, dx: f32, dy: f32, dz: f32, collided: bool) {
+    if !g.players[i].mortal() || g.players[i].dead {
+        g.players[i].fall_from = g.players[i].y
+        return
+    }
+    let way = (dx * dx + dz * dz).sqrt()
+    if g.players[i].flags & SWIMMING != 0 { g.players[i].tire(way * 0.01) } else if g.players[i].flags & SPRINTING != 0 { g.players[i].tire(way * 0.1) }
+    let y = g.players[i].y
+    if !collided || dy > 0.0 {
+        // Ladders, cobwebs and slow sinking do not add up to a fall.
+        if dy > -SLOW_FALL || y > g.players[i].fall_from { g.players[i].fall_from = y }
+        return
+    }
+    let height = g.players[i].fall_from - y
+    g.players[i].fall_from = y
+    if height > 3.0 { g.land(i, height) }
+}
+
+/// A player hits the ground after a fall.
+priv fn Game.land(mut g: Game, i: u64, height: f32) {
+    let (x, y, z) = (block_of(g.players[i].x), block_of(g.players[i].feet() + 0.125), block_of(g.players[i].z))
+    // Water at the feet breaks the fall even when the ground is reached.
+    if g.world.blocks.of(g.world.peek(x, y, z)).water { return }
+    // Heavy feet turn farmland back into dirt.
+    if g.world.life.of(g.world.peek(x, y - 1, z)).growth == .Farmland { g.change_block(x, y - 1, z, BLOCK_DIRT) }
+    let damage = (height - 3.05).ceil() - g.players[i].under(JUMPING).to_f32()
+    if damage <= 0.0 || !g.world.level.rules.on(RULE_FALL_DAMAGE) { return }
+    let _ = g.hurt(i, damage, "hit the ground too hard", .Fall)
+    g.sound(if damage > 4.0 { "fall.big" } else { "fall.small" }, g.players[i].x, g.players[i].y, g.players[i].z, .None, .None)
+}
+
+// Fights.
+
+/// How hard a player hits with the held item, and whether that is while falling.
+priv fn Game.strength(g: Game, i: u64) -> (f32, bool) {
+    let p = g.players[i]
+    let item = p.items.held_stack().item
+    let sharp = p.items.held_stack().charm(SHARPNESS).to_f32() * 1.25
+    let vigour = 1.0 + p.under(STRENGTH).to_f32() * 0.3 - p.under(WEAKNESS).to_f32() * 0.2
+    let damage = std.num.max((std.num.max(if item == 0 { 1.0 } else { g.items.of(item).attack }, 1.0) + sharp) * vigour, 0.0)
+    let critical = p.fall_from > p.y && !p.on_ground && !p.flying && p.flags & SPRINTING == 0
+    (if critical { damage * 1.5 } else { damage }, critical)
+}
+
+/// How much the armour of a player hurts somebody who hits it.
+pub fn Game.thorns_of(mut g: Game, i: u64) -> f32 {
+    let most: i32 = 0
+    for s in ARMOUR..ARMOUR + 4 { most = std.num.max(most, g.players[i].items.at(s).charm(THORNS)) }
+    if most > 0 && g.random.below(100) < most * 15 { g.random.between(1, 4).to_f32() } else { 0.0 }
+}
+
+/// Hitting makes tired and wears out the tool.
+priv fn Game.after_hit(mut g: Game, i: u64) {
+    let item = g.players[i].items.held_stack().item
+    g.players[i].tire(0.1)
+    if item != 0 && g.items.of(item).tool != 0 { g.wear(i, if g.items.of(item).tool == SWORD { 1 } else { 2 }) }
+}
+
+/// A player hits somebody else, given by entity.
+pub fn Game.attack(mut g: Game, i: u64, target: i64) {
+    if g.players[i].dead || g.players[i].mode == .Spectator { return }
+    if target >= FIRST_THING {
+        if g.mob_with(target) is .Some(m) { g.attack_mob(i, m) } else if g.ride_with(target) is .Some(r) { g.hit_ride(i, r) }
+        return
+    }
+    if target < 2 || target >= g.players.len().to_i64() + 2 { return }
+    let j = target.to_u64() - 2
+    if j == i || g.players[j].stage != .Playing || g.players[j].dead || !g.world.level.rules.on(RULE_PVP) { return }
+    let (x, y, z) = (g.players[j].x, g.players[j].y, g.players[j].z)
+    let (dx, dz) = (x - g.players[i].x, z - g.players[i].z)
+    if square(dx, y - g.players[i].y, dz) > ATTACK_REACH * ATTACK_REACH { return }
+    let (damage, critical) = g.strength(i)
+    if critical {
+        let c = Buf.new()
+        c.critical(target)
+        g.show(j, c)
+    }
+    if !g.hurt(j, damage, "was slain by ${g.players[i].name}", .Blow) {
+        g.sound("attack.nodamage", x, y, z, .None, .None)
+        return
+    }
+    g.sound("attack.strong", x, y, z, .None, .None)
+    let far = (dx * dx + dz * dz).sqrt()
+    let weapon = g.players[i].items.held_stack()
+    let force = 0.45 + weapon.charm(KNOCKBACK).to_f32() * 0.5
+    if far > 0.001 && !g.players[j].dead { g.players[j].out.motion(SELF, dx / far * force, 0.359375, dz / far * force) }
+    if weapon.charm(FIRE_ASPECT) > 0 { g.singe(j, weapon.charm(FIRE_ASPECT) * 80) }
+    let thorns = g.thorns_of(j)
+    if thorns > 0.0 { let _ = g.hurt(i, thorns, "was hurt by ${g.players[j].name}", .Magic) }
+    g.after_hit(i)
+}
+
+priv fn Game.attack_mob(mut g: Game, i: u64, m: u64) {
+    let (x, y, z) = (g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+    let (dx, dz) = (x - g.players[i].x, z - g.players[i].z)
+    let width = g.mobs[m].width()
+    if g.mobs[m].far_from(g.players[i].x, g.players[i].y, g.players[i].z) > ATTACK_REACH * ATTACK_REACH + width * width { return }
+    let (damage, critical) = g.strength(i)
+    if critical {
+        let c = Buf.new()
+        c.critical(g.mobs[m].id)
+        g.show_from_mob(m, c)
+    }
+    let weapon = g.players[i].items.held_stack()
+    if g.kind_of(m).undead() { damage += weapon.charm(SMITE).to_f32() * 2.5 }
+    if g.kind_of(m).crawls() { damage += weapon.charm(BANE).to_f32() * 2.5 }
+    if !g.hurt_mob(m, damage, .Some(i), 0) {
+        g.sound("attack.nodamage", x, y, z, .None, .None)
+        return
+    }
+    g.sound("attack.strong", x, y, z, .None, .None)
+    let far = (dx * dx + dz * dz).sqrt()
+    let force = if g.players[i].flags & SPRINTING != 0 { 0.8 } else { 0.4 } + weapon.charm(KNOCKBACK).to_f32() * 0.5
+    if weapon.charm(FIRE_ASPECT) > 0 && !g.kind_of(m).fireproof { g.mobs[m].burning = std.num.max(g.mobs[m].burning, weapon.charm(FIRE_ASPECT) * 80) }
+    if far > 0.001 { g.push_mob(m, dx / far * force, 0.375, dz / far * force) }
+    g.after_hit(i)
+}
+
+// Using items.
+
+pub fn Game.set_using(mut g: Game, i: u64, since: u64) {
+    g.players[i].using_since = since
+    g.players[i].flags = if since != 0 { g.players[i].flags | USING } else { g.players[i].flags & ~USING }
+    g.show_flags(i)
+}
+pub fn Game.stop_using(mut g: Game, i: u64) { if g.players[i].using_since != 0 { g.set_using(i, 0) } }
+
+/// A player uses the held item in the air. Food takes two of these: when the player starts and when it
+/// is finished.
+pub fn Game.use_item(mut g: Game, i: u64) {
+    let item = g.players[i].items.held_stack().item
+    if item == 0 || g.players[i].dead || g.players[i].mode == .Spectator { return }
+    if g.items.of(item).armour_slot != 0 {
+        g.players[i].items.wear_held(mut g.players[i].out, g.items)
+        g.after_items(i)
+        return
+    }
+    let food = g.items.of(item).food
+    let always = g.items.of(item).always_edible
+    let special = g.items.of(item).special
+    if food == 0 && !always { return }
+    if g.players[i].mortal() && g.players[i].food >= FULL_FOOD && !always {
+        g.players[i].using_since = 0
+        return
+    }
+    if g.players[i].using_since == 0 {
+        g.set_using(i, g.ticks)
+        return
+    }
+    if g.ticks - g.players[i].using_since < EATING_TICKS { return }
+    g.players[i].food = std.num.min(g.players[i].food + food, FULL_FOOD)
+    g.players[i].saturation = std.num.min(g.players[i].saturation + g.items.of(item).saturation, g.players[i].food.to_f32())
+    g.players[i].stats_changed = true
+    g.spend(i, g.items.of(item).leftover)
+    g.set_using(i, 0)
+    g.swallowed(i, item)
+    if special == .Drink || special == .Milk { return }
+    g.sound("burp", g.players[i].x, g.players[i].y, g.players[i].z, .None, .None)
+}
+
+/// Lets the world and others know what has changed about the items of a player.
+pub fn Game.after_items(mut g: Game, i: u64) {
+    g.spill(i, false)
+    if g.players[i].items.armour_changed {
+        g.players[i].items.armour_changed = false
+        g.show_armour(i)
+    }
+    if g.players[i].items.window_changed {
+        g.players[i].items.window_changed = false
+        g.refresh_window(g.players[i].window_x, g.players[i].window_y, g.players[i].window_z, .Some(i))
+        if g.players[i].window_other is .Some(o) { g.refresh_window(o.x, o.y, o.z, .Some(i)) }
+    }
+}
+
+// Furnaces.
+
+priv fn Game.furnaces(mut g: Game) {
+    for c in 0..g.containers.open.len() {
+        if g.containers.open[c].kind != .Furnace { continue }
+        let was = g.containers.cook(c, g.items, g.ticks)
+        let (x, y, z) = (g.containers.open[c].x, g.containers.open[c].y, g.containers.open[c].z)
+        if was.slots_changed { g.refresh_window(x, y, z, .None) }
+        if was.lit_changed {
+            let b = g.world.blocks.of(g.world.peek(x, y, z))
+            if b.on_use == .Furnace { g.change_block(x, y, z, b.toggled) }
+        }
+        if g.containers.open[c].users == 0 || g.ticks % 5 != 0 { continue }
+        for i in 0..g.players.len() {
+            let p = g.players[i]
+            if p.window == 0 || p.window_x != x || p.window_y != y || p.window_z != z { continue }
+            let window = p.window
+            g.players[i].out.container_data(window, 0, g.containers.open[c].cooked.to_i32())
+            g.players[i].out.container_data(window, 1, g.containers.open[c].burning.to_i32())
+            g.players[i].out.container_data(window, 2, g.containers.open[c].burns.to_i32())
+        }
+    }
+}

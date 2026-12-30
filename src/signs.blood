@@ -1,0 +1,104 @@
+/// Signs and what is on them.
+namespace redback
+
+priv const LONGEST_TEXT: u64 = 256
+
+/// Turns a text into notes with four bytes each, and back. The first one is the length.
+priv fn text_notes(text: [u8]) -> Vec<u32> {
+    if text.len() == 0 { return [] }
+    let out: Vec<u32> = [text.len().to_u32()]
+    for i in 0..(text.len() + 3) / 4 {
+        let v: u32 = 0
+        for k in 0..4u64 { if i * 4 + k < text.len() { v = v | text[i * 4 + k].to_u32() << (k * 8).to_u32() } }
+        out.push(v)
+    }
+    out
+}
+pub fn Packed.text(p: Packed, x: i32, y: i32, z: i32, topic: Topic) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let len: Option<u64> = .None
+    for n in p.notes {
+        if n.topic != topic || n.y.to_i32() != y - BOTTOM || n.x.to_i32() != x & 15 || n.z.to_i32() != z & 15 { continue }
+        if len.is_none() { len = .Some(std.num.min(n.value.to_u64(), LONGEST_TEXT)) } else { for k in 0..4u32 { out.push((n.value >> (k * 8) & 255).to_u8()) } }
+    }
+    out.truncate(std.num.min(len ?? 0, out.len()))
+    out
+}
+
+/// The fields of a sign for clients.
+pub fn Buf.sign_fields(mut b: Buf, front: [u8], back: [u8]) {
+    b.u8(1)
+    b.string("IsWaxed")
+    b.u8(0)
+    for (name, text) in [("FrontText", front), ("BackText", back)] {
+        b.u8(10)
+        b.string(name)
+        b.u8(3)
+        b.string("SignTextColor")
+        b.vari32(-16777216)
+        b.u8(1)
+        b.string("IgnoreLighting")
+        b.u8(0)
+        b.u8(8)
+        b.string("Text")
+        b.blob(text)
+        b.u8(8)
+        b.string("TextOwner")
+        b.string("")
+        b.u8(0)
+    }
+}
+
+/// Reads the text of one side out of the tag of a sign.
+priv fn Reader.sign_side(mut r: Reader) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..32u32 {
+        let kind = r.u8()
+        if kind == 0 || !r.ok { break }
+        let name = r.blob()
+        if kind == 8 && name == b"Text" { out = r.blob().to_vec() } else { r.skip_tag(kind) }
+    }
+    out
+}
+
+/// A client tells what somebody has written on a sign.
+pub fn Game.edit_sign(mut g: Game, i: u64, x: i32, y: i32, z: i32, mut r: Reader) {
+    if g.players[i].dead || (g.players[i].mode != .Survival && g.players[i].mode != .Creative) || g.world.blocks.of(g.world.peek(x, y, z)).on_use != .Sign { return }
+    if r.u8() != 10 { return }
+    let _ = r.blob()
+    let sides: Vec<(bool, Vec<u8>)> = []
+    for _ in 0..64u32 {
+        let kind = r.u8()
+        if kind == 0 || !r.ok { break }
+        let name = r.blob()
+        if kind == 10 && name == b"FrontText" { sides.push((true, r.sign_side())) } else if kind == 10 && name == b"BackText" { sides.push((false, r.sign_side())) } else { r.skip_tag(kind) }
+    }
+    if !r.ok { return }
+    for k in 0..sides.len() {
+        let (front, written) = sides[k].clone()
+        let text = written.clone()
+        while text.len() > 0 && text[text.len() - 1] == 10 { let _ = try text.pop() }
+        if text.len() > LONGEST_TEXT || std.bytes.of_str(std.text.from_utf8_lossy(text)) != text { continue }
+        g.world.add_notes(x, y, z, if front { .Front } else { .Back }, text_notes(text))
+    }
+    g.show_entity(x, y, z, .None)
+}
+
+/// Lets a player write on a sign, on the side that the player is at.
+pub fn Game.open_sign(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    let d = g.gadgets.of(g.world.peek(x, y, z))
+    let turn = if d.side < 6 { [0.0f32, 0.0, 180.0, 0.0, 90.0, 270.0][d.side.to_u64()] } else { d.level.to_f32() * 22.5 }
+    let (fx, _, fz) = direction(0.0, turn)
+    let front = (g.players[i].x - x.to_f32() - 0.5) * fx + (g.players[i].z - z.to_f32() - 0.5) * fz >= 0.0
+    g.players[i].out.open_sign(x, y, z, front)
+}
+
+/// Shows everybody the details of a block again, such as what is on a sign.
+pub fn Game.show_entity(mut g: Game, x: i32, y: i32, z: i32, except: Option<u64>) {
+    let entity = g.world.kind(x, y, z).entity
+    if entity == 0 { return }
+    let more = g.world.details(x, y, z, entity, g.words)
+    let b = Buf.new()
+    b.block_entity_with(x, y, z, entity, more.bytes)
+    g.show_at(x, y, z, except, b)
+}

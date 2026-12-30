@@ -1,0 +1,413 @@
+/// Blocks that do something by themselves: pistons, dispensers, droppers, hoppers, brewing stands and
+/// note blocks.
+namespace redback
+
+/// Blocks that a piston can push at a time.
+priv const MOST_PUSHED: u64 = 12
+
+// Pistons.
+
+/// Whether a piston gets a signal, but not at its face.
+pub fn Game.pressed(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) -> bool { g.signal_at(x, y, z, d.side, true) > 0 }
+/// Whether the arm of a piston is out.
+pub fn Game.stretched(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) -> bool {
+    let (ax, ay, az) = beside(x, y, z, d.side)
+    let arm = g.gadgets.of(g.world.peek(ax, ay, az))
+    arm.kind == .Arm && arm.side == d.side
+}
+
+/// Whether a block is washed away or broken rather than pushed.
+priv fn Block.fragile(b: Block) -> bool { b.replaceable || b.support_side.is_some() || (!b.solid && b.entity == 0) }
+priv fn Game.pushable(mut g: Game, x: i32, y: i32, z: i32, block: u16) -> bool {
+    let b = g.world.blocks.of(block)
+    let d = g.gadgets.of(block)
+    if !realm.inside(y) || b.hardness < 0.0 || b.hardness >= 50.0 || (b.hardness >= 35.0 && g.items.of(g.items.for_block(block)).name.contains("obsidian")) || (b.entity != 0 && d.kind != .Piston && d.kind != .Note && d.kind != .Comparator) || b.on_use.holds_items() || b.mate_side.is_some() || d.kind == .Arm { return false }
+    d.kind != .Piston || !g.stretched(x, y, z, d)
+}
+
+/// Pushes or pulls, depending on the signal.
+pub fn Game.move_piston(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    let on = g.pressed(x, y, z, d)
+    if on == g.stretched(x, y, z, d) { return }
+    let (ax, ay, az) = beside(x, y, z, d.side)
+    if on {
+        if !g.push_row(ax, ay, az, d.side) { return }
+        g.change_block(ax, ay, az, d.links[0])
+        g.world.add_notes(x, y, z, .Stretched, [1])
+    } else {
+        g.change_block(ax, ay, az, AIR)
+        g.world.add_notes(x, y, z, .Stretched, [])
+        let (bx, by, bz) = beside(ax, ay, az, d.side)
+        let block = g.world.peek(bx, by, bz)
+        if d.flags != 0 && !g.world.blocks.of(block).fragile() && g.pushable(bx, by, bz, block) {
+            g.change_block(bx, by, bz, AIR)
+            g.change_block(ax, ay, az, block)
+        }
+    }
+    g.show_entity(x, y, z, .None)
+    g.sound_at(if on { "piston.out" } else { "piston.in" }, x, y, z)
+}
+
+/// Moves a row of blocks away. Returns false when something is in the way.
+priv fn Game.push_row(mut g: Game, x: i32, y: i32, z: i32, side: u8) -> bool {
+    let row: Vec<(i32, i32, i32, u16)> = []
+    let (cx, cy, cz) = (x, y, z)
+    while true {
+        let block = g.world.peek(cx, cy, cz)
+        if !realm.inside(cy) { return false }
+        let b = g.world.blocks.of(block)
+        if b.fragile() {
+            if block != AIR && !b.liquid() { g.destroy(cx, cy, cz, .None, Stack.default(), true) }
+            break
+        }
+        if row.len() == MOST_PUSHED || !g.pushable(cx, cy, cz, block) { return false }
+        row.push((cx, cy, cz, block))
+        let (nx, ny, nz) = beside(cx, cy, cz, side)
+        cx = nx
+        cy = ny
+        cz = nz
+    }
+    // The furthest first, so that nothing is lost.
+    g.shove(cx, cy, cz, side)
+    let k = row.len()
+    while k > 0 {
+        k -= 1
+        let (px, py, pz, block) = row[k]
+        let (nx, ny, nz) = beside(px, py, pz, side)
+        g.change_block(nx, ny, nz, block)
+        g.change_block(px, py, pz, AIR)
+    }
+    true
+}
+/// Moves what is in a place that a block comes to. Clients do that for their own players.
+priv fn Game.shove(mut g: Game, x: i32, y: i32, z: i32, side: u8) {
+    let s = SIDES[side.to_u64()]
+    let (dx, dy, dz) = (s.0.to_f32(), s.1.to_f32(), s.2.to_f32())
+    for m in 0..g.mobs.len() {
+        if block_of(g.mobs[m].x) != x || block_of(g.mobs[m].y + 0.125) != y || block_of(g.mobs[m].z) != z { continue }
+        g.mobs[m].x += dx
+        g.mobs[m].y += dy
+        g.mobs[m].z += dz
+        g.follow_mob(m)
+    }
+    for t in 0..g.things.len() {
+        if block_of(g.things[t].x) != x || block_of(g.things[t].y + 0.125) != y || block_of(g.things[t].z) != z { continue }
+        g.things[t].x += dx
+        g.things[t].y += dy
+        g.things[t].z += dz
+        g.things[t].resting = false
+    }
+}
+
+/// Removes the other part of a piston whose base or arm is gone.
+pub fn Game.part_piston(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let d = g.gadgets.of(block)
+    if d.kind != .Piston && d.kind != .Arm { return }
+    let (ox, oy, oz) = beside(x, y, z, if d.kind == .Piston { d.side } else { d.side ^ 1 })
+    let other = g.world.peek(ox, oy, oz)
+    let o = g.gadgets.of(other)
+    if o.side != d.side || o.kind != if d.kind == .Piston { .Arm } else { .Piston } { return }
+    if d.kind == .Arm { g.destroy(ox, oy, oz, .None, Stack.default(), true) } else { g.change_block(ox, oy, oz, AIR) }
+}
+
+// Dispensers and droppers.
+
+pub fn Game.dispense(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    let kind: Use = if d.kind == .Dropper { .Dropper } else { .Dispenser }
+    let c = g.container(x, y, z, kind)
+    let slot: Option<u64> = .None
+    let seen: i32 = 0
+    for k in 0..kind.slots() {
+        if g.containers.open[c].slots[k].count == 0 { continue }
+        seen += 1
+        if g.random.one_in(seen) { slot = .Some(k) }
+    }
+    let .Some(k) = slot else {
+        g.sound_at("block.click.fail", x, y, z)
+        return
+    }
+    let s = g.containers.open[c].slots[k]
+    let (tx, ty, tz) = beside(x, y, z, d.side)
+    let left: Option<Stack> = .None
+    if d.kind == .Dispenser { left = g.make_use(s, x, y, z, d.side) } else if g.put_into(tx, ty, tz, d.side ^ 1, s) { left = .Some(Stack.default()) }
+    if left is .None { g.eject(g.items.part(s, 1), x, y, z, d.side) }
+    // Something else may have opened containers.
+    let now = g.container(x, y, z, kind)
+    let rest = s.with(s.count - 1)
+    if left is .Some(l) && l.count > 0 {
+        if rest.count == 0 { rest = l } else if !g.containers.open[now].stow(l, kind.slots(), g.items) { g.eject(l, x, y, z, d.side) }
+    }
+    g.containers.open[now].slots[k] = rest
+    g.sound_at("block.click", x, y, z)
+    g.contents_changed(x, y, z)
+}
+/// Throws a stack out of the face of a block.
+priv fn Game.eject(mut g: Game, s: Stack, x: i32, y: i32, z: i32, side: u8) {
+    let d = SIDES[side.to_u64()]
+    let (dx, dy, dz) = (d.0.to_f32(), d.1.to_f32(), d.2.to_f32())
+    let (jx, jz) = (g.jitter() * 0.5, g.jitter() * 0.5)
+    g.cast(s, x.to_f32() + 0.5 + dx * 0.7, y.to_f32() + 0.375 + dy * 0.7, z.to_f32() + 0.5 + dz * 0.7, dx * 0.25 + jx, 0.125 + dy * 0.2, dz * 0.25 + jz, 10)
+}
+
+/// What a dispenser does with an item. Returns what is left in its place, or nothing if it only throws
+/// it out.
+priv fn Game.make_use(mut g: Game, s: Stack, x: i32, y: i32, z: i32, side: u8) -> Option<Stack> {
+    let (tx, ty, tz) = beside(x, y, z, side)
+    let there = g.world.peek(tx, ty, tz)
+    let b = g.world.blocks.of(there)
+    let done = Stack.default()
+    if s.item == g.items.arrow { return g.fire(.Arrow, 2.0, 1.1, x, y, z, side) }
+    match g.items.of(s.item).special {
+        .Snowball => g.fire(.Snowball, 0.0, 1.1, x, y, z, side),
+        .Egg => g.fire(.Egg, 0.0, 1.1, x, y, z, side),
+        .Bottle => g.fire(.Experience, 0.0, 0.8, x, y, z, side),
+        .Splash => g.fire(.Potion, g.items.of(s.item).variant.to_f32(), 0.8, x, y, z, side),
+        .FireCharge => g.fire(.SmallFireball, 5.0, 1.0, x, y, z, side),
+        .WaterBucket | .LavaBucket => {
+            let water = g.items.of(s.item).special == .WaterBucket
+            if !b.replaceable || !realm.inside(ty) || (water && realm.of(ty) == realm.NETHER) { return .None }
+            g.change_block(tx, ty, tz, if water { BLOCK_WATER } else { BLOCK_LAVA })
+            .Some(g.items.stack(g.items.special(.Bucket), 1, 0))
+        },
+        .Bucket => {
+            if !b.liquid() || b.depth != 0 { return .None }
+            g.change_block(tx, ty, tz, AIR)
+            .Some(g.items.stack(g.items.special(if b.water { .WaterBucket } else { .LavaBucket }), 1, 0))
+        },
+        .BoneMeal => if g.feed_plant(tx, ty, tz) { .Some(done) } else { .None },
+        .Flint => {
+            if g.world.life.of(there).growth == .Tnt {
+                g.change_block(tx, ty, tz, AIR)
+                g.prime(tx, ty, tz, 80)
+            } else if there == AIR {
+                g.change_block(tx, ty, tz, BLOCK_FIRE)
+                g.kindle(tx, ty, tz)
+            } else { return .None }
+            let worn = Stack { damage: s.damage + 1, ..s }
+            .Some(if worn.damage >= g.items.of(s.item).durability { done } else { worn })
+        },
+        .SpawnEgg => {
+            if g.mobs.len() >= MOST_MOBS || g.world.life.of(there).top != 0 { return .None }
+            let m = g.appear(g.items.of(s.item).creature, tx.to_f32() + 0.5, ty.to_f32(), tz.to_f32() + 0.5)
+            g.mobs[m].stays = true
+            .Some(done)
+        },
+        _ => {
+            if g.items.of(s.item).block == 0 || g.world.life.of(g.items.of(s.item).block.to_u16()).growth != .Tnt || b.solid { return .None }
+            g.prime(tx, ty, tz, 80)
+            .Some(done)
+        },
+    }
+}
+priv fn Game.fire(mut g: Game, kind: ShotKind, damage: f32, speed: f32, x: i32, y: i32, z: i32, side: u8) -> Option<Stack> {
+    let d = SIDES[side.to_u64()]
+    let (dx, dy, dz) = (d.0.to_f32(), d.1.to_f32(), d.2.to_f32())
+    let (jx, jy, jz) = (g.jitter() * 0.25, g.jitter() * 0.25, g.jitter() * 0.25)
+    g.shoot(Shot {
+        kind, x: x.to_f32() + 0.5 + dx * 0.75, y: y.to_f32() + 0.5 + dy * 0.75, z: z.to_f32() + 0.5 + dz * 0.75,
+        vx: dx * speed + jx, vy: dy * speed + 0.1 + jy, vz: dz * speed + jz, damage, owner: 0, loose: kind == .Arrow,
+    })
+    g.sound_at("throw", x, y, z)
+    .Some(Stack.default())
+}
+
+// Moving items between containers.
+
+/// Whether an item belongs into a slot of a container when it comes in through a side.
+priv fn Items.fits_slot(t: Items, kind: Use, slot: u64, item: u16, side: u8, there: Stack) -> bool {
+    match kind {
+        .Furnace => if side == 1 { slot == INGREDIENT } else { slot == FUEL && t.of(item).fuel > 0 },
+        .Brewing => if side == 1 { slot == BREW_REAGENT } else if t.of(item).name == "blaze_powder" { slot == BREW_FUEL } else { slot >= 1 && slot <= 3 && there.count == 0 && t.of(item).brewable() },
+        _ => true,
+    }
+}
+/// Whether something can be taken out of a slot from below.
+priv fn Items.leaves_slot(t: Items, kind: Use, slot: u64, item: u16) -> bool {
+    match kind {
+        .Furnace => slot == RESULT || (slot == FUEL && t.of(item).fuel == 0),
+        .Brewing => slot >= 1 && slot <= 3,
+        _ => true,
+    }
+}
+/// Puts one item into the first slots that take it. Returns whether that was possible.
+priv fn Container.stow(mut o: Container, s: Stack, slots: u64, items: Items) -> bool { o.stow_from(s, slots, 6, items) }
+priv fn Container.stow_from(mut o: Container, s: Stack, slots: u64, side: u8, items: Items) -> bool {
+    for pass in 0..2u32 {
+        for k in 0..slots {
+            let there = o.slots[k]
+            if side < 6 && !items.fits_slot(o.kind, k, s.item, side, there) { continue }
+            if pass == 0 && there.count > 0 && there.like(s) && there.count < items.of(s.item).max_stack {
+                o.slots[k] = there.with(there.count + 1)
+                return true
+            }
+            if pass == 1 && there.count == 0 {
+                o.slots[k] = items.part(s, 1)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Puts one item of a stack into the container at a place, through one of its sides.
+priv fn Game.put_into(mut g: Game, x: i32, y: i32, z: i32, side: u8, s: Stack) -> bool {
+    for half in 0..2u32 {
+        let (cx, cy, cz) = if half == 0 { (x, y, z) } else if g.partner(x, y, z) is .Some(p) { (p.0, p.1, p.2) } else { return false }
+        let kind = g.world.blocks.of(g.world.peek(cx, cy, cz)).on_use
+        if !kind.holds_items() { return false }
+        let c = g.container(cx, cy, cz, kind)
+        if g.containers.open[c].stow_from(s, kind.slots(), side, g.items) {
+            g.contents_changed(cx, cy, cz)
+            return true
+        }
+    }
+    false
+}
+
+/// Takes one item out of the container at a place and puts it into another one.
+priv fn Game.draw_from(mut g: Game, x: i32, y: i32, z: i32, into: At) -> bool {
+    let kind = g.world.blocks.of(g.world.peek(x, y, z)).on_use
+    if !kind.holds_items() { return false }
+    let c = g.container(x, y, z, kind)
+    for k in 0..kind.slots() {
+        let s = g.containers.open[c].slots[k]
+        if s.count == 0 || !g.items.leaves_slot(kind, k, s.item) { continue }
+        let h = g.container(into.x, into.y, into.z, .Hopper)
+        if !g.containers.open[h].stow(s, Use.Hopper.slots(), g.items) { continue }
+        let from_there = g.container(x, y, z, kind)
+        g.containers.open[from_there].slots[k] = s.with(s.count - 1)
+        g.contents_changed(x, y, z)
+        return true
+    }
+    false
+}
+
+/// A hopper hands one item on and takes another one.
+pub fn Game.run_hopper(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    g.updates.add(.Eighth, x, y, z, g.ticks)
+    if d.power > 0 { return }
+    let c = g.container(x, y, z, .Hopper)
+    let changed = false
+    for k in 0..Use.Hopper.slots() {
+        let s = g.containers.open[c].slots[k]
+        if s.count == 0 { continue }
+        let (tx, ty, tz) = beside(x, y, z, d.side)
+        if g.put_into(tx, ty, tz, d.side ^ 1, s) {
+            c = g.container(x, y, z, .Hopper)
+            g.containers.open[c].slots[k] = s.with(s.count - 1)
+            changed = true
+            break
+        }
+    }
+    let above = g.world.blocks.of(g.world.peek(x, y + 1, z))
+    if above.on_use.holds_items() {
+        if g.draw_from(x, y + 1, z, At { x, y, z }) { changed = true } else if g.partner(x, y + 1, z) is .Some(p) { if g.draw_from(p.0, p.1, p.2, At { x, y, z }) { changed = true } }
+    } else if !above.opaque && g.sweep_up(x, y, z) { changed = true }
+    if changed { g.contents_changed(x, y, z) }
+}
+/// Takes what lies on a hopper.
+priv fn Game.sweep_up(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    for t in 0..g.things.len() {
+        if g.things[t].kind != .Item || block_of(g.things[t].x) != x || block_of(g.things[t].z) != z { continue }
+        let high = g.things[t].y - y.to_f32()
+        if high < 0.5 || high > 2.0 { continue }
+        let s = g.things[t].stack
+        let c = g.container(x, y, z, .Hopper)
+        let left = s.count
+        while left > 0 && g.containers.open[c].stow(s, Use.Hopper.slots(), g.items) { left -= 1 }
+        if left == s.count { continue }
+        if left == 0 { g.remove_thing(t) } else {
+            g.things[t].stack = s.with(left)
+            g.shared.remove_actor(g.things[t].id)
+            let b = Buf.new()
+            g.things[t].write(mut b, g.items)
+            g.show_at(block_of(g.things[t].x), block_of(g.things[t].y), block_of(g.things[t].z), .None, b)
+        }
+        return true
+    }
+    false
+}
+
+// Brewing.
+
+pub const BREW_REAGENT: u64 = 0
+pub const BREW_FUEL: u64 = 4
+priv const BREWING_TICKS: u32 = 400
+
+/// Whether an item goes into the lower slots of a brewing stand.
+pub fn Item.brewable(item: Item) -> bool { item.special == .Drink || item.special == .Splash || item.name == "lingering_potion" || item.name == "glass_bottle" }
+
+/// Runs a brewing stand for a tick. `cooked` counts down here, and `burns` is the fuel that is left.
+pub fn Game.brew(mut g: Game, c: u64) {
+    let o = g.containers.open[c].slots
+    let reagent = o[BREW_REAGENT]
+    let any = false
+    if reagent.count > 0 { for k in 1..4u64 { if o[k].count > 0 && g.gadgets.brew(o[k].item, reagent.item) != 0 { any = true } } }
+    let (x, y, z) = (g.containers.open[c].x, g.containers.open[c].y, g.containers.open[c].z)
+    if g.containers.open[c].burns == 0 && o[BREW_FUEL].count > 0 {
+        let fuel = o[BREW_FUEL]
+        g.containers.open[c].burns = 20
+        g.containers.open[c].slots[BREW_FUEL] = fuel.with(fuel.count - 1)
+        g.contents_changed(x, y, z)
+    }
+    let left = g.containers.open[c].cooked
+    if !any || (left == 0 && g.containers.open[c].burns == 0) { g.containers.open[c].cooked = 0 } else if left == 0 {
+        g.containers.open[c].burns -= 1
+        g.containers.open[c].cooked = BREWING_TICKS
+    } else if left > 1 { g.containers.open[c].cooked = left - 1 } else {
+        g.containers.open[c].cooked = 0
+        for k in 1..4u64 {
+            let there = g.containers.open[c].slots[k]
+            let made = if there.count > 0 { g.gadgets.brew(there.item, reagent.item) } else { 0 }
+            if made != 0 { g.containers.open[c].slots[k] = g.items.stack(made, 1, 0) }
+        }
+        g.containers.open[c].slots[BREW_REAGENT] = reagent.with(reagent.count - 1)
+        g.sound_at("potion.brewed", x, y, z)
+        g.contents_changed(x, y, z)
+    }
+    g.containers.open[c].burning = if g.containers.open[c].cooked > 0 { 1 } else { 0 }
+    // The bottles show on the block.
+    if g.ticks % 5 != 0 { return }
+    let bits: u64 = 0
+    for k in 1..4u64 { if g.containers.open[c].slots[k].count > 0 { bits = bits | 1u64 << (k - 1).to_u32() } }
+    let block = g.world.peek(x, y, z)
+    let d = g.gadgets.of(block)
+    if d.kind == .Brewing && d.links[bits] != block { g.alter(x, y, z, d.links[bits]) }
+}
+
+// Note blocks.
+
+/// The instrument that the block below makes.
+priv fn Game.instrument(mut g: Game, x: i32, y: i32, z: i32) -> i32 {
+    let item = g.items.for_block(g.world.peek(x, y - 1, z))
+    if item == 0 { return 0 }
+    let name = g.items.of(item).name
+    match name {
+        "sand" | "red_sand" | "gravel" => { return 2 },
+        "glowstone" => { return 15 },
+        "clay" => { return 5 },
+        "gold_block" => { return 6 },
+        "packed_ice" => { return 8 },
+        "bone_block" => { return 9 },
+        "iron_block" => { return 10 },
+        "soul_sand" => { return 11 },
+        "pumpkin" => { return 12 },
+        "emerald_block" => { return 13 },
+        "hay_block" => { return 14 },
+        _ => {},
+    }
+    if name.ends_with("_wool") { 7 } else if name.contains("glass") || name == "sea_lantern" { 3 } else if name.contains("planks") || name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("_stem") { 4 }
+    else if name.contains("stone") || name.contains("brick") || name.ends_with("_ore") || name == "netherrack" || name == "obsidian" || name.contains("deepslate") || name.contains("quartz") || name.contains("concrete") { 1 } else { 0 }
+}
+pub fn Game.play_note(mut g: Game, x: i32, y: i32, z: i32) {
+    if g.world.peek(x, y + 1, z) != AIR { return }
+    let tone = (g.world.note(x, y, z, .Tone) ?? 0).to_i32()
+    let voice = g.instrument(x, y, z)
+    let b = Buf.new()
+    b.tone(x, y, z, voice, tone)
+    g.show_at(x, y, z, .None, b)
+}
+pub fn Game.tune(mut g: Game, x: i32, y: i32, z: i32) {
+    g.world.add_notes(x, y, z, .Tone, [((g.world.note(x, y, z, .Tone) ?? 0) + 1) % 25])
+    g.play_note(x, y, z)
+}

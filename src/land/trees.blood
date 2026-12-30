@@ -1,0 +1,384 @@
+/// The shapes of trees and huge mushrooms.
+namespace redback
+
+@derive(Copy, std.Eq) pub enum Tree {
+    Oak, BigOak, Birch, TallBirch, Spruce, Pine, HugeSpruce, HugePine, Jungle, HugeJungle, Bush, Acacia, DarkOak, Cherry, SwampOak, Mangrove,
+    PaleOak, BrownMushroom, RedMushroom, Azalea,
+}
+
+/// No tree reaches further from its trunk.
+pub const TREE_REACH: i32 = 11
+
+/// Which corners of a square of leaves are left out: all, some, or those that make it round.
+@derive(Copy, std.Eq) priv enum Corners { All, Some, Round }
+
+/// Whether the trunk is two blocks wide.
+pub fn Tree.wide(t: Tree) -> bool {
+    match t { .HugeSpruce | .HugePine | .HugeJungle | .DarkOak | .PaleOak => true, _ => false }
+}
+
+/// Grows a tree whose lowest log is at `y`.
+pub fn Plot.tree(mut p: Plot, mut r: Random, kind: Tree, x: i32, y: i32, z: i32) {
+    match kind {
+        .Oak => { let _ = p.simple(mut r, x, y, z, 4, 3, BLOCK_OAK_LOG, BLOCK_OAK_LEAVES) },
+        .BigOak => p.big_oak(mut r, x, y, z),
+        .Birch => { let _ = p.simple(mut r, x, y, z, 5, 3, BLOCK_BIRCH_LOG, BLOCK_BIRCH_LEAVES) },
+        .TallBirch => {
+            let least = 5 + r.below(3)
+            let _ = p.simple(mut r, x, y, z, least, 7, BLOCK_BIRCH_LOG, BLOCK_BIRCH_LEAVES)
+        },
+        .Spruce => p.spruce(mut r, x, y, z),
+        .Pine => p.pine(mut r, x, y, z),
+        .HugeSpruce => p.huge_spruce(mut r, x, y, z, 13, 17),
+        .HugePine => p.huge_spruce(mut r, x, y, z, 3, 7),
+        .Jungle => {
+            let tall = p.simple(mut r, x, y, z, 4, 9, BLOCK_JUNGLE_LOG, BLOCK_JUNGLE_LEAVES)
+            p.vines(mut r, x, y + tall - 3, z, 2, 4)
+        },
+        .HugeJungle => p.huge_jungle(mut r, x, y, z),
+        .Bush => {
+            p.layer(mut r, x, y, z, 2, 1, BLOCK_OAK_LEAVES, .Some)
+            p.layer(mut r, x, y + 1, z, 1, 1, BLOCK_OAK_LEAVES, .Some)
+            p.trunk(x, y, z, 1, 1, BLOCK_JUNGLE_LOG)
+        },
+        .Acacia => p.acacia(mut r, x, y, z),
+        .DarkOak => p.dark_oak(mut r, x, y, z, BLOCK_DARK_OAK_LOG, BLOCK_DARK_OAK_LEAVES),
+        .PaleOak => p.dark_oak(mut r, x, y, z, BLOCK_PALE_OAK_LOG, BLOCK_PALE_OAK_LEAVES),
+        .Cherry => p.cherry(mut r, x, y, z),
+        .SwampOak => {
+            let tall = 5 + r.below(4)
+            p.crown(mut r, x, y + tall, z, 3, BLOCK_OAK_LEAVES)
+            p.vines(mut r, x, y + tall - 2, z, 3, 4)
+            p.trunk(x, y, z, tall, 1, BLOCK_OAK_LOG)
+        },
+        .Mangrove => p.mangrove(mut r, x, y, z),
+        .BrownMushroom | .RedMushroom => p.mushroom(mut r, x, y, z, kind == .RedMushroom),
+        .Azalea => {
+            let tall = r.between(4, 6)
+            let leaves = if r.one_in(3) { BLOCK_AZALEA_LEAVES_FLOWERED } else { BLOCK_AZALEA_LEAVES }
+            p.crown(mut r, x, y + tall, z, 3, leaves)
+            p.trunk(x, y, z, tall, 1, BLOCK_OAK_LOG)
+            p.put(x, y - 1, z, BLOCK_DIRT_WITH_ROOTS)
+        },
+    }
+}
+
+// The parts of trees.
+
+priv fn Plot.leaf(mut p: Plot, x: i32, y: i32, z: i32, block: u16) {
+    if p.replaceable(p.get(x, y, z)) { p.put(x, y, z, block) }
+}
+priv fn Plot.log(mut p: Plot, x: i32, y: i32, z: i32, block: u16) {
+    let there = p.get(x, y, z)
+    if p.replaceable(there) || !p.opaque(there) { p.put(x, y, z, block) }
+}
+/// Grass does not grow below a trunk.
+priv fn Plot.root(mut p: Plot, x: i32, y: i32, z: i32) {
+    let there = p.get(x, y, z)
+    if there == BLOCK_GRASS_BLOCK || there == BLOCK_PODZOL || there == BLOCK_MYCELIUM { p.put(x, y, z, BLOCK_DIRT) }
+}
+
+/// A flat square of leaves around a trunk that is `width` blocks wide.
+priv fn Plot.layer(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, radius: i32, width: i32, leaves: u16, corners: Corners) {
+    for i in -radius..radius + width { for j in -radius..radius + width {
+        // How far it is from the trunk.
+        let dx = std.num.max(-i, std.num.max(i - width + 1, 0))
+        let dz = std.num.max(-j, std.num.max(j - width + 1, 0))
+        let left_out = match corners {
+            .Round => dx + dz >= 7 || dx * dx + dz * dz > radius * radius,
+            _ => dx == radius && dz == radius && radius > 0 && (corners == .All || r.one_in(2)),
+        }
+        if !left_out { p.leaf(x + i, y, z + j, leaves) }
+    } }
+}
+
+priv fn Plot.trunk(mut p: Plot, x: i32, y: i32, z: i32, tall: i32, width: i32, log: u16) {
+    for i in 0..width { for j in 0..width {
+        p.root(x + i, y - 1, z + j)
+        for k in 0..tall { p.log(x + i, y + k, z + j, log) }
+        // On a slope it reaches down to the ground.
+        if width > 1 { p.log(x + i, y - 1, z + j, log) }
+    } }
+}
+
+/// The crown of oaks, birches and small jungle trees, whose trunk ends below `y`.
+priv fn Plot.crown(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, radius: i32, leaves: u16) {
+    p.layer(mut r, x, y - 3, z, radius, 1, leaves, .Some)
+    p.layer(mut r, x, y - 2, z, radius, 1, leaves, .Some)
+    p.layer(mut r, x, y - 1, z, radius - 1, 1, leaves, .Some)
+    p.layer(mut r, x, y, z, radius - 1, 1, leaves, .All)
+}
+
+/// Vines that hang from the sides of a crown, one in `chance` of them.
+priv fn Plot.vines(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, radius: i32, chance: i32) {
+    for i in -radius..radius + 1 {
+        for side in 0..4u64 {
+            let long = r.between(2, 5)
+            if !r.one_in(chance) { continue }
+            // Outside of the crown, held by the leaves next to it.
+            let (vx, vz) = match side {
+                0 => (x + radius + 1, z + i), 1 => (x - radius - 1, z + i), 2 => (x + i, z + radius + 1), _ => (x + i, z - radius - 1),
+            }
+            for k in 0..long {
+                if p.get(vx, y - k, vz) != AIR { break }
+                p.put(vx, y - k, vz, VINES[side])
+            }
+        }
+    }
+}
+/// Vines at the four sides of something.
+priv const VINES: [u16; 4] = [STATE_VINE_4, STATE_VINE_5, STATE_VINE_2, STATE_VINE_3]
+
+// The kinds.
+
+/// An upright trunk with a crown, `least` to `least` + `more` - 1 blocks high. Returns how high.
+priv fn Plot.simple(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, least: i32, more: i32, log: u16, leaves: u16) -> i32 {
+    let tall = least + r.below(more)
+    p.crown(mut r, x, y + tall, z, 2, leaves)
+    p.trunk(x, y, z, tall, 1, log)
+    tall
+}
+
+/// An oak with branches that carry crowns of their own.
+priv fn Plot.big_oak(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let tall = r.between(7, 13)
+    let crowns = r.between(3, 6)
+    for i in 0..crowns {
+        let turn = r.unit() * std.f64.TAU
+        let up = if i == 0 { tall } else { r.between(tall * 6 / 10, tall - 1) }
+        let far = if i == 0 { 0.0f64 } else { 1.5 + r.unit() * 2.5 }
+        let bx = x + (turn.cos() * far + 0.5).floor().to_i32()
+        let bz = z + (turn.sin() * far + 0.5).floor().to_i32()
+        let long = far.to_i32() + 1
+        for k in 0..long { p.log(x + (bx - x) * k / long, y + up - (long - k) / 2, z + (bz - z) * k / long, BLOCK_OAK_LOG) }
+        p.log(bx, y + up, bz, BLOCK_OAK_LOG)
+        for k in -1..4i32 { p.layer(mut r, bx, y + up + k, bz, if k == -1 || k == 3 { 1 } else { 2 }, 1, BLOCK_OAK_LEAVES, .All) }
+    }
+    p.trunk(x, y, z, tall, 1, BLOCK_OAK_LOG)
+}
+
+priv fn Plot.spruce(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let tall = 5 + r.below(3) + r.below(2)
+    let most = r.between(2, 3)
+    let above = r.between(0, 2)
+    let bare = r.between(1, 2)
+    let radius = r.below(2)
+    let limit = 1i32
+    let again = 0i32
+    for down in 0..std.num.max(tall - bare, 4) + above + 1 {
+        p.layer(mut r, x, y + tall + above - down, z, radius, 1, BLOCK_SPRUCE_LEAVES, .All)
+        // The branches get longer downwards, in steps.
+        if radius < limit { radius += 1 } else {
+            radius = again
+            again = 1
+            limit = std.num.min(limit + 1, most)
+        }
+    }
+    p.trunk(x, y, z, tall, 1, BLOCK_SPRUCE_LOG)
+}
+
+priv fn Plot.pine(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let tall = 6 + r.below(5)
+    let long = r.between(3, 4)
+    let radius = 0i32
+    for k in 0..long + 1 {
+        p.layer(mut r, x, y + tall + 1 - k, z, radius, 1, BLOCK_SPRUCE_LEAVES, .All)
+        if radius >= 1 && k == long - 1 { radius -= 1 } else if radius < 2 { radius += 1 }
+    }
+    p.trunk(x, y, z, tall, 1, BLOCK_SPRUCE_LOG)
+}
+
+/// A huge spruce or pine, whose crown is from `least` to `most` blocks high.
+priv fn Plot.huge_spruce(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, least: i32, most: i32) {
+    let tall = 13 + r.below(3) + r.below(15)
+    let long = r.between(least, most)
+    let last = 0i32
+    for k in 0..long + 1 {
+        let level = y + tall - k
+        let radius = (k.to_f64() / long.to_f64() * 3.5).floor().to_i32()
+        p.layer(mut r, x, level, z, if k > 0 && radius == last && level & 1 == 0 { radius + 1 } else { radius }, 2, BLOCK_SPRUCE_LEAVES, .Round)
+        last = radius
+    }
+    p.trunk(x, y, z, tall, 2, BLOCK_SPRUCE_LOG)
+    // They make the soil around them sour.
+    for i in -4..6i32 { for j in -4..6i32 {
+        if (i * 2 - 1) * (i * 2 - 1) + (j * 2 - 1) * (j * 2 - 1) > 72 { continue }
+        for k in -2..2i32 { if p.get(x + i, y + k, z + j) == BLOCK_GRASS_BLOCK { p.put(x + i, y + k, z + j, BLOCK_PODZOL) } }
+    } }
+}
+
+priv fn Plot.huge_jungle(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let tall = 10 + r.below(3) + r.below(20)
+    for k in 0i32..3 { p.layer(mut r, x, y + tall - k, z, 3 + k, 2, BLOCK_JUNGLE_LEAVES, .Round) }
+    let up = tall - 2 - r.below(4)
+    while up > tall / 2 {
+        let turn = r.unit() * std.f64.TAU
+        let (bx, bz) = (x, z)
+        for k in 0i32..5 {
+            bx = x + (1.5 + turn.cos() * k.to_f64()).to_i32()
+            bz = z + (1.5 + turn.sin() * k.to_f64()).to_i32()
+            p.log(bx, y + up - 3 + k / 2, bz, BLOCK_JUNGLE_LOG)
+        }
+        for k in 0..r.between(1, 2) + 1 { p.layer(mut r, bx, y + up - k, bz, 1 + k, 1, BLOCK_JUNGLE_LEAVES, .Round) }
+        up -= 2 + r.below(4)
+    }
+    p.vines(mut r, x, y + tall - 3, z, 4, 3)
+    p.trunk(x, y, z, tall, 2, BLOCK_JUNGLE_LOG)
+    // Vines on the trunk.
+    for k in 1..tall - 3 {
+        if r.one_in(3) { p.fill(x - 1, y + k, z, STATE_VINE_5) }
+        if r.one_in(3) { p.fill(x + 2, y + k, z, STATE_VINE_4) }
+        if r.one_in(3) { p.fill(x, y + k, z - 1, STATE_VINE_3) }
+        if r.one_in(3) { p.fill(x, y + k, z + 2, STATE_VINE_2) }
+    }
+}
+
+priv fn Plot.acacia(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let tall = 5 + r.below(3) + r.below(3)
+    let side = r.below(4).to_u64()
+    let bend = tall - r.below(4) - 1
+    let left = 3 - r.below(3)
+    let (tx, tz) = (x, z)
+    p.root(x, y - 1, z)
+    for k in 0..tall {
+        if k >= bend && left > 0 {
+            tx += STEP_X[side]
+            tz += STEP_Z[side]
+            left -= 1
+        }
+        p.log(tx, y + k, tz, BLOCK_ACACIA_LOG)
+    }
+    p.canopy(mut r, tx, y + tall, tz, 3)
+    let other = r.below(4).to_u64()
+    if other == side { return }
+    let from = bend - r.below(2) - 1
+    let more = 1 + r.below(3)
+    let end = 0i32
+    tx = x
+    tz = z
+    for k in std.num.max(from, 1)..std.num.min(from + more, tall) {
+        tx += STEP_X[other]
+        tz += STEP_Z[other]
+        p.log(tx, y + k, tz, BLOCK_ACACIA_LOG)
+        end = k + 1
+    }
+    if end > 0 { p.canopy(mut r, tx, y + end, tz, 2) }
+}
+priv fn Plot.canopy(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, radius: i32) {
+    p.layer(mut r, x, y - 1, z, radius, 1, BLOCK_ACACIA_LEAVES, .All)
+    let inner = radius - 1
+    for i in -inner..inner + 1 { for j in -inner..inner + 1 {
+        if (i.abs() <= 1 && j.abs() <= 1) || i == 0 || j == 0 { p.leaf(x + i, y, z + j, BLOCK_ACACIA_LEAVES) }
+    } }
+}
+
+priv fn Plot.dark_oak(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, log: u16, leaves: u16) {
+    let tall = 6 + r.below(3) + r.below(2)
+    let side = r.below(4).to_u64()
+    let bend = tall - r.below(4)
+    let left = 2 - r.below(3)
+    let (tx, tz) = (x, z)
+    for i in 0i32..2 { for j in 0i32..2 {
+        p.root(x + i, y - 1, z + j)
+        p.log(x + i, y - 1, z + j, log)
+    } }
+    for k in 0..tall {
+        if k >= bend && left > 0 {
+            tx += STEP_X[side]
+            tz += STEP_Z[side]
+            left -= 1
+        }
+        for i in 0i32..2 { for j in 0i32..2 { p.log(tx + i, y + k, tz + j, log) } }
+    }
+    let top = y + tall - 1
+    p.layer(mut r, tx, top, tz, 2, 2, leaves, .All)
+    p.layer(mut r, tx, top + 1, tz, 3, 2, leaves, .All)
+    p.layer(mut r, tx, top + 2, tz, 2, 2, leaves, .All)
+    if r.one_in(2) { p.layer(mut r, tx, top + 3, tz, 0, 2, leaves, .All) }
+    // Short branches around the trunk.
+    for i in -1..3i32 { for j in -1..3i32 {
+        if (i >= 0 && i <= 1 && j >= 0 && j <= 1) || !r.one_in(3) { continue }
+        for k in 0..r.below(3) + 2 { p.log(x + i, top - k - 1, z + j, log) }
+        p.layer(mut r, x + i, top - 1, z + j, 2, 1, leaves, .All)
+        p.layer(mut r, x + i, top, z + j, 1, 1, leaves, .All)
+    } }
+    if log != BLOCK_PALE_OAK_LOG { return }
+    for i in -3..5i32 { for j in -3..5i32 {
+        let long = r.between(1, 4)
+        if !r.one_in(5) { continue }
+        let from = top + 1
+        while from > y + 2 && p.get(tx + i, from, tz + j) != leaves { from -= 1 }
+        for k in 1..long + 1 { if from > y + 2 { p.fill(tx + i, from - k, tz + j, BLOCK_PALE_HANGING_MOSS) } }
+    } }
+}
+
+priv fn Plot.cherry(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let tall = 7 + r.below(2)
+    let branches = r.between(1, 3)
+    let side = r.below(4).to_u64()
+    for i in 0..branches {
+        let way = match i { 0 => side, 1 => side ^ 1, _ => side ^ 2 }
+        let far = r.between(2, 4)
+        let from = tall - r.between(3, 4)
+        let end = tall - 1 + r.between(-1, 0)
+        let (bx, bz) = (x + STEP_X[way] * far, z + STEP_Z[way] * far)
+        for k in 1..far + 1 { p.log(x + STEP_X[way] * k, y + from, z + STEP_Z[way] * k, BLOCK_CHERRY_LOG) }
+        for k in from..end { p.log(bx, y + k, bz, BLOCK_CHERRY_LOG) }
+        p.blossom(mut r, bx, y + end, bz)
+    }
+    if branches != 2 { p.blossom(mut r, x, y + tall, z) }
+    p.trunk(x, y, z, if branches != 2 { tall } else { tall - 3 }, 1, BLOCK_CHERRY_LOG)
+}
+priv fn Plot.blossom(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let leaves = BLOCK_CHERRY_LEAVES
+    p.layer(mut r, x, y + 2, z, 2, 1, leaves, .All)
+    p.layer(mut r, x, y + 1, z, 3, 1, leaves, .All)
+    p.layer(mut r, x, y, z, 4, 1, leaves, .All)
+    p.layer(mut r, x, y - 1, z, 4, 1, leaves, .Some)
+    // Some of them hang down at the edge.
+    for i in -4..5i32 { for j in -4..5i32 {
+        let long = r.below(3)
+        if std.num.max(i.abs(), j.abs()) < 3 || (i.abs() == 4 && j.abs() == 4) || !r.one_in(3) { continue }
+        for k in 0..long { p.leaf(x + i, y - 2 - k, z + j, leaves) }
+    } }
+}
+
+priv fn Plot.mangrove(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32) {
+    let lift = r.between(2, 4)
+    let tall = 4 + r.below(4)
+    let base = y + lift
+    // Roots hold it above the mud.
+    for side in 0..4u64 {
+        let far = r.between(1, 3)
+        for k in 1..far + 1 { p.log(x + STEP_X[side] * k, base - k + 1, z + STEP_Z[side] * k, BLOCK_MANGROVE_ROOTS) }
+        let (rx, rz) = (x + STEP_X[side] * far, z + STEP_Z[side] * far)
+        for k in 0i32..12 {
+            let there = p.get(rx, base - far - k, rz)
+            if there == BLOCK_MUD { p.put(rx, base - far - k, rz, BLOCK_MUDDY_MANGROVE_ROOTS) }
+            else if there == AIR || there == BLOCK_WATER { p.put(rx, base - far - k, rz, BLOCK_MANGROVE_ROOTS) }
+            else { break }
+        }
+    }
+    for k in 0..lift { p.log(x, y + k, z, BLOCK_MANGROVE_ROOTS) }
+    let end = base + tall
+    p.layer(mut r, x, end - 2, z, 2, 1, BLOCK_MANGROVE_LEAVES, .Some)
+    p.layer(mut r, x, end - 1, z, 3, 1, BLOCK_MANGROVE_LEAVES, .All)
+    p.layer(mut r, x, end, z, 2, 1, BLOCK_MANGROVE_LEAVES, .Some)
+    p.layer(mut r, x, end + 1, z, 1, 1, BLOCK_MANGROVE_LEAVES, .All)
+    p.vines(mut r, x, end - 2, z, 2, 4)
+    for k in 0..tall { p.log(x, base + k, z, BLOCK_MANGROVE_LOG) }
+}
+
+priv fn Plot.mushroom(mut p: Plot, mut r: Random, x: i32, y: i32, z: i32, red: bool) {
+    let small = 4 + r.below(3)
+    let tall = if r.one_in(12) { small * 2 } else { small }
+    if red {
+        for k in tall - 3..tall + 1 {
+            let radius = if k < tall { 2i32 } else { 1 }
+            for i in -radius..radius + 1 { for j in -radius..radius + 1 {
+                if k >= tall || (i.abs() == radius) != (j.abs() == radius) { p.leaf(x + i, y + k, z + j, STATE_RED_CAP) }
+            } }
+        }
+    } else { p.layer(mut r, x, y + tall, z, 3, 1, STATE_BROWN_CAP, .All) }
+    for k in 0..tall { p.log(x, y + k, z, STATE_STEM) }
+}

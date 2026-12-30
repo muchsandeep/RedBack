@@ -1,0 +1,669 @@
+/// Boats and minecarts: getting on and off, rowing, falling, and rolling along rails.
+///
+/// Whoever sits in front in a boat moves it on their own device, as they walk, and the server passes
+/// that on. Everything else is worked out here.
+namespace redback
+
+@derive(Copy, std.Eq) pub enum RideKind { Boat, Cart }
+
+pub struct Ride {
+    pub kind: RideKind,
+    pub id: i64,
+    /// The wood of a boat, counted as clients do.
+    pub wood: u8,
+    /// The middle of its bottom, the speed in blocks per tick, and where it looks in degrees.
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub vx: f32 = 0.0,
+    pub vy: f32 = 0.0,
+    pub vz: f32 = 0.0,
+    pub yaw: f32,
+    pub chunk_x: i32 = 0,
+    pub chunk_z: i32 = 0,
+    /// The players on it, the one in front first.
+    pub riders: Vec<u64> = [],
+    pub track: Option<Track> = .None,
+    /// Blows it has taken. They wear off.
+    pub blows: i32 = 0,
+    /// It does nothing until it is touched. Looked at now and then.
+    pub resting: bool = false,
+    pub sent_x: f32 = 0.0,
+    pub sent_y: f32 = 0.0,
+    pub sent_z: f32 = 0.0,
+    pub sent_yaw: f32 = 0.0,
+}
+
+/// Where a cart is on the rails.
+@derive(Copy) pub struct Track {
+    x: i32,
+    y: i32,
+    z: i32,
+    /// How far it is through the rail, from 0 to 1, towards its first or its second end.
+    along: f32,
+    second: bool,
+    /// Blocks per tick. Never below zero.
+    speed: f32,
+}
+
+/// The number in the place of a kind that marks a ride among the creatures of a chunk.
+pub const RIDE_RECORD: u8 = 255
+priv const MOST_RIDES: u64 = 2000
+/// The square of the distance from which players get on.
+priv const MOUNT_REACH: f32 = 36.0
+priv const BLOWS: i32 = 40
+/// How much higher clients think the middle of a ride is, and how high the eyes of a rider are above that.
+priv const LIFT: f32 = 0.35
+priv const BOAT_SEAT: f32 = 0.87
+priv const CART_SEAT: f32 = 0.92
+/// A rider does not get further than this in one tick.
+priv const RIDE_LIMIT: f32 = 3.0
+priv const CART_SPEED: f32 = 0.4
+
+priv const WOODS: [str; 10] = ["oak_boat", "spruce_boat", "birch_boat", "jungle_boat", "acacia_boat", "dark_oak_boat", "mangrove_boat", "bamboo_raft", "cherry_boat", "pale_oak_boat"]
+
+/// The two ends of each shape of a rail: the side, and whether it goes up there.
+priv const ENDS_OF: [((u8, bool), (u8, bool)); 10] = [
+    ((2, false), (3, false)), ((4, false), (5, false)), ((4, false), (5, true)), ((5, false), (4, true)), ((3, false), (2, true)), ((2, false), (3, true)),
+    ((3, false), (5, false)), ((3, false), (4, false)), ((2, false), (4, false)), ((2, false), (5, false)),
+]
+pub fn is_rail(kind: Device) -> bool { match kind { .Rail | .PoweredRail | .DetectorRail | .ActivatorRail => true, _ => false } }
+
+priv fn Ride.actor(r: Ride) -> Actor {
+    let boat = r.kind == .Boat
+    Actor {
+        id: r.id, kind: if boat { "boat" } else { "minecart" }, x: r.x, y: r.y + LIFT, z: r.z, yaw: r.yaw, flags: STACKABLE, detail: if boat { .Boat(r.wood.to_i32()) } else { .None },
+        width: if boat { 1.4 } else { 0.98 }, height: if boat { 0.455 } else { 0.7 },
+    }
+}
+priv fn Ride.seats(r: Ride) -> u64 { if r.kind == .Boat { 2 } else { 1 } }
+/// The place of a seat, seen from the middle.
+priv fn Ride.seat(r: Ride, k: u64) -> (f32, f32, f32) { (if k == 0 { 0.0 } else { -0.7 }, if r.kind == .Boat { BOAT_SEAT } else { CART_SEAT }, 0.0) }
+
+pub fn Game.ride_with(g: Game, id: i64) -> Option<u64> { g.rides.find_index { r => r.id == id } }
+
+// Showing them.
+
+pub fn Game.show_ride(mut g: Game, i: u64, r: u64) {
+    g.players[i].out.add_actor(g.rides[r].actor())
+    for k in 0..g.rides[r].riders.len() {
+        let j = g.rides[r].riders[k]
+        if j == i || g.players[i].seen[j] { g.players[i].out.link(g.rides[r].id, if j == i { SELF } else { entity_of(j) }, if k == 0 { 1 } else { 2 }) }
+    }
+}
+/// Shows player `i` what player `j` sits on, once both are there.
+pub fn Game.show_seat(mut g: Game, i: u64, j: u64) {
+    if g.players[j].ride == 0 { return }
+    let r = g.ride_with(g.players[j].ride) ?? { return }
+    if g.sees(i, g.rides[r].chunk_x, g.rides[r].chunk_z) { g.players[i].out.link(g.rides[r].id, entity_of(j), if g.rides[r].riders[0] == j { 1 } else { 2 }) }
+}
+
+/// Tells everybody that a player got on, with 1 or 2 for the seat, or off, with 0.
+priv fn Game.show_link(mut g: Game, r: u64, i: u64, how: u8) {
+    let id = g.rides[r].id
+    let (x, z) = (g.rides[r].chunk_x, g.rides[r].chunk_z)
+    for j in 0..g.players.len() {
+        if g.players[j].stage != .Playing || !g.sees(j, x, z) { continue }
+        if j == i { g.players[j].out.link(id, SELF, how) } else if g.players[j].seen[i] { g.players[j].out.link(id, entity_of(i), how) }
+    }
+}
+
+priv fn Game.add_ride(mut g: Game, move r: Ride) -> u64 {
+    r.id = g.number()
+    r.chunk_x = column_of(r.x, r.y)
+    r.chunk_z = block_of(r.z) >> 4
+    r.sent_x = r.x
+    r.sent_y = r.y
+    r.sent_z = r.z
+    r.sent_yaw = r.yaw
+    g.rides.push(move r)
+    let n = g.rides.len() - 1
+    for i in 0..g.players.len() { if g.players[i].stage == .Playing && g.sees(i, g.rides[n].chunk_x, g.rides[n].chunk_z) { g.show_ride(i, n) } }
+    n
+}
+/// Removes a ride. The last one takes its index.
+priv fn Game.remove_ride(mut g: Game, r: u64) {
+    for i in g.rides[r].riders.clone() { g.get_off(i) }
+    let b = Buf.new()
+    b.remove_actor(g.rides[r].id)
+    g.show_chunk(g.rides[r].chunk_x, g.rides[r].chunk_z, .None, b)
+    let _ = try g.rides.swap_remove(r)
+}
+
+/// Notes where a ride is now and shows it to those who see that.
+priv fn Game.follow_ride(mut g: Game, r: u64) {
+    let x = column_of(g.rides[r].x, g.rides[r].y)
+    let z = block_of(g.rides[r].z) >> 4
+    let (old_x, old_z) = (g.rides[r].chunk_x, g.rides[r].chunk_z)
+    if x != old_x || z != old_z {
+        g.rides[r].chunk_x = x
+        g.rides[r].chunk_z = z
+        for i in 0..g.players.len() {
+            if g.players[i].stage != .Playing { continue }
+            let before = g.sees(i, old_x, old_z)
+            let now = g.sees(i, x, z)
+            if now && !before { g.show_ride(i, r) }
+            if before && !now { g.players[i].out.remove_actor(g.rides[r].id) }
+        }
+    }
+    let far = (g.rides[r].x - g.rides[r].sent_x).abs() + (g.rides[r].y - g.rides[r].sent_y).abs() + (g.rides[r].z - g.rides[r].sent_z).abs()
+    if far < 0.004 && (g.rides[r].yaw - g.rides[r].sent_yaw).abs() < 1.0 { return }
+    g.rides[r].sent_x = g.rides[r].x
+    g.rides[r].sent_y = g.rides[r].y
+    g.rides[r].sent_z = g.rides[r].z
+    g.rides[r].sent_yaw = g.rides[r].yaw
+    // Who rows a boat knows better.
+    let rower: Option<u64> = if g.rides[r].kind == .Boat && g.rides[r].riders.len() > 0 && g.players[g.rides[r].riders[0]].rows { .Some(g.rides[r].riders[0]) } else { .None }
+    let b = Buf.new()
+    b.walk_actor(g.rides[r].id, g.rides[r].x, g.rides[r].y + LIFT, g.rides[r].z, 0.0, g.rides[r].yaw, g.rides[r].yaw, g.rides[r].resting)
+    g.show_chunk(x, z, rower, b)
+}
+/// Takes the riders along.
+priv fn Game.carry_riders(mut g: Game, r: u64) {
+    for k in 0..g.rides[r].riders.len() {
+        let i = g.rides[r].riders[k]
+        let (back, up, _) = g.rides[r].seat(k)
+        let (dx, _, dz) = direction(0.0, g.rides[r].yaw - 90.0)
+        g.players[i].x = g.rides[r].x + dx * back
+        g.players[i].y = g.rides[r].y + LIFT + up
+        g.players[i].z = g.rides[r].z + dz * back
+        g.players[i].fall_from = g.players[i].y
+        g.players[i].moved = true
+        g.recenter(i, false)
+    }
+}
+
+// Placing them.
+
+pub fn Game.launch_boat(mut g: Game, i: u64, x: i32, y: i32, z: i32, face: u8) {
+    let name = g.items.of(g.players[i].items.held_stack().item).name.clone()
+    let wood = WOODS.find_index({ w => w == name }) ?? 0
+    let (px, py, pz) = if g.world.life.of(g.world.peek(x, y, z)).top == 0 { (x, y, z) } else { beside(x, y, z, face) }
+    if !realm.inside(py) || g.rides.len() >= MOST_RIDES || g.world.life.of(g.world.peek(px, py, pz)).top != 0 { return }
+    let r = Ride { kind: .Boat, id: 0, wood: wood.to_u8(), x: px.to_f32() + 0.5, y: py.to_f32() + if g.world.blocks.of(g.world.peek(px, py, pz)).water { 0.5 } else { 0.0 }, z: pz.to_f32() + 0.5, yaw: turned(g.players[i].yaw + 90.0) }
+    let _ = g.add_ride(move r)
+    g.spend(i, 0)
+}
+pub fn Game.place_cart(mut g: Game, i: u64, x: i32, y: i32, z: i32) {
+    if !is_rail(g.gadgets.kind(g.world.peek(x, y, z))) || g.rides.len() >= MOST_RIDES { return }
+    let r = Ride { kind: .Cart, id: 0, wood: 0, x: x.to_f32() + 0.5, y: y.to_f32() + 0.0625, z: z.to_f32() + 0.5, yaw: 0.0, track: .Some(Track { x, y, z, along: 0.5, second: true, speed: 0.0 }) }
+    let n = g.add_ride(move r)
+    g.settle_on_rail(n)
+    g.spend(i, 0)
+}
+
+/// A player hits a ride.
+pub fn Game.hit_ride(mut g: Game, i: u64, r: u64) {
+    let mode = g.players[i].mode
+    if mode == .Spectator || mode == .Adventure || square(g.players[i].x - g.rides[r].x, g.players[i].y - g.rides[r].y, g.players[i].z - g.rides[r].z) > MOUNT_REACH { return }
+    let held = g.players[i].items.held_stack().item
+    g.rides[r].blows += 10 * std.num.max(if held == 0 { 1 } else { g.items.of(held).attack.to_i32() }, 1)
+    let b = Buf.new()
+    b.actor_event(g.rides[r].id, HURT)
+    g.show_chunk(g.rides[r].chunk_x, g.rides[r].chunk_z, .None, b)
+    if g.rides[r].blows <= BLOWS && mode != .Creative { return }
+    let (x, y, z) = (g.rides[r].x, g.rides[r].y, g.rides[r].z)
+    let item = g.items.find(if g.rides[r].kind == .Boat { WOODS[g.rides[r].wood.to_u64()].clone() } else { "minecart" })
+    g.remove_ride(r)
+    if mode != .Creative { g.cast(g.items.stack(item, 1, 0), x, y + 0.25, z, 0.0, 0.2, 0.0, 10) }
+}
+
+// Getting on and off.
+
+pub fn Game.get_on(mut g: Game, i: u64, r: u64) {
+    if g.players[i].dead || g.players[i].mode == .Spectator || g.players[i].flags & SNEAKING != 0 || g.players[i].ride == g.rides[r].id { return }
+    if g.rides[r].riders.len() >= g.rides[r].seats() || square(g.players[i].x - g.rides[r].x, g.players[i].y - g.rides[r].y, g.players[i].z - g.rides[r].z) > MOUNT_REACH { return }
+    let id = g.rides[r].id
+    g.get_off(i)
+    g.wake_up(i)
+    g.close_window(i, true)
+    let k = g.rides[r].riders.len()
+    g.rides[r].riders.push(i)
+    g.rides[r].resting = false
+    g.players[i].ride = id
+    g.players[i].rows = false
+    g.players[i].teleporting = false
+    g.players[i].seat = .Some(g.rides[r].seat(k))
+    g.players[i].flags = (g.players[i].flags | RIDING) & ~(SPRINTING | SWIMMING)
+    g.show_riding(i)
+    g.show_link(r, i, if k == 0 { 1 } else { 2 })
+}
+/// Shows everybody how a player sits or stands.
+priv fn Game.show_riding(mut g: Game, i: u64) {
+    let seat = g.players[i].seat
+    g.players[i].out.player_seat(SELF, g.players[i].flags, g.players[i].air, seat)
+    let b = Buf.new()
+    b.player_seat(entity_of(i), g.players[i].flags, FULL_AIR, seat)
+    g.show(i, b)
+}
+
+/// Lets a player get off, if it sits on something.
+pub fn Game.get_off(mut g: Game, i: u64) {
+    let id = g.players[i].ride
+    if id == 0 { return }
+    g.players[i].ride = 0
+    g.players[i].seat = .None
+    g.players[i].rows = false
+    g.players[i].flags = g.players[i].flags & ~RIDING
+    let r = g.ride_with(id) ?? { return }
+    g.show_link(r, i, 0)
+    g.rides[r].riders.retain { j => j != i }
+    g.rides[r].resting = false
+    g.show_riding(i)
+    if g.rides[r].riders.len() > 0 {
+        // Who sat behind moves to the front.
+        let j = g.rides[r].riders[0]
+        g.players[j].seat = .Some(g.rides[r].seat(0))
+        g.show_link(r, j, 1)
+        g.show_riding(j)
+    }
+    if g.players[i].stage != .Playing || g.players[i].dead { return }
+    // Beside it where there is room, or above.
+    let (x, y, z) = (block_of(g.rides[r].x), block_of(g.rides[r].y + 0.3), block_of(g.rides[r].z))
+    let (px, py, pz) = (g.rides[r].x, g.rides[r].y + 0.6, g.rides[r].z)
+    for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+        let far: i32 = if g.rides[r].kind == .Boat { 2 } else { 1 }
+        let (nx, nz) = (x + dx * far, z + dz * far)
+        for h in [0i32, 1, -1] {
+            if g.top_at(nx, y + h, nz) == 0 && g.top_at(nx, y + h + 1, nz) == 0 && g.top_at(nx, y + h - 1, nz) > 0 {
+                px = nx.to_f32() + 0.5
+                py = (y + h).to_f32()
+                pz = nz.to_f32() + 0.5
+                break
+            }
+        }
+        if px != g.rides[r].x { break }
+    }
+    g.teleport(i, px, py + EYES, pz)
+}
+
+/// What a player on a ride does in one tick. `driven` says that the client moves the boat.
+pub fn Game.steer(mut g: Game, i: u64, x: f32, y: f32, z: f32, look: f32, ahead: f32, aside: f32, driven: bool, yaw: Option<f32>) {
+    let r = g.ride_with(g.players[i].ride) ?? {
+        g.players[i].ride = 0
+        return
+    }
+    if g.rides[r].riders[0] != i { return }
+    if g.rides[r].kind == .Cart {
+        if ahead > 0.0 { g.push_cart(r, look) }
+        return
+    }
+    g.players[i].rows = driven
+    if !driven {
+        // The client only says which way to row.
+        g.rides[r].yaw = turned(g.rides[r].yaw - aside * 3.0)
+        let (dx, _, dz) = direction(0.0, g.rides[r].yaw - 90.0)
+        let force: f32 = if g.rides[r].resting && ahead != 0.0 { 0.03 } else { 0.04 } * if ahead > 0.0 { 1.0 } else if ahead < 0.0 { -0.2 } else { 0.0 }
+        g.rides[r].vx += dx * force
+        g.rides[r].vz += dz * force
+        if ahead != 0.0 { g.rides[r].resting = false }
+        return
+    }
+    let bottom = y - BOAT_SEAT - LIFT
+    let (dx, dy, dz) = (x - g.rides[r].x, bottom - g.rides[r].y, z - g.rides[r].z)
+    let solid = g.world.blocks.of(g.world.peek(block_of(x), block_of(bottom + 0.4), block_of(z)))
+    if square(dx, dy, dz) > RIDE_LIMIT * RIDE_LIMIT || (solid.solid && solid.opaque) {
+        // Say where it really is.
+        g.players[i].out.walk_actor(g.rides[r].id, g.rides[r].x, g.rides[r].y + LIFT, g.rides[r].z, 0.0, g.rides[r].yaw, g.rides[r].yaw, true)
+        return
+    }
+    g.rides[r].x = x
+    g.rides[r].y = bottom
+    g.rides[r].z = z
+    g.rides[r].vx = dx
+    g.rides[r].vy = 0.0
+    g.rides[r].vz = dz
+    g.rides[r].yaw = turned(yaw ?? look + 90.0)
+}
+priv fn turned(yaw: f32) -> f32 { yaw - (yaw / 360.0).floor() * 360.0 }
+
+// Moving.
+
+pub fn Game.move_rides(mut g: Game) {
+    let r: u64 = 0
+    while r < g.rides.len() {
+        if g.move_ride(r) { r += 1 }
+    }
+}
+/// Moves a ride for one tick. Returns false when it is gone.
+priv fn Game.move_ride(mut g: Game, r: u64) -> bool {
+    if g.rides[r].blows > 0 { g.rides[r].blows -= 1 }
+    if g.rides[r].resting && (g.ticks + r) % 16 != 0 { return true }
+    if realm.lost(block_of(g.rides[r].y)) {
+        g.remove_ride(r)
+        return false
+    }
+    if g.world.loaded(g.rides[r].chunk_x, g.rides[r].chunk_z).is_none() { return true }
+    let rowed = g.rides[r].riders.len() > 0 && g.players[g.rides[r].riders[0]].rows
+    if !rowed {
+        if g.rides[r].kind == .Boat { g.float(r) } else if g.rides[r].track.is_some() { g.roll(r) } else { g.tumble(r) }
+    }
+    if g.rides[r].riders.len() > 0 { g.carry_riders(r) }
+    g.follow_ride(r)
+    true
+}
+
+priv fn Game.blocked(mut g: Game, x: f32, y: f32, z: f32) -> bool { g.top_at(block_of(x), block_of(y + 0.2), block_of(z)) > 4 }
+/// Moves a ride sideways, unless something is in its way.
+priv fn Game.slide(mut g: Game, r: u64, half: f32) {
+    let (x, y, z, vx, vz) = (g.rides[r].x, g.rides[r].y, g.rides[r].z, g.rides[r].vx, g.rides[r].vz)
+    if vx != 0.0 { if g.blocked(x + vx + if vx > 0.0 { half } else { -half }, y, z) { g.rides[r].vx = 0.0 } else { g.rides[r].x += vx } }
+    if vz != 0.0 { if g.blocked(g.rides[r].x, y, z + vz + if vz > 0.0 { half } else { -half }) { g.rides[r].vz = 0.0 } else { g.rides[r].z += vz } }
+}
+/// Lets a ride fall. Returns whether it stands on something.
+priv fn Game.sink(mut g: Game, r: u64) -> bool {
+    let vy = std.num.max(g.rides[r].vy - 0.04, -1.5)
+    let to = g.rides[r].y + vy
+    let (x, z) = (block_of(g.rides[r].x), block_of(g.rides[r].z))
+    let top = g.top_at(x, block_of(to), z).to_f32() / 16.0 + to.floor()
+    if vy <= 0.0 && to < top && g.rides[r].y >= top - 0.5 {
+        g.rides[r].y = top
+        g.rides[r].vy = 0.0
+        return true
+    }
+    g.rides[r].y = to
+    g.rides[r].vy = vy
+    false
+}
+
+/// A boat that nobody rows, or whose rower leaves that to the server.
+priv fn Game.float(mut g: Game, r: u64) {
+    let (x, y, z) = (block_of(g.rides[r].x), g.rides[r].y, block_of(g.rides[r].z))
+    let here = g.world.blocks.of(g.world.peek(x, block_of(y), z))
+    let above = g.world.blocks.of(g.world.peek(x, block_of(y) + 1, z))
+    let drag: f32 = 0.9
+    let still = false
+    if here.water {
+        let level = y.floor() + if above.water { 1.0 } else { 0.55 }
+        let lift = (level - y) * 0.2
+        g.rides[r].vy = std.num.min(std.num.max(g.rides[r].vy * 0.6 + lift * 0.4, -0.2), 0.12)
+        g.rides[r].y += g.rides[r].vy
+        still = (level - y).abs() < 0.01 && g.rides[r].vy.abs() < 0.01
+    } else {
+        still = g.sink(r)
+        if still { drag = 0.6 }
+    }
+    g.slide(r, 0.7)
+    g.rides[r].vx *= drag
+    g.rides[r].vz *= drag
+    g.rides[r].resting = still && g.rides[r].vx.abs() + g.rides[r].vz.abs() < 0.003
+    if g.rides[r].resting {
+        g.rides[r].vx = 0.0
+        g.rides[r].vz = 0.0
+    }
+}
+/// A cart beside the rails.
+priv fn Game.tumble(mut g: Game, r: u64) {
+    let still = g.sink(r)
+    g.slide(r, 0.45)
+    let drag: f32 = if still { 0.5 } else { 0.95 }
+    g.rides[r].vx *= drag
+    g.rides[r].vz *= drag
+    let (x, y, z) = (block_of(g.rides[r].x), block_of(g.rides[r].y + 0.1), block_of(g.rides[r].z))
+    if is_rail(g.gadgets.kind(g.world.peek(x, y, z))) {
+        let speed = g.rides[r].vx.hypot(g.rides[r].vz)
+        let (first, second) = ENDS_OF[g.gadgets.of(g.world.peek(x, y, z)).level.to_u64()]
+        let (ax, az) = edge(first.0)
+        let (bx, bz) = edge(second.0)
+        g.rides[r].track = .Some(Track { x, y, z, along: 0.5, second: g.rides[r].vx * (bx - ax) + g.rides[r].vz * (bz - az) >= 0.0, speed: std.num.min(speed, CART_SPEED) })
+        return
+    }
+    g.rides[r].resting = still && g.rides[r].vx.abs() + g.rides[r].vz.abs() < 0.003
+}
+
+/// The middle of a side of a block, seen from the middle of the block.
+priv fn edge(side: u8) -> (f32, f32) { (SIDES[side.to_u64()].0.to_f32() * 0.5, SIDES[side.to_u64()].2.to_f32() * 0.5) }
+
+/// A rider pushes the cart where it looks.
+priv fn Game.push_cart(mut g: Game, r: u64, look: f32) {
+    let .Some(t) = g.rides[r].track else { return }
+    let (dx, _, dz) = direction(0.0, look)
+    let (hx, hz) = g.heading_of(t)
+    let with = dx * hx + dz * hz
+    g.rides[r].resting = false
+    if t.speed < 0.01 && with < 0.0 {
+        t.second = !t.second
+        t.along = 1.0 - t.along
+        t.speed = 0.02
+    } else if with > 0.0 && t.speed < 0.1 { t.speed += 0.02 } else if with < 0.0 { t.speed = std.num.max(t.speed - 0.02, 0.0) }
+    g.rides[r].track = .Some(t)
+}
+/// The direction in which a cart rolls, with length 1 or less.
+priv fn Game.heading_of(mut g: Game, t: Track) -> (f32, f32) {
+    let d = g.gadgets.of(g.world.peek(t.x, t.y, t.z))
+    if !is_rail(d.kind) { return (0.0, 0.0) }
+    let (first, second) = ENDS_OF[d.level.to_u64()]
+    let (ax, az) = edge(if t.second { first.0 } else { second.0 })
+    let (bx, bz) = edge(if t.second { second.0 } else { first.0 })
+    (bx - ax, bz - az)
+}
+
+/// Rolls a cart along the rails for one tick.
+priv fn Game.roll(mut g: Game, r: u64) {
+    let .Some(t) = g.rides[r].track else { return }
+    let d = g.gadgets.of(g.world.peek(t.x, t.y, t.z))
+    if !is_rail(d.kind) {
+        g.derail(r, t, 0.0, 0.0)
+        return
+    }
+    let (first, second) = ENDS_OF[d.level.to_u64()]
+    let to = if t.second { second } else { first }
+    let from = if t.second { first } else { second }
+    // Down is faster than up.
+    if to.1 { t.speed -= 0.0078125 } else if from.1 { t.speed += 0.0078125 }
+    if t.speed < 0.0 {
+        t.speed = -t.speed
+        t.second = !t.second
+        t.along = 1.0 - t.along
+    }
+    t.speed *= if g.rides[r].riders.len() > 0 { 0.997 } else { 0.98 }
+    match d.kind {
+        .PoweredRail => {
+            if d.power == 0 { t.speed = if t.speed < 0.03 { 0.0 } else { t.speed * 0.5 } } else if t.speed > 0.005 { t.speed += 0.06 } else { t = g.kick_off(t) }
+        },
+        .DetectorRail => if d.power == 0 { g.pass_over(t.x, t.y, t.z, d) },
+        .ActivatorRail => if d.power > 0 && g.rides[r].riders.len() > 0 { for i in g.rides[r].riders.clone() { g.get_off(i) } },
+        _ => {},
+    }
+    if t.speed > CART_SPEED { t.speed = CART_SPEED }
+    if t.speed < 0.002 && !to.1 && !from.1 { t.speed = 0.0 }
+    let left = t.speed
+    let steps: u32 = 0
+    while left > 0.0 && steps < 4 {
+        steps += 1
+        if t.along + left < 1.0 {
+            t.along += left
+            break
+        }
+        left -= 1.0 - t.along
+        let .Some(next) = g.next_rail(t) else {
+            let (hx, hz) = g.heading_of(t)
+            let now = g.gadgets.of(g.world.peek(t.x, t.y, t.z)).level.to_u64()
+            let out = if t.second { ENDS_OF[now].1 } else { ENDS_OF[now].0 }
+            let (nx, ny, nz) = beside(t.x, t.y + if out.1 { 1 } else { 0 }, t.z, out.0)
+            if g.top_at(nx, ny, nz) > 8 {
+                // It stops at a wall.
+                t.along = 0.99
+                t.speed = 0.0
+                break
+            }
+            t.along = 1.0
+            g.derail(r, t, hx, hz)
+            return
+        }
+        t = next
+    }
+    g.rides[r].track = .Some(t)
+    g.rides[r].resting = t.speed == 0.0 && d.kind != .PoweredRail
+    g.settle_on_rail(r)
+}
+/// A powered rail pushes a cart that stands on it away from a wall.
+priv fn Game.kick_off(mut g: Game, t: Track) -> Track {
+    let (first, second) = ENDS_OF[g.gadgets.of(g.world.peek(t.x, t.y, t.z)).level.to_u64()]
+    for (end, towards_second) in [(first, true), (second, false)] {
+        let (nx, ny, nz) = beside(t.x, t.y, t.z, end.0)
+        let wall = g.world.peek(nx, ny, nz)
+        if !end.1 && g.world.blocks.of(wall).solid && g.world.blocks.of(wall).opaque { return Track { along: if t.second == towards_second { t.along } else { 1.0 - t.along }, second: towards_second, speed: 0.02, ..t } }
+    }
+    t
+}
+
+/// The rail where a cart comes to, at its beginning.
+priv fn Game.next_rail(mut g: Game, t: Track) -> Option<Track> {
+    let shape = ENDS_OF[g.gadgets.of(g.world.peek(t.x, t.y, t.z)).level.to_u64()]
+    let (side, up) = if t.second { shape.1 } else { shape.0 }
+    let (nx, ny, nz) = beside(t.x, t.y + if up { 1 } else { 0 }, t.z, side)
+    for h in 0..if up { 1i32 } else { 2i32 } {
+        let d = g.gadgets.of(g.world.peek(nx, ny - h, nz))
+        if !is_rail(d.kind) { continue }
+        let (first, second) = ENDS_OF[d.level.to_u64()]
+        let back = side ^ 1
+        // One below has to come up to here.
+        let there = Track { x: nx, y: ny - h, z: nz, along: 0.0, second: true, speed: t.speed }
+        if first.0 == back && first.1 == (h == 1) { return .Some(there) }
+        if second.0 == back && second.1 == (h == 1) { return .Some(Track { second: false, ..there }) }
+        if h == 0 && !up { return .None }
+    }
+    .None
+}
+
+/// Puts a cart where its place on the rails says.
+priv fn Game.settle_on_rail(mut g: Game, r: u64) {
+    let .Some(t) = g.rides[r].track else { return }
+    let d = g.gadgets.of(g.world.peek(t.x, t.y, t.z))
+    if !is_rail(d.kind) { return }
+    let shape = ENDS_OF[d.level.to_u64()]
+    let (from, to) = if t.second { (shape.0, shape.1) } else { (shape.1, shape.0) }
+    let (ax, az) = edge(from.0)
+    let (bx, bz) = edge(to.0)
+    // Through the middle, or around it in a curve.
+    let straight = from.0 ^ 1 == to.0
+    let (px, pz) = if straight { (ax + (bx - ax) * t.along, az + (bz - az) * t.along) } else {
+        let (u, v) = ((1.0 - t.along) * (1.0 - t.along), t.along * t.along)
+        (ax * u + bx * v, az * u + bz * v)
+    }
+    let height = if to.1 { t.along } else if from.1 { 1.0 - t.along } else { 0.0 }
+    g.rides[r].x = t.x.to_f32() + 0.5 + px
+    g.rides[r].y = t.y.to_f32() + 0.0625 + height
+    g.rides[r].z = t.z.to_f32() + 0.5 + pz
+    // Which way round does not matter for a cart, so it never has to turn by more than a quarter.
+    let yaw = turned((bz - az).atan2(bx - ax) * 57.29578)
+    let off = turned(yaw - g.rides[r].yaw)
+    g.rides[r].yaw = if off > 90.0 && off < 270.0 { turned(yaw + 180.0) } else { yaw }
+}
+/// Lets a cart leave the rails in the direction it had.
+priv fn Game.derail(mut g: Game, r: u64, t: Track, hx: f32, hz: f32) {
+    g.rides[r].track = .None
+    g.rides[r].resting = false
+    g.rides[r].vx = hx * t.speed
+    g.rides[r].vy = 0.0
+    g.rides[r].vz = hz * t.speed
+    g.rides[r].x += hx * 0.05
+    g.rides[r].z += hz * 0.05
+}
+
+// Rails.
+
+/// Lets a rail find out how it lies between others, and tells those.
+pub fn Game.lay_rail(mut g: Game, x: i32, y: i32, z: i32) {
+    g.shape_rail(x, y, z)
+    for side in 2..6u8 { for h in -1i32..2 {
+        let (nx, ny, nz) = beside(x, y + h, z, side)
+        if is_rail(g.gadgets.kind(g.world.peek(nx, ny, nz))) && !g.joined(nx, ny, nz) { g.shape_rail(nx, ny, nz) }
+    } }
+    if g.gadgets.kind(g.world.peek(x, y, z)) != .Rail { g.spark(x, y, z, false) }
+}
+/// Whether both ends of a rail lead to rails that lead back.
+priv fn Game.joined(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    let t = Track { x, y, z, along: 0.0, second: false, speed: 0.0 }
+    g.next_rail(t).is_some() && g.next_rail(Track { second: true, ..t }).is_some()
+}
+/// Turns a rail towards its neighbours.
+priv fn Game.shape_rail(mut g: Game, x: i32, y: i32, z: i32) {
+    let block = g.world.block(x, y, z)
+    let d = g.gadgets.of(block)
+    // For each side: whether there is a rail that has an end left for this one, and whether it is higher.
+    let there: [bool; 6] = [false; 6]
+    let higher: [bool; 6] = [false; 6]
+    for side in 2..6u8 { for h in [0i32, 1, -1] {
+        let (nx, ny, nz) = beside(x, y + h, z, side)
+        if there[side.to_u64()] || !is_rail(g.gadgets.kind(g.world.peek(nx, ny, nz))) { continue }
+        if g.leads_to(nx, ny, nz, side ^ 1, -h) || !g.joined(nx, ny, nz) {
+            there[side.to_u64()] = true
+            higher[side.to_u64()] = h == 1
+        }
+    } }
+    let along_z = there[2] || there[3]
+    let along_x = there[4] || there[5]
+    let curves = d.kind == .Rail
+    let shape: u64 = if along_z && along_x && curves && !(there[2] && there[3]) && !(there[4] && there[5]) {
+        match (there[3], there[5]) { (true, true) => 6, (true, false) => 7, (false, false) => 8, _ => 9 }
+    } else if along_x && !(along_z && there[2] && there[3]) { if higher[5] { 2 } else if higher[4] { 3 } else { 1 } }
+        else if along_z { if higher[2] { 4 } else if higher[3] { 5 } else { 0 } } else { d.level.to_u64() }
+    let to = d.links[shape]
+    if to != block { g.change_block(x, y, z, to) }
+}
+/// Whether a rail has an end on a side, at a height seen from there.
+priv fn Game.leads_to(mut g: Game, x: i32, y: i32, z: i32, side: u8, h: i32) -> bool {
+    let (a, b) = ENDS_OF[g.gadgets.of(g.world.peek(x, y, z)).level.to_u64()]
+    for end in [a, b] { if end.0 == side && (h == 1) == end.1 { return true } }
+    false
+}
+
+/// Whether a powered or an activator rail gets a signal, itself or along up to eight others.
+pub fn Game.rail_powered(mut g: Game, x: i32, y: i32, z: i32, kind: Device) -> bool {
+    if g.signal_at(x, y, z, NO_SIDE, true) > 0 { return true }
+    for second in [false, true] {
+        let t = Track { x, y, z, along: 0.0, second, speed: 0.0 }
+        for _ in 0..8u32 {
+            let .Some(next) = g.next_rail(t) else { break }
+            if g.gadgets.kind(g.world.peek(next.x, next.y, next.z)) != kind { break }
+            if g.signal_at(next.x, next.y, next.z, NO_SIDE, true) > 0 { return true }
+            t = next
+        }
+    }
+    false
+}
+/// Changes the power of a rail, and lets those next to it look again.
+pub fn Game.switch_rail(mut g: Game, x: i32, y: i32, z: i32, d: Gadget, on: bool) {
+    g.alter(x, y, z, d.links[if on { 11 } else { 10 }])
+    for second in [false, true] {
+        if g.next_rail(Track { x, y, z, along: 0.0, second, speed: 0.0 }) is .Some(n) { g.spark(n.x, n.y, n.z, true) }
+    }
+    // Carts that wait there go on.
+    for r in 0..g.rides.len() { if g.rides[r].track is .Some(t) && t.x == x && t.y == y && t.z == z { g.rides[r].resting = false } }
+}
+
+/// A cart comes to a detector rail.
+priv fn Game.pass_over(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    g.flip(x, y, z, d.links[11])
+    g.updates.add(.Soon, x, y, z, g.ticks)
+}
+/// Looks whether a cart is still on a detector rail.
+pub fn Game.watch_rail(mut g: Game, x: i32, y: i32, z: i32, d: Gadget) {
+    let there = g.rides.any { r => r.track is .Some(t) && t.x == x && t.y == y && t.z == z }
+    if there { g.updates.add(.Soon, x, y, z, g.ticks) } else if d.power > 0 { g.flip(x, y, z, d.links[10]) }
+}
+
+// Saving. Rides are saved among the creatures of their chunk.
+
+pub fn Ride.save(r: Ride, mut b: Buf) {
+    b.u8(RIDE_RECORD)
+    b.u8(0)
+    b.u8(if r.kind == .Boat { 0 } else { 1 })
+    b.u8(r.wood)
+    for v in [r.x, r.y, r.z, 0.0, r.yaw] { b.f32(v) }
+    b.zeros(20)
+}
+pub fn Game.restore_ride(mut g: Game, kind: u8, wood: u8, x: f32, y: f32, z: f32, yaw: f32) {
+    if g.rides.len() >= MOST_RIDES || wood.to_u64() >= WOODS.len() { return }
+    let _ = g.add_ride(Ride { kind: if kind == 0 { .Boat } else { .Cart }, id: 0, wood, x, y, z, yaw })
+}
+/// Removes the rides of a chunk that is not needed any more.
+pub fn Game.see_off_rides(mut g: Game, x: i32, z: i32) {
+    let r = g.rides.len()
+    while r > 0 {
+        r -= 1
+        if g.rides[r].chunk_x == x && g.rides[r].chunk_z == z { g.remove_ride(r) }
+    }
+}

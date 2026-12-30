@@ -1,0 +1,104 @@
+/// The functions of OpenSSL 3 that RedBack calls. Nothing outside `redback.crypto` uses them.
+/// Where a result is not optional, OpenSSL only returns nothing when there is no memory left, and
+/// then the program stops.
+namespace redback.crypto
+
+@derive(Copy) @repr(transparent) pub struct Hash { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Pkey { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct PkeyCtx { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct HashCtx { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct BioMethod { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Bio { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Cert { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Name { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Number { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Time { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Method { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Ctx { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Ssl { priv raw: u64 }
+
+/// Where `EVP_PKEY_keygen` puts the key it made.
+@derive(Copy) @repr(C) pub struct PkeyOut { priv key: u64 }
+
+pub shareable extern service OpenSsl {
+    fn random(@ptr mut out: [u8], len: i32) -> i32 = "RAND_bytes"
+    fn clear_errors() = "ERR_clear_error"
+
+    fn sha1() -> Hash = "EVP_sha1"
+    fn sha256() -> Hash = "EVP_sha256"
+    fn sha384() -> Hash = "EVP_sha384"
+    fn md5() -> Hash = "EVP_md5"
+    fn digest(data: [u8], @ptr mut out: [u8], size: Option<std.ffi.MutPtr<u32>>, hash: Hash, engine: Option<Bio>) -> i32 = "EVP_Digest"
+    fn hmac(hash: Hash, @ptr key: [u8], key_len: i32, data: [u8], @ptr mut out: [u8], size: Option<std.ffi.MutPtr<u32>>) -> Option<Hash> = "HMAC"
+
+    fn key_ctx(id: i32, engine: Option<Bio>) -> PkeyCtx = "EVP_PKEY_CTX_new_id"
+    fn key_ctx_free(ctx: PkeyCtx) = "EVP_PKEY_CTX_free"
+    fn keygen_init(ctx: PkeyCtx) -> i32 = "EVP_PKEY_keygen_init"
+    fn key_ctx_set(ctx: PkeyCtx, name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "EVP_PKEY_CTX_ctrl_str"
+    fn keygen(ctx: PkeyCtx, mut out: PkeyOut) -> i32 = "EVP_PKEY_keygen"
+    fn key_free(key: Pkey) = "EVP_PKEY_free"
+    fn key_kind(key: Pkey) -> i32 = "EVP_PKEY_get_base_id"
+    fn key_bits(key: Pkey) -> i32 = "EVP_PKEY_get_bits"
+    fn key_eq(a: Pkey, b: Pkey) -> i32 = "EVP_PKEY_eq"
+    fn key_read(bio: Bio, key: Option<Bio>) -> Option<Pkey> = "d2i_PUBKEY_bio"
+    fn key_write(bio: Bio, key: Pkey) -> i32 = "i2d_PUBKEY_bio"
+    fn pem_read(bio: Bio, key: Option<Bio>, callback: Option<Bio>, arg: Option<Bio>) -> Option<Pkey> = "PEM_read_bio_PrivateKey"
+    fn pem_write(bio: Bio, key: Pkey, cipher: Option<Bio>, pass: Option<Bio>, len: i32, callback: Option<Bio>, arg: Option<Bio>) -> i32 = "PEM_write_bio_PrivateKey"
+
+    fn hash_ctx() -> HashCtx = "EVP_MD_CTX_new"
+    fn hash_ctx_free(ctx: HashCtx) = "EVP_MD_CTX_free"
+    fn sign_init(ctx: HashCtx, pctx: Option<Bio>, hash: Hash, engine: Option<Bio>, key: Pkey) -> i32 = "EVP_DigestSignInit"
+    fn sign(ctx: HashCtx, @ptr mut sig: [u8], mut sig_len: u64, data: [u8]) -> i32 = "EVP_DigestSign"
+    fn verify_init(ctx: HashCtx, pctx: Option<Bio>, hash: Hash, engine: Option<Bio>, key: Pkey) -> i32 = "EVP_DigestVerifyInit"
+    fn verify(ctx: HashCtx, sig: [u8], data: [u8]) -> i32 = "EVP_DigestVerify"
+
+    fn bio_mem() -> BioMethod = "BIO_s_mem"
+    fn bio_new(method: BioMethod) -> Bio = "BIO_new"
+    fn bio_free(bio: Bio) -> i32 = "BIO_free"
+    fn bio_ctrl(bio: Bio, cmd: i32, arg: i64, ptr: Option<Bio>) -> i64 = "BIO_ctrl"
+    fn bio_read(bio: Bio, @ptr mut out: [u8], max: i32) -> i32 = "BIO_read"
+    fn bio_write(bio: Bio, @ptr data: [u8], len: i32) -> i32 = "BIO_write"
+
+    fn cert_new() -> Cert = "X509_new"
+    fn cert_free(cert: Cert) = "X509_free"
+    fn cert_version(cert: Cert, version: i64) -> i32 = "X509_set_version"
+    fn cert_serial(cert: Cert) -> Number = "X509_get_serialNumber"
+    fn number_set(number: Number, v: i64) -> i32 = "ASN1_INTEGER_set"
+    fn cert_not_before(cert: Cert) -> Time = "X509_getm_notBefore"
+    fn cert_not_after(cert: Cert) -> Time = "X509_getm_notAfter"
+    fn time_adj(time: Time, seconds: i64) -> Option<Time> = "X509_gmtime_adj"
+    fn cert_key(cert: Cert, key: Pkey) -> i32 = "X509_set_pubkey"
+    fn cert_subject(cert: Cert) -> Name = "X509_get_subject_name"
+    fn name_add(name: Name, field: std.ffi.CStr, kind: i32, value: std.ffi.CStr, len: i32, at: i32, set: i32) -> i32 = "X509_NAME_add_entry_by_txt"
+    fn cert_issuer(cert: Cert, name: Name) -> i32 = "X509_set_issuer_name"
+    fn cert_sign(cert: Cert, key: Pkey, hash: Hash) -> i32 = "X509_sign"
+    fn cert_digest(cert: Cert, hash: Hash, @ptr mut out: [u8], size: Option<std.ffi.MutPtr<u32>>) -> i32 = "X509_digest"
+
+    fn dtls_client() -> Method = "DTLS_client_method"
+    fn ctx_new(method: Method) -> Ctx = "SSL_CTX_new"
+    fn ctx_free(ctx: Ctx) = "SSL_CTX_free"
+    fn ctx_ctrl(ctx: Ctx, cmd: i32, arg: i64, ptr: Option<Bio>) -> i64 = "SSL_CTX_ctrl"
+    fn ctx_cert(ctx: Ctx, cert: Cert) -> i32 = "SSL_CTX_use_certificate"
+    fn ctx_key(ctx: Ctx, key: Pkey) -> i32 = "SSL_CTX_use_PrivateKey"
+    fn ctx_ciphers(ctx: Ctx, list: std.ffi.CStr) -> i32 = "SSL_CTX_set_cipher_list"
+    fn ctx_srtp(ctx: Ctx, profiles: std.ffi.CStr) -> i32 = "SSL_CTX_set_tlsext_use_srtp"
+    fn tls_client() -> Method = "TLS_client_method"
+    fn ctx_verify(ctx: Ctx, mode: i32, callback: Option<Bio>) = "SSL_CTX_set_verify"
+    fn ctx_default_roots(ctx: Ctx) -> i32 = "SSL_CTX_set_default_verify_paths"
+    fn ctx_roots(ctx: Ctx, file: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file"
+    fn ssl_host(s: Ssl, host: std.ffi.CStr) -> i32 = "SSL_set1_host"
+    fn ssl_name(s: Ssl, cmd: i32, arg: i64, host: std.ffi.CStr) -> i64 = "SSL_ctrl"
+    fn ssl_verified(s: Ssl) -> i64 = "SSL_get_verify_result"
+    fn ssl_new(ctx: Ctx) -> Ssl = "SSL_new"
+    fn ssl_free(s: Ssl) = "SSL_free"
+    fn ssl_bio(s: Ssl, r: Bio, w: Bio) = "SSL_set_bio"
+    fn ssl_options(s: Ssl, options: u64) -> u64 = "SSL_set_options"
+    fn ssl_ctrl(s: Ssl, cmd: i32, arg: i64, ptr: Option<Bio>) -> i64 = "SSL_ctrl"
+    fn ssl_connect_state(s: Ssl) = "SSL_set_connect_state"
+    fn ssl_handshake(s: Ssl) -> i32 = "SSL_do_handshake"
+    fn ssl_read(s: Ssl, @ptr mut out: [u8], max: i32) -> i32 = "SSL_read"
+    fn ssl_write(s: Ssl, @ptr data: [u8], len: i32) -> i32 = "SSL_write"
+    fn ssl_error(s: Ssl, ret: i32) -> i32 = "SSL_get_error"
+    fn ssl_shutdown(s: Ssl) -> i32 = "SSL_shutdown"
+    fn ssl_peer_cert(s: Ssl) -> Option<Cert> = "SSL_get1_peer_certificate"
+}

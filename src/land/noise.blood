@@ -1,0 +1,481 @@
+/// Seeded random numbers and gradient noise, the raw material of the terrain. They give the same
+/// numbers as the game does, so that the same seed makes the same land.
+namespace redback
+
+/// The random numbers behind the shape of the land (Xoroshiro128++).
+@derive(Copy) pub struct Xoro { a: u64, b: u64 }
+
+priv fn turn_bits(v: u64, n: u32) -> u64 { v << n | v >> (64 - n) }
+
+@overflow(wrap) pub fn Xoro.new(seed: u64) -> Xoro {
+    let a = seed ^ 0x6A09_E667_F3BC_C909
+    Xoro { a: mix(a), b: mix(a + 0x9E37_79B9_7F4A_7C15) }
+}
+@overflow(wrap) pub fn Xoro.next(mut r: Xoro) -> u64 {
+    let (a, b) = (r.a, r.b ^ r.a)
+    let n = turn_bits(a + r.b, 17) + a
+    r.a = turn_bits(a, 49) ^ b ^ b << 21
+    r.b = turn_bits(b, 28)
+    n
+}
+pub fn Xoro.below(mut r: Xoro, n: i32) -> i32 {
+    let bound = n.to_u64()
+    let m = (r.next() & 0xFFFF_FFFF) * bound
+    if m & 0xFFFF_FFFF < bound {
+        let least = (0x1_0000_0000 - bound) % bound
+        while m & 0xFFFF_FFFF < least { m = (r.next() & 0xFFFF_FFFF) * bound }
+    }
+    (m >> 32).to_i32()
+}
+pub fn Xoro.between(mut r: Xoro, low: i32, high: i32) -> i32 { low + r.below(high - low + 1) }
+pub fn Xoro.coin(mut r: Xoro) -> bool { r.next() & 1 != 0 }
+pub fn Xoro.unit(mut r: Xoro) -> f64 { (r.next() >> 11).to_f64() / 9007199254740992.0 }
+/// The same with fewer digits.
+pub fn Xoro.short(mut r: Xoro) -> f64 { (r.next() >> 40).to_f64() / 16777216.0 }
+/// Starts a family of sequences, one for every place or name.
+pub fn Xoro.family(mut r: Xoro) -> Family {
+    let a = r.next()
+    Family { a, b: r.next() }
+}
+
+@derive(Copy) pub struct Family { a: u64, b: u64 }
+
+/// The number that the game derives from a position.
+@overflow(wrap) pub fn position_seed(x: i32, y: i32, z: i32) -> u64 {
+    let v = (x * 3129871).to_i64() ^ z.to_i64() * 116129781 ^ y.to_i64()
+    ((v * v * 42317861 + v * 11) >> 16).to_u64()
+}
+pub fn Family.at(f: Family, x: i32, y: i32, z: i32) -> Xoro { Xoro { a: position_seed(x, y, z) ^ f.a, b: f.b } }
+/// The sequence that belongs to the hash of a name.
+pub fn Family.named(f: Family, hash: (u64, u64)) -> Xoro { Xoro { a: hash.0 ^ f.a, b: hash.1 ^ f.b } }
+
+/// The random numbers of Java's library, which carve caves and choose buildings.
+@derive(Copy) pub struct Java { state: u64 }
+
+pub fn Java.new(seed: u64) -> Java { Java { state: (seed ^ 0x5_DEEC_E66D) & 0xFFFF_FFFF_FFFF } }
+/// The numbers that belong to a position.
+pub fn Java.at(x: i32, y: i32, z: i32) -> Java { Java.new(position_seed(x, y, z)) }
+
+@overflow(wrap) pub fn Java.bits(mut r: Java, n: u32) -> i32 {
+    r.state = (r.state * 0x5_DEEC_E66D + 11) & 0xFFFF_FFFF_FFFF
+    (r.state >> (48 - n)).to_u32().to_i32()
+}
+@overflow(wrap) pub fn Java.long(mut r: Java) -> u64 {
+    let high = r.bits(32).to_i64()
+    ((high << 32) + r.bits(32).to_i64()).to_u64()
+}
+pub fn Java.coin(mut r: Java) -> bool { r.bits(1) != 0 }
+pub fn Java.below(mut r: Java, n: i32) -> i32 {
+    if n & n - 1 == 0 { return (n.to_i64() * r.bits(31).to_i64() >> 31).to_i32() }
+    while true {
+        let v = r.bits(31)
+        let rest = v % n
+        if v.to_i64() - rest.to_i64() + n.to_i64() - 1 <= 2147483647 { return rest }
+    }
+    0
+}
+pub fn Java.between(mut r: Java, low: i32, high: i32) -> i32 { low + r.below(high - low + 1) }
+pub fn Java.short(mut r: Java) -> f32 { r.bits(24).to_f32() / 16777216.0 }
+pub fn Java.span(mut r: Java, low: f32, high: f32) -> f32 { r.short() * (high - low) + low }
+pub fn Java.unit(mut r: Java) -> f64 {
+    let high = r.bits(26).to_i64()
+    ((high << 27) + r.bits(27).to_i64()).to_f64() / 9007199254740992.0
+}
+
+/// The number that Java gives a text.
+@overflow(wrap) priv fn java_hash(text: str) -> u64 {
+    let h: i32 = 0
+    for i in 0..text.len() { h = h * 31 + text.byte(i).to_i32() }
+    h.to_i64().to_u64()
+}
+
+// Layers.
+
+@inline pub fn blend(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+@inline priv fn fade(t: f64) -> f64 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+/// Keeps coordinates small without changing the noise, which repeats.
+@inline priv fn wrap_around(v: f64) -> f64 { v - (v / 33554432.0 + 0.5).floor() * 33554432.0 }
+
+/// The twelve directions of the slopes, four of them twice.
+priv const SLOPE_X: [f64; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+priv const SLOPE_Y: [f64; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+priv const SLOPE_Z: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+
+/// One layer of gradient noise: an offset and the numbers 0 to 255 in a random order, twice.
+pub struct Layer { x: f64, y: f64, z: f64, order: [u8; 512] }
+
+/// Makes a layer from a source of random numbers.
+priv fn Layer.shuffled(x: f64, y: f64, z: f64, below: |i32| -> i32) -> Layer {
+    let order: [u8; 512] = [0; 512]
+    for i in 0..256u64 { order[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = i + below(256 - i.to_i32()).to_u64()
+        let v = order[i]
+        order[i] = order[j]
+        order[j] = v
+    }
+    for i in 0..256u64 { order[i + 256] = order[i] }
+    Layer { x: x * 256.0, y: y * 256.0, z: z * 256.0, order }
+}
+priv fn Layer.of(mut r: Xoro) -> Layer {
+    let (x, y, z) = (r.unit(), r.unit(), r.unit())
+    Layer.shuffled(x, y, z) { n => r.below(n) }
+}
+priv fn Layer.of_java(mut r: Java) -> Layer {
+    let (x, y, z) = (r.unit(), r.unit(), r.unit())
+    Layer.shuffled(x, y, z) { n => r.below(n) }
+}
+
+/// The noise of a layer.
+priv fn Layer.sample(l: Layer, x: f64, y: f64, z: f64) -> f64 {
+    let s = l.strand(x, z)
+    s.at(l, y, 0.0, 0.0)
+}
+
+/// A layer along a vertical line. Neighbouring heights share most of the work.
+@derive(Copy) pub struct Strand {
+    /// The place in the cell, how much its far sides count, and the numbers of the corners.
+    dx: f64, dz: f64, u: f64, w: f64, a: u64, b: u64, z: u64,
+    /// The height of the cell, and at its corners the slopes along the height and what the rest adds.
+    /// The near and the far side along x are apart; corners go up first, then along z.
+    cell: f64,
+    near: simd<f64, 4>, near_up: simd<f64, 4>, far: simd<f64, 4>, far_up: simd<f64, 4>,
+}
+
+@overflow(wrap) priv fn Layer.strand(l: Layer, px: f64, pz: f64) -> Strand {
+    let (x, z) = (px + l.x, pz + l.z)
+    let (fx, fz) = (x.floor(), z.floor())
+    let (dx, dz) = (x - fx, z - fz)
+    let ix = (fx.to_i64() & 255).to_u64()
+    let none = std.simd.f64x4.splat(0.0)
+    Strand {
+        dx, dz, u: fade(dx), w: fade(dz), a: l.order[ix].to_u64(), b: l.order[ix + 1].to_u64(), z: (fz.to_i64() & 255).to_u64(),
+        cell: 1.0e300, near: none, near_up: none, far: none, far_up: none,
+    }
+}
+
+/// Goes to another cell along the height.
+@overflow(wrap) priv fn Strand.turn(mut s: Strand, l: Layer, cell: f64) {
+    s.cell = cell
+    let y = (cell.to_i64() & 255).to_u64()
+    let low = l.order[s.a + y].to_u64() + s.z
+    let high = l.order[s.a + y + 1].to_u64() + s.z
+    let (a, b, c, d) = ((l.order[low] & 15).to_u64(), (l.order[high] & 15).to_u64(), (l.order[low + 1] & 15).to_u64(), (l.order[high + 1] & 15).to_u64())
+    low = l.order[s.b + y].to_u64() + s.z
+    high = l.order[s.b + y + 1].to_u64() + s.z
+    let (e, f, g, h) = ((l.order[low] & 15).to_u64(), (l.order[high] & 15).to_u64(), (l.order[low + 1] & 15).to_u64(), (l.order[high + 1] & 15).to_u64())
+    let (x, z) = (s.dx, s.dz)
+    let (x1, z1) = (x - 1.0, z - 1.0)
+    s.near = std.simd.f64x4.from_array([SLOPE_X[a] * x + SLOPE_Z[a] * z, SLOPE_X[b] * x + SLOPE_Z[b] * z, SLOPE_X[c] * x + SLOPE_Z[c] * z1, SLOPE_X[d] * x + SLOPE_Z[d] * z1])
+    s.far = std.simd.f64x4.from_array([SLOPE_X[e] * x1 + SLOPE_Z[e] * z, SLOPE_X[f] * x1 + SLOPE_Z[f] * z, SLOPE_X[g] * x1 + SLOPE_Z[g] * z1, SLOPE_X[h] * x1 + SLOPE_Z[h] * z1])
+    s.near_up = std.simd.f64x4.from_array([SLOPE_Y[a], SLOPE_Y[b], SLOPE_Y[c], SLOPE_Y[d]])
+    s.far_up = std.simd.f64x4.from_array([SLOPE_Y[e], SLOPE_Y[f], SLOPE_Y[g], SLOPE_Y[h]])
+}
+
+/// The noise at a height. With `step`, it only counts in steps of that size, up to `most`.
+priv fn Strand.at(mut s: Strand, l: Layer, py: f64, step: f64, most: f64) -> f64 {
+    let y = py + l.y
+    let cell = y.floor()
+    if cell != s.cell { s.turn(l, cell) }
+    let whole = y - cell
+    let dy = whole
+    if step != 0.0 {
+        let top = if most >= 0.0 && most < whole { most } else { whole }
+        dy = whole - (top / step + 0.00000010000000116860974).floor() * step
+    }
+    let up = std.simd.f64x4.from_array([dy, dy - 1.0, dy, dy - 1.0])
+    let near = s.near + s.near_up * up
+    let far = s.far + s.far_up * up
+    let c = near + (far - near) * std.simd.f64x4.splat(s.u)
+    let v = fade(whole)
+    blend(blend(c.lane(0), c.lane(1), v), blend(c.lane(2), c.lane(3), v), s.w)
+}
+
+// Noises.
+
+/// The noises, in the order of data/terrain.bin. Those from `Patch` on belong to the Nether.
+@derive(Copy, std.Eq, std.EnumTag) pub enum Noise {
+    Temperature, Vegetation, Continents, Erosion, Ridges, Offset, Jagged, CaveEntrance, CaveLayer, CaveCheese, Pillar, PillarRareness,
+    PillarThickness, Spaghetti2D, Spaghetti2DElevation, Spaghetti2DModulator, Spaghetti2DThickness, Spaghetti3D1, Spaghetti3D2,
+    Spaghetti3DRarity, Spaghetti3DThickness, SpaghettiRoughness, SpaghettiRoughnessModulator, Noodle, NoodleThickness, NoodleRidgeA,
+    NoodleRidgeB, AquiferBarrier, AquiferFloodedness, AquiferLava, AquiferSpread, OreVeininess, OreVeinA, OreVeinB, OreGap, Surface,
+    SurfaceSecondary, ClayBands, BadlandsPillar, BadlandsPillarRoof, BadlandsSurface, IcebergPillar, IcebergPillarRoof, IcebergSurface,
+    Swamp, Gravel, PowderSnow, PackedIce, Ice, Calcite, Patch, Netherrack, NetherWart, NetherState, SoulSandLayer, GravelLayer,
+}
+priv const NOISES: u64 = 56
+
+/// The names of other sources of random numbers, in the order of data/terrain.bin.
+@derive(Copy, std.EnumTag) pub enum Source { Terrain, Aquifer, Ore, Bands, BedrockFloor, Deepslate }
+
+/// What data/terrain.bin says about the noises. The file starts with the places of its parts.
+priv fn terrain_part(data: [u8], i: u64) -> u64 { std.bytes.load_u32_le(data, i * 4).to_u64() }
+priv fn load_hash(data: [u8], at: u64) -> (u64, u64) { (std.bytes.load_u64_le(data, at), std.bytes.load_u64_le(data, at + 8)) }
+priv fn noise_record(data: [u8], n: u64) -> u64 { terrain_part(data, 0) + n * 152 }
+pub fn source_name(data: [u8], s: Source) -> (u64, u64) { load_hash(data, terrain_part(data, 3) + s.tag() * 16) }
+
+/// Two layers of the same size with nearly the same scale.
+priv struct Octave { one: Layer, two: Layer, scale: f64, strength: f64 }
+/// A sum of octaves.
+pub struct Mixture { octaves: Vec<Octave>, factor: f64 }
+
+/// The second layer of an octave is a little finer.
+priv const FINER: f64 = 1.0181268882175227
+
+priv fn Mixture.at(m: Mixture, x: f64, y: f64, z: f64) -> f64 {
+    let first = 0.0f64
+    let second = 0.0f64
+    for i in 0..m.octaves.len() {
+        let (scale, strength) = (m.octaves[i].scale, m.octaves[i].strength)
+        first += strength * m.octaves[i].one.sample(wrap_around(x * scale), wrap_around(y * scale), wrap_around(z * scale))
+        let fine = scale * FINER
+        second += strength * m.octaves[i].two.sample(wrap_around(x * fine), wrap_around(y * fine), wrap_around(z * fine))
+    }
+    (first + second) * m.factor
+}
+
+/// A noise along a vertical line.
+pub struct Line { ready: bool = false, strands: Vec<Strand> = [] }
+
+/// The same as `Mixture.at`, for many heights at the same `x` and `z`. The line has to be told when
+/// those change.
+priv fn Mixture.along(m: Mixture, mut line: Line, x: f64, y: f64, z: f64) -> f64 {
+    if !line.ready {
+        line.ready = true
+        line.strands.clear()
+        for i in 0..m.octaves.len() {
+            let scale = m.octaves[i].scale
+            line.strands.push(m.octaves[i].one.strand(wrap_around(x * scale), wrap_around(z * scale)))
+            let fine = scale * FINER
+            line.strands.push(m.octaves[i].two.strand(wrap_around(x * fine), wrap_around(z * fine)))
+        }
+    }
+    let first = 0.0f64
+    let second = 0.0f64
+    for i in 0..m.octaves.len() {
+        let (scale, strength) = (m.octaves[i].scale, m.octaves[i].strength)
+        // Heights are never so large that they have to wrap around.
+        first += strength * line.strands[i * 2].at(m.octaves[i].one, y * scale, 0.0, 0.0)
+        second += strength * line.strands[i * 2 + 1].at(m.octaves[i].two, y * (scale * FINER), 0.0, 0.0)
+    }
+    (first + second) * m.factor
+}
+
+/// How strong a sum is whose octaves are this far apart.
+priv fn mixture_factor(between: i32) -> f64 { 0.16666666666666666 / (0.1 * (1.0 + 1.0 / (between + 1).to_f64())) }
+
+/// Makes a noise from its record: the hash of its name, the first octave and up to 16 strengths.
+/// `layers` makes the two layers of an octave.
+priv fn Mixture.load(data: [u8], record: u64, layers: |i32| -> (Layer, Layer)) -> Mixture {
+    let first = std.bytes.load_u32_le(data, record + 16).to_i32()
+    let count = std.bytes.load_u32_le(data, record + 20).to_u64()
+    let scale = 1.0f64
+    for _ in first..0 { scale *= 0.5 }
+    let strength = 1.0f64
+    let sum = 1.0f64
+    for _ in 1..count {
+        strength *= 2.0
+        sum = sum * 2.0 + 1.0
+    }
+    strength /= sum
+    let octaves: Vec<Octave> = []
+    let low: i32 = 99
+    let high: i32 = 0
+    for i in 0..count.to_i32() {
+        let own = f64.from_bits(std.bytes.load_u64_le(data, record + 24 + i.to_u64() * 8))
+        if own != 0.0 {
+            let (one, two) = layers(first + i)
+            octaves.push(Octave { one: move one, two: move two, scale, strength: strength * own })
+            low = std.num.min(low, i)
+            high = i
+        }
+        scale *= 2.0
+        strength *= 0.5
+    }
+    Mixture { octaves: move octaves, factor: mixture_factor(high - low) }
+}
+
+/// A mix of two sums of 16 layers that a third one of 8 picks.
+pub struct Rough { layers: Vec<Layer> }
+
+/// How much slower each layer changes than the first, and how much larger it is.
+priv const SCALES: [f64; 16] = [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125, 0.00390625, 0.001953125, 0.0009765625, 0.00048828125, 0.000244140625, 0.0001220703125, 0.00006103515625, 0.000030517578125]
+priv const WEIGHTS: [f64; 16] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0]
+
+/// The noise at a height of a line. `blur` makes steps of the height, and `tall` is how much slower
+/// the third sum changes along it.
+priv fn Rough.along(n: Rough, mut line: Line, x: f64, y: f64, z: f64, blur: f64, tall: f64) -> f64 {
+    if !line.ready {
+        line.ready = true
+        line.strands.clear()
+        for i in 0..40u64 {
+            let scale = SCALES[i % 16]
+            let wide = if i < 32 { 1.0 } else { 80.0 }
+            line.strands.push(n.layers[i].strand(wrap_around(x / wide * scale), wrap_around(z / wide * scale)))
+        }
+    }
+    let pick = 0.0f64
+    for i in 0..8u64 {
+        let my = y / tall * SCALES[i]
+        pick += line.strands[32 + i].at(n.layers[32 + i], my, blur / tall * SCALES[i], my) * WEIGHTS[i]
+    }
+    let part = (pick / 10.0 + 1.0) / 2.0
+    let low = 0.0f64
+    let high = 0.0f64
+    for i in 0..16u64 {
+        let my = y * SCALES[i]
+        if part < 1.0 { low += line.strands[i].at(n.layers[i], my, blur * SCALES[i], my) * WEIGHTS[i] }
+        if part > 0.0 { high += line.strands[16 + i].at(n.layers[16 + i], my, blur * SCALES[i], my) * WEIGHTS[i] }
+    }
+    blend(low / 512.0, high / 512.0, part.clamp(0.0, 1.0)) / 128.0
+}
+
+/// All noises of a world. They are only read, so tasks can share them.
+pub struct Noises { all: Vec<Mixture>, rough: Rough, pub root: Family }
+
+/// `data` is what data/terrain.bin contains.
+pub fn Noises.new(seed: u64, data: [u8]) -> Noises {
+    let start = Xoro.new(seed)
+    let root = start.family()
+    let names = terrain_part(data, 2)
+    let all: Vec<Mixture> = []
+    for n in 0..std.bytes.load_u32_le(data, 4).to_u64() {
+        let record = noise_record(data, n)
+        let r = root.named(load_hash(data, record))
+        let one = r.family()
+        let two = r.family()
+        all.push(Mixture.load(data, record) { octave =>
+            let name = load_hash(data, names + (16 + octave).to_u64() * 16)
+            let a = one.named(name)
+            let b = two.named(name)
+            (Layer.of(mut a), Layer.of(mut b))
+        })
+    }
+    let r = root.named(source_name(data, .Terrain))
+    let layers: Vec<Layer> = []
+    for _ in 0..40 { layers.push(Layer.of(mut r)) }
+    Noises { all: move all, rough: Rough { layers: move layers }, root }
+}
+
+pub fn Noises.at(n: Noises, noise: Noise, x: f64, y: f64, z: f64) -> f64 { n.all[noise.tag()].at(x, y, z) }
+pub fn Noises.along(n: Noises, noise: Noise, mut line: Line, x: f64, y: f64, z: f64) -> f64 { n.all[noise.tag()].along(mut line, x, y, z) }
+/// The noise that gives the land its rough shape, along a line.
+pub fn Noises.rough(n: Noises, mut line: Line, x: f64, y: f64, z: f64) -> f64 { n.rough.along(mut line, x * 171.103, y * 85.5515, z * 171.103, 684.412, 160.0) }
+
+/// The noises of the Nether. As in older versions of the game, they come from Java's library.
+pub struct Depths { all: Vec<Mixture>, rough: Rough, temperature: Mixture, vegetation: Mixture, root: u64 }
+
+pub fn Depths.new(seed: u64, data: [u8]) -> Depths {
+    let first = Java.new(seed)
+    let root = first.long()
+    let all: Vec<Mixture> = []
+    for _ in 0..NOISES { all.push(Mixture { octaves: [], factor: 0.0 }) }
+    let names: [(Noise, str); 7] = [
+        (.Surface, "surface"), (.Patch, "patch"), (.Netherrack, "netherrack"), (.NetherWart, "nether_wart"),
+        (.NetherState, "nether_state_selector"), (.SoulSandLayer, "soul_sand_layer"), (.GravelLayer, "gravel_layer"),
+    ]
+    for (noise, name) in names {
+        let r = Java.new(java_hash("minecraft:$name") ^ root)
+        let one = r.long()
+        let two = r.long()
+        all[noise.tag()] = Mixture.load(data, noise_record(data, noise.tag())) { octave =>
+            let hash = java_hash("octave_$octave")
+            let a = Java.new(hash ^ one)
+            let b = Java.new(hash ^ two)
+            (Layer.of_java(mut a), Layer.of_java(mut b))
+        }
+    }
+    let r = Java.new(seed)
+    let layers: Vec<Layer> = []
+    for _ in 0..40 { layers.push(Layer.of_java(mut r)) }
+    Depths { all: move all, rough: Rough { layers: move layers }, temperature: nether_climate(seed), vegetation: nether_climate(seed.wrapping_add(1)), root }
+}
+
+/// Draws the numbers of six layers that are not used.
+priv fn Java.skip_layers(mut r: Java) {
+    let _ = Layer.of_java(mut r)
+    for _ in 0..5 * 262 { let _ = r.bits(32) }
+}
+
+/// Makes the noise of the Nether's climate: two layers of the seventh and sixth octave.
+priv fn nether_climate(seed: u64) -> Mixture {
+    let r = Java.new(seed)
+    r.skip_layers()
+    let seventh_one = Layer.of_java(mut r)
+    let sixth_one = Layer.of_java(mut r)
+    r.skip_layers()
+    let seventh_two = Layer.of_java(mut r)
+    let sixth_two = Layer.of_java(mut r)
+    Mixture {
+        octaves: [
+            Octave { one: move sixth_one, two: move sixth_two, scale: 0.0078125, strength: 0.6666666666666666 },
+            Octave { one: move seventh_one, two: move seventh_two, scale: 0.015625, strength: 0.3333333333333333 },
+        ],
+        factor: mixture_factor(1),
+    }
+}
+
+pub fn Depths.at(n: Depths, noise: Noise, x: f64, y: f64, z: f64) -> f64 { n.all[noise.tag()].at(x, y, z) }
+pub fn Depths.rough(n: Depths, mut line: Line, x: f64, y: f64, z: f64) -> f64 { n.rough.along(mut line, x * 171.103, y * 256.6545, z * 171.103, 2053.236, 60.0) }
+/// The first random numbers of a column.
+pub fn Depths.column(n: Depths, x: i32, z: i32) -> Java { Java.new(position_seed(x, 0, z) ^ n.root) }
+/// A family for a name.
+pub fn Depths.named(n: Depths, name: str) -> u64 {
+    let r = Java.new(java_hash(name) ^ n.root)
+    r.long()
+}
+/// The climate of four by four blocks: temperature and vegetation.
+pub fn Depths.climate(n: Depths, qx: i32, qz: i32) -> (f64, f64) { (n.temperature.at(qx.to_f64(), 0.0, qz.to_f64()), n.vegetation.at(qx.to_f64(), 0.0, qz.to_f64())) }
+
+// Noise on a plane, which only the temperature uses.
+
+priv fn corner(hash: u8, x: f64, y: f64) -> f64 {
+    let t = 0.5 - x * x - y * y
+    if t < 0.0 { 0.0 } else { t * t * t * t * (SLOPE_X[(hash % 12).to_u64()] * x + SLOPE_Y[(hash % 12).to_u64()] * y) }
+}
+
+priv fn Layer.plane(l: Layer, x: f64, y: f64) -> f64 {
+    let root = 1.7320508075688772f64
+    let s = (x + y) * (0.5 * (root - 1.0))
+    let i = (x + s).floor().to_i32()
+    let j = (y + s).floor().to_i32()
+    let back = (3.0 - root) / 6.0
+    let t = (i + j).to_f64() * back
+    let x0 = x - (i.to_f64() - t)
+    let y0 = y - (j.to_f64() - t)
+    let right = x0 > y0
+    let ii = (i & 255).to_u64()
+    let jj = (j & 255).to_u64()
+    let h0 = l.order[ii + l.order[jj].to_u64()]
+    let h1 = if right { l.order[ii + 1 + l.order[jj].to_u64()] } else { l.order[ii + l.order[jj + 1].to_u64()] }
+    let h2 = l.order[(ii + 1 + l.order[jj + 1].to_u64()) & 511]
+    let x1 = x0 - if right { 1.0 } else { 0.0 } + back
+    let y1 = y0 - if right { 0.0 } else { 1.0 } + back
+    let far = 1.0 - 2.0 * back
+    70.0 * (corner(h0, x0, y0) + corner(h1, x1, y1) + corner(h2, x0 - far, y0 - far))
+}
+
+/// How the temperature changes from place to place. It is the same in all worlds.
+pub struct Warmth { height: Layer, frozen: Vec<Layer>, patches: Layer }
+
+pub fn Warmth.new() -> Warmth {
+    let a = Java.new(1234)
+    let b = Java.new(3456)
+    let c = Java.new(2345)
+    let frozen: Vec<Layer> = []
+    for _ in 0..3 { frozen.push(Layer.of_java(mut b)) }
+    Warmth { height: Layer.of_java(mut a), frozen: move frozen, patches: Layer.of_java(mut c) }
+}
+
+/// The temperature at a place in a biome whose own one is `base`. `icy` tells whether warm patches
+/// break up the ice.
+pub fn Warmth.at(w: Warmth, base: f64, icy: bool, x: i32, y: i32, z: i32) -> f64 {
+    let (px, pz) = (x.to_f64(), z.to_f64())
+    let t = base
+    if icy {
+        let (fx, fz) = (px * 0.05, pz * 0.05)
+        let cold = (w.frozen[0].plane(fx, fz) + w.frozen[1].plane(fx / 2.0, fz / 2.0) * 2.0 + w.frozen[2].plane(fx / 4.0, fz / 4.0) * 4.0) / 7.0 * 7.0
+        if cold + w.patches.plane(px * 0.2, pz * 0.2) < 0.3 && w.patches.plane(px * 0.09, pz * 0.09) < 0.8 { t = 0.2 }
+    }
+    if y > 80 { t -= (w.height.plane(px / 8.0, pz / 8.0) * 8.0 + (y - 80).to_f64()) * 0.05 / 40.0 }
+    t
+}

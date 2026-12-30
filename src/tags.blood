@@ -1,0 +1,135 @@
+/// What few stacks have: a name, a price at the anvil and an armour trim. A stack only holds the
+/// number of a tag, so that stacks stay small. Tags are saved one by one with the world and are never
+/// changed, so a number means the same forever.
+namespace redback
+
+/// Bytes of a name.
+priv const LONGEST_NAME: u64 = 120
+priv const MOST_TAGS: u64 = 65535
+
+pub struct Tag {
+    pub name: str = "",
+    /// What earlier work at an anvil adds to the price of the next.
+    pub cost: i32 = 0,
+    /// The numbers of the material and the pattern of the trim, counted from 1, or 0 for none.
+    pub material: u8 = 0,
+    pub pattern: u8 = 0,
+}
+priv fn Tag.key(t: Tag) -> str { "${t.cost} ${t.material} ${t.pattern} ${t.name}" }
+
+pub struct Tags {
+    all: Vec<Tag>,
+    numbers: Map<str, u16>,
+    /// How many are in the world file.
+    saved: u64,
+    /// The items that make armour trims, and what clients call them.
+    patterns: Vec<(u16, str)>,
+    materials: Vec<(u16, str)>,
+}
+pub fn Tags.new() -> Tags { Tags { all: [Tag {}], numbers: Map.new(), saved: 1, patterns: [], materials: [] } }
+
+/// Reads the packet that tells clients about trims.
+pub fn Items.learn_trims(mut t: Items, packet: [u8]) -> bool {
+    let r = Reader.new(packet)
+    for _ in 0..r.count() {
+        let item = t.find(std.text.from_utf8_lossy(r.blob()))
+        t.tags.patterns.push((item, std.text.from_utf8_lossy(r.blob())))
+    }
+    for _ in 0..r.count() {
+        let name = std.text.from_utf8_lossy(r.blob())
+        let _ = r.blob()
+        let item = t.find(std.text.from_utf8_lossy(r.blob()))
+        t.tags.materials.push((item, move name))
+    }
+    r.ok && r.left() == 0 && t.tags.patterns.len() < 256 && t.tags.materials.len() < 256
+}
+/// The number of a trim's pattern or material that an item stands for, or 0.
+pub fn Items.pattern_of(t: Items, item: u16) -> u8 { if t.tags.patterns.find_index({ p => p.0 == item }) is .Some(k) { k.to_u8() + 1 } else { 0 } }
+pub fn Items.material_of(t: Items, item: u16) -> u8 { if t.tags.materials.find_index({ p => p.0 == item }) is .Some(k) { k.to_u8() + 1 } else { 0 } }
+
+pub fn Items.tag(t: Items, s: Stack) -> view Tag from { t } { t.tags.all[s.tag.to_u64()] }
+
+/// Gives a stack another tag. Returns false when there are too many already.
+pub fn Items.mark(mut t: Items, mut s: Stack, move tag: Tag) -> bool {
+    let key = tag.key()
+    if key == (Tag {}).key() {
+        s.tag = 0
+        return true
+    }
+    if t.tags.numbers.lookup(key) is .Some(n) {
+        s.tag = n
+        return true
+    }
+    if t.tags.all.len() >= MOST_TAGS { return false }
+    s.tag = t.tags.all.len().to_u16()
+    t.tags.numbers.insert(move key, s.tag)
+    t.tags.all.push(move tag)
+    true
+}
+
+/// A name as players may give it, or none if it is nothing but spaces.
+pub fn clean_name(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) { if b >= 32 && b != 127 { out.push(b) } }
+    out.truncate(LONGEST_NAME)
+    let name = std.text.from_utf8_lossy(out)
+    name.trim().clone()
+}
+
+/// Adds what a tag says to the NBT of an item.
+pub fn Buf.tag_fields(mut b: Buf, t: Items, tag: Tag) {
+    if tag.cost > 0 {
+        b.nbt_name(3, "RepairCost")
+        b.u32(tag.cost.to_u32())
+    }
+    if tag.name.len() > 0 {
+        b.nbt_name(10, "display")
+        b.nbt_name(8, "Name")
+        b.nbt_text(tag.name)
+        b.u8(0)
+    }
+    if tag.material == 0 { return }
+    b.nbt_name(10, "Trim")
+    b.nbt_name(8, "Material")
+    b.nbt_text(t.tags.materials[tag.material.to_u64() - 1].1)
+    b.nbt_name(8, "Pattern")
+    b.nbt_text(t.tags.patterns[tag.pattern.to_u64() - 1].1)
+    b.u8(0)
+}
+/// Text as it is in NBT outside of the network form, and the beginning of a field.
+pub fn Buf.nbt_text(mut b: Buf, s: str) {
+    b.u16(s.len().to_u16())
+    b.raw(s)
+}
+pub fn Buf.nbt_name(mut b: Buf, kind: u8, name: str) {
+    b.u8(kind)
+    b.nbt_text(name)
+}
+
+// Saving.
+
+pub fn Key.tag(n: u64) -> Key { Key { kind: 7, a: n, b: 0 } }
+
+pub fn Game.load_tags(mut g: Game) {
+    while g.items.tags.all.len() < MOST_TAGS && g.world.read(Key.tag(g.items.tags.all.len())) is .Some(data) {
+        let r = Reader.new(data)
+        let tag = Tag { cost: r.i32(), material: r.u8(), pattern: r.u8(), name: std.text.from_utf8_lossy(r.blob()) }
+        if !r.ok || tag.material.to_u64() > g.items.tags.materials.len() || tag.pattern.to_u64() > g.items.tags.patterns.len() { tag = Tag {} }
+        let _ = g.items.tags.numbers.put(tag.key(), g.items.tags.all.len().to_u16())
+        g.items.tags.all.push(move tag)
+    }
+    g.items.tags.saved = g.items.tags.all.len()
+}
+/// Saves new tags, before anything that has them.
+pub fn Game.save_tags(mut g: Game) {
+    while g.items.tags.saved < g.items.tags.all.len() {
+        let n = g.items.tags.saved
+        let b = Buf.new()
+        b.u32(g.items.tags.all[n].cost.to_u32())
+        b.u8(g.items.tags.all[n].material)
+        b.u8(g.items.tags.all[n].pattern)
+        b.string(g.items.tags.all[n].name)
+        g.world.write(Key.tag(n), move b.bytes)
+        g.items.tags.saved += 1
+    }
+}

@@ -1,0 +1,10 @@
+/build/
+/redback
+/redback.conf
+/server.key
+/world/
+/world.redback
+/operators.txt
+/banned.txt
+/whitelist.txt
+/tools/keys/

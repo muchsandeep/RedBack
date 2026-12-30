@@ -1,0 +1,297 @@
+/// Everything that flies: arrows, fireballs, snowballs, eggs, pearls and bottles.
+namespace redback
+
+@derive(Copy, std.Eq) pub enum ShotKind { Arrow, Snowball, Egg, Pearl, Experience, Potion, Fireball, SmallFireball }
+
+pub struct Shot {
+    pub kind: ShotKind,
+    pub id: i64 = 0,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// The speed. Once an arrow is stuck, it points to the block that holds it.
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    /// For potions, which one it is.
+    pub damage: f32,
+    pub punch: i32 = 0,
+    pub flaming: bool = false,
+    /// The entity that shot.
+    pub owner: i64,
+    /// Whether players can pick it up.
+    pub loose: bool = false,
+    pub since: u64 = 0,
+    /// Since when it is stuck, or 0.
+    pub stuck: u64 = 0,
+}
+
+/// Shots that can be around at a time. The oldest ones vanish when there are more.
+priv const MOST_SHOTS: u64 = 1024
+priv const FLYING_TICKS: u64 = 600
+priv const STUCK_TICKS: u64 = 1200
+/// What just touches a creature.
+priv const A_TOUCH: f32 = 0.0009765625
+
+priv fn ShotKind.name(k: ShotKind) -> str {
+    match k {
+        .Arrow => "arrow",
+        .Snowball => "snowball",
+        .Egg => "egg",
+        .Pearl => "ender_pearl",
+        .Experience => "xp_bottle",
+        .Potion => "splash_potion",
+        .Fireball => "fireball",
+        .SmallFireball => "small_fireball",
+    }
+}
+/// Fireballs fly straight on. The others fall.
+priv fn ShotKind.weight(k: ShotKind) -> f32 {
+    match k {
+        .Fireball | .SmallFireball => 0.0,
+        .Arrow => 0.05078125,
+        _ => 0.03125,
+    }
+}
+
+/// The angle of a direction in degrees.
+priv fn degrees(y: f32, x: f32) -> f32 { y.atan2(x) * 57.29578 }
+priv fn Shot.pitch(s: Shot) -> f32 { degrees(s.vy, s.vx.hypot(s.vz)) }
+priv fn Shot.yaw(s: Shot) -> f32 { degrees(s.vx, s.vz) }
+priv fn Shot.speed(s: Shot) -> f32 { square(s.vx, s.vy, s.vz).sqrt() }
+
+/// Sends something on its way.
+pub fn Game.shoot(mut g: Game, move s: Shot) {
+    if g.shots.len() >= MOST_SHOTS { g.remove_shot(0) }
+    s.id = g.number()
+    s.since = g.ticks
+    let b = Buf.new()
+    b.add_actor(Actor {
+        id: s.id, kind: s.kind.name(), x: s.x, y: s.y, z: s.z, vx: s.vx, vy: s.vy, vz: s.vz, pitch: s.pitch(), yaw: s.yaw(), flags: if s.flaming { ON_FIRE } else { 0 },
+        detail: if s.kind == .Potion { .Auxiliary(s.damage.to_i32()) } else { .None }, width: 0.25, height: 0.25,
+    })
+    g.show_at(block_of(s.x), block_of(s.y), block_of(s.z), .None, b)
+    g.shots.push(move s)
+}
+
+/// Shoots from one point at another, with a height that makes up for the fall. `spread` adds errors.
+pub fn Game.aim(mut g: Game, kind: ShotKind, from: (f32, f32, f32), to: (f32, f32, f32), speed: f32, spread: f32, damage: f32, owner: i64) {
+    let (dx, dz) = (to.0 - from.0, to.2 - from.2)
+    let time = dx.hypot(dz) / speed
+    let dy = to.1 - from.1 + time * time * kind.weight() * 0.5
+    let length = square(dx, dy, dz).sqrt() + 0.001
+    let vx = (dx / length + g.error(spread)) * speed
+    let vy = (dy / length + g.error(spread)) * speed
+    let vz = (dz / length + g.error(spread)) * speed
+    g.shoot(Shot { kind, x: from.0, y: from.1, z: from.2, vx, vy, vz, damage, owner })
+}
+priv fn Game.error(mut g: Game, spread: f32) -> f32 { (g.random.unit() - g.random.unit()).to_f32() * spread }
+
+/// Removes a shot. The last one takes its index.
+priv fn Game.remove_shot(mut g: Game, s: u64) {
+    g.shared.remove_actor(g.shots[s].id)
+    let _ = try g.shots.swap_remove(s)
+}
+
+pub fn Game.move_shots(mut g: Game) {
+    let s: u64 = 0
+    while s < g.shots.len() { if if g.shots[s].stuck != 0 { g.wait(s) } else { g.fly_on(s) } { s += 1 } else { g.remove_shot(s) } }
+}
+
+/// Looks after an arrow that is stuck. Returns whether it is still there.
+priv fn Game.wait(mut g: Game, s: u64) -> bool {
+    if g.ticks - g.shots[s].stuck > STUCK_TICKS { return false }
+    if (g.ticks + s) % 4 != 0 { return true }
+    if g.shots[s].loose && g.picked_up(s) { return false }
+    // It falls on when its block is gone.
+    let a = g.shots[s]
+    if g.world.life.of(g.world.peek(block_of(a.x + a.vx), block_of(a.y + a.vy), block_of(a.z + a.vz))).top == 0 {
+        g.shots[s].stuck = 0
+        g.shots[s].vx = 0.0
+        g.shots[s].vy = 0.0
+        g.shots[s].vz = 0.0
+    }
+    true
+}
+
+/// What a shot meets.
+@derive(Copy) priv enum Hit { Nothing, Player(u64), Mob(u64) }
+
+/// Moves one shot. Returns whether it is still there.
+priv fn Game.fly_on(mut g: Game, s: u64) -> bool {
+    let (x, y, z) = (g.shots[s].x, g.shots[s].y, g.shots[s].z)
+    let (vx, vy, vz) = (g.shots[s].vx, g.shots[s].vy, g.shots[s].vz)
+    let kind = g.shots[s].kind
+    if g.ticks - g.shots[s].since > FLYING_TICKS || realm.lost(block_of(y)) || g.world.loaded(column_of(x, y), block_of(z) >> 4).is_none() { return false }
+    let steps = (g.shots[s].speed() * 4.0).to_i32() + 1
+    let part = 1.0 / steps.to_f32()
+    for _ in 0..steps {
+        let (nx, ny, nz) = (x + vx * part, y + vy * part, z + vz * part)
+        let block = g.world.peek(block_of(nx), block_of(ny), block_of(nz))
+        if (ny - ny.floor()) * 16.0 < g.world.life.of(block).top.to_f32() {
+            if kind != .Arrow {
+                g.burst(s, x, y, z, .Nothing)
+                return false
+            }
+            g.shots[s].x = x
+            g.shots[s].y = y
+            g.shots[s].z = z
+            g.shots[s].stuck = g.ticks
+            g.shots[s].vx = vx * part * 1.5
+            g.shots[s].vy = vy * part * 1.5
+            g.shots[s].vz = vz * part * 1.5
+            g.sound("bow.hit", x, y, z, .None, .None)
+            g.show_shot(s)
+            return true
+        }
+        x = nx
+        y = ny
+        z = nz
+        let hit = g.struck(s, x, y, z)
+        match hit {
+            .Nothing => continue,
+            _ => {},
+        }
+        if kind != .Arrow {
+            g.burst(s, x, y, z, hit)
+            return false
+        }
+        if g.pierce(s, x, y, z, hit) { return false }
+    }
+    let wet = g.world.blocks.of(g.world.peek(block_of(x), block_of(y), block_of(z))).water
+    let drag: f32 = if wet && kind != .Fireball { 0.625 } else if kind.weight() == 0.0 { 1.0 } else { 0.990234375 }
+    g.shots[s].x = x
+    g.shots[s].y = y
+    g.shots[s].z = z
+    g.shots[s].vx = vx * drag
+    g.shots[s].vy = vy * drag - kind.weight()
+    g.shots[s].vz = vz * drag
+    g.show_shot(s)
+    true
+}
+
+priv fn Game.show_shot(mut g: Game, s: u64) {
+    let a = g.shots[s]
+    let b = Buf.new()
+    b.walk_actor(a.id, a.x, a.y, a.z, a.pitch(), a.yaw(), a.yaw(), a.stuck != 0)
+    g.show_at(block_of(a.x), block_of(a.y), block_of(a.z), .None, b)
+}
+
+/// The player who shot, if it was one.
+priv fn Game.shooter(g: Game, owner: i64) -> Option<u64> { if owner < 2 || owner >= g.players.len().to_i64() + 2 { .None } else { .Some(owner.to_u64() - 2) } }
+
+/// The player or the creature at a point. Who shoots is safe at first.
+priv fn Game.struck(g: Game, s: u64, x: f32, y: f32, z: f32) -> Hit {
+    let fresh = g.ticks - g.shots[s].since < 5
+    let owner = g.shots[s].owner
+    for i in 0..g.players.len() {
+        let p = g.players[i]
+        if p.stage != .Playing || p.dead || p.mode == .Spectator || (fresh && entity_of(i) == owner) { continue }
+        if (p.x - x).abs() < 0.5 && (p.z - z).abs() < 0.5 && y > p.feet() - 0.25 && y < p.feet() + 2.0 { return .Player(i) }
+    }
+    for m in 0..g.mobs.len() {
+        let c = g.mobs[m]
+        if (c.x - x).abs() > 3.0 || (c.z - z).abs() > 3.0 || c.health <= 0.0 || (fresh && c.id == owner) { continue }
+        let half = c.width() * 0.5 + 0.25
+        if (c.x - x).abs() < half && (c.z - z).abs() < half && y > c.y - 0.25 && y < c.y + c.height() + 0.25 { return .Mob(m) }
+    }
+    .Nothing
+}
+
+/// An arrow hits somebody. Returns false when it goes on.
+priv fn Game.pierce(mut g: Game, s: u64, x: f32, y: f32, z: f32, hit: Hit) -> bool {
+    let speed = g.shots[s].speed()
+    let owner = g.shots[s].owner
+    let damage = (speed * g.shots[s].damage).ceil()
+    let by = g.shooter(owner)
+    let (px, pz): (f32, f32) = if speed > 0.1 { (g.shots[s].vx / speed * 0.4, g.shots[s].vz / speed * 0.4) } else { (0.0, 0.0) }
+    let force = 1.0 + g.shots[s].punch.to_f32()
+    let flaming = g.shots[s].flaming
+    let hurt = false
+    match hit {
+        .Player(i) => {
+            if by.is_some() && !g.world.level.rules.on(RULE_PVP) { return true }
+            hurt = g.hurt(i, damage, "was shot", .Shot)
+            if hurt && !g.players[i].dead { g.players[i].out.motion(SELF, px * force, 0.25, pz * force) }
+            if hurt && flaming { g.singe(i, 100) }
+        },
+        .Mob(m) => {
+            if g.kind_of(m).teleports {
+                let _ = g.blink(m)
+                return false
+            }
+            hurt = g.hurt_mob(m, damage, by, owner)
+            if hurt { g.push_mob(m, px * force, 0.25, pz * force) }
+            if hurt && flaming && !g.kind_of(m).fireproof { g.mobs[m].burning = 100 }
+        },
+        .Nothing => {},
+    }
+    if hurt { g.sound("bow.hit", x, y, z, .None, .None) }
+    true
+}
+
+/// What everything but an arrow does where it hits.
+priv fn Game.burst(mut g: Game, s: u64, x: f32, y: f32, z: f32, hit: Hit) {
+    let owner = g.shots[s].owner
+    let damage = g.shots[s].damage
+    let by = g.shooter(owner)
+    match g.shots[s].kind {
+        .Arrow => {},
+        .Fireball => {
+            match hit {
+                .Player(i) => { let _ = g.hurt(i, damage, "was hit by a fireball", .Fire) },
+                // One that a player has sent back is the end of a ghast.
+                .Mob(m) => { let _ = g.hurt_mob(m, if by.is_some() { 1000.0 } else { damage }, by, owner) },
+                .Nothing => {},
+            }
+            let breaks = g.world.level.rules.on(RULE_GRIEFING)
+            g.explode(x, y, z, 1.0, breaks, breaks, by)
+        },
+        .SmallFireball => match hit {
+            .Player(i) => if g.hurt(i, damage, "was hit by a fireball", .Fire) { g.singe(i, 100) },
+            .Mob(m) => if !g.kind_of(m).fireproof {
+                let _ = g.hurt_mob(m, damage, by, owner)
+                g.mobs[m].burning = 100
+            },
+            .Nothing => if g.world.level.rules.on(RULE_GRIEFING) && g.world.level.rules.on(RULE_FIRE) { g.set_fire(block_of(x), block_of(y), block_of(z)) },
+        },
+        // These push without hurting, except those that hate the cold.
+        .Snowball => if hit is .Mob(m) { let _ = g.hurt_mob(m, if g.mobs[m].mind == .Blaze { 3.0 } else { A_TOUCH }, by, owner) },
+        .Egg => {
+            if hit is .Mob(m) { let _ = g.hurt_mob(m, A_TOUCH, by, owner) }
+            if g.random.one_in(8) && g.world.life.find("chicken") is .Some(chicken) {
+                let n = g.appear(chicken, x, y, z)
+                g.mobs[n].age = -CHILDHOOD
+            }
+        },
+        .Pearl => if by is .Some(i) && g.players[i].stage == .Playing && !g.players[i].dead && realm.of(block_of(y)) == g.players[i].realm() {
+            g.teleport(i, x, y + EYES + 0.125, z)
+            let _ = g.hurt(i, 5.0, "hit the ground too hard", .Fall)
+        },
+        .Potion => g.splash(damage.to_u32(), x, y, z, by, owner),
+        .Experience => {
+            g.sound("glass", x, y, z, .None, .None)
+            g.reward(g.random.between(3, 11), x, y, z)
+        },
+    }
+}
+
+/// Lights a fire on the ground at a place, if that is free.
+pub fn Game.set_fire(mut g: Game, x: i32, y: i32, z: i32) {
+    if g.world.peek(x, y, z) != AIR || !g.world.blocks.of(g.world.peek(x, y - 1, z)).solid { return }
+    g.change_block(x, y, z, BLOCK_FIRE)
+    g.kindle(x, y, z)
+}
+
+/// Gives an arrow to a player who is close enough. Returns whether it did.
+priv fn Game.picked_up(mut g: Game, s: u64) -> bool {
+    let (x, y, z) = (g.shots[s].x, g.shots[s].y, g.shots[s].z)
+    for i in 0..g.players.len() {
+        let dy = y - g.players[i].feet()
+        if !g.players[i].takes() || square(g.players[i].x - x, 0.0, g.players[i].z - z) > 2.0 || dy < -1.0 || dy > 2.5 { continue }
+        if g.players[i].mode == .Survival && g.players[i].items.add(g.items.stack(g.items.arrow, 1, 0), mut g.players[i].out, g.items) != 0 { continue }
+        g.show_taken(i, g.shots[s].id)
+        return true
+    }
+    false
+}

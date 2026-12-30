@@ -1,0 +1,178 @@
+/// Puts the land of a chunk of the Nether together. A density above zero is netherrack, and
+/// everything open below the level of the sea is lava.
+namespace redback
+
+/// Everything open below this is lava.
+pub const DEEP_SEA: i32 = 32
+/// The number of blocks from the floor to the roof.
+pub const DEEP_HEIGHT: i32 = 128
+priv const DEEP_LEVELS: i32 = 17
+
+/// What the rules for the surface need to know about a column.
+priv struct DeepRules {
+    x: i32,
+    z: i32,
+    /// How many blocks the surface is deep.
+    soil: i32,
+    /// The noises that pick the blocks.
+    patch: bool,
+    state: bool,
+    bare: bool,
+    wart: bool,
+    sand: bool,
+    gravel: bool,
+    /// The sources of random numbers for the edges of the floor and the roof.
+    floor: u64,
+    roof: u64,
+}
+
+priv fn deep_density(g: Ground, mut line: Line, x: i32, y: i32, z: i32) -> f64 {
+    let h = y.to_f64()
+    let roof = between(h, 104.0, 128.0, 1.0, 0.0) * (g.deep.rough(mut line, x.to_f64(), h, z.to_f64()) - 0.9375) + 0.9375
+    between(h, -8.0, 24.0, 0.0, 1.0) * (roof - 2.5) + 2.5
+}
+
+/// Makes the land of a chunk of the Nether with its surface and caves.
+pub fn Digger.dig_nether(mut d: Digger, g: Ground, seed: u64, cx: i32, cz: i32) -> Vec<u16> {
+    d.s.start(Vec.filled(LAND, AIR), cx, cz, true)
+    d.fill_nether(g, cx, cz)
+    cover_nether(g, mut d.m, mut d.s)
+    d.carver.run(g, mut d.m, mut d.water, mut d.s, seed)
+    d.s.deep = false
+    std.mem.take(mut d.s.blocks)
+}
+
+priv fn Digger.fill_nether(mut d: Digger, g: Ground, cx: i32, cz: i32) {
+    let grid: Vec<f64> = []
+    for i in 0i32..5 {
+        for j in 0i32..5 {
+            let line = Line {}
+            for k in 0..DEEP_LEVELS { grid.push(deep_density(g, mut line, cx * 16 + i * 4, k * 8, cz * 16 + j * 4)) }
+        }
+    }
+    let row = DEEP_LEVELS.to_u64()
+    for n in 0i32..256 {
+        let (x, z) = (n >> 4, n & 15)
+        let c = ((x >> 2) * 5 + (z >> 2)).to_u64() * row
+        let u = (x & 3).to_f64() * 0.25
+        let v = (z & 3).to_f64() * 0.25
+        let top = -1i32
+        if d.shaped { d.beard.column(cx * 16 + x, cz * 16 + z) }
+        let below = 0.0f64
+        for k in 0..DEEP_LEVELS {
+            let p = c + k.to_u64()
+            let above = blend(blend(grid[p], grid[p + row * 5], u), blend(grid[p + row], grid[p + row * 6], u), v)
+            if k > 0 {
+                for q in 0i32..8 {
+                    let y = (k - 1) * 8 + q
+                    let solid = blend(below, above, q.to_f64() * 0.125)
+                    if d.shaped {
+                        let near = (0.64 * solid).clamp(-1.0, 1.0)
+                        solid = near / 2.0 - near * near * near / 24.0 + d.beard.at(y)
+                    }
+                    if solid <= 0.0 && y >= DEEP_SEA { continue }
+                    top = y
+                    d.s.put(x, y, z, if solid > 0.0 { BLOCK_NETHERRACK } else { BLOCK_LAVA })
+                }
+            }
+            below = above
+        }
+        d.s.tops[column_index(x, z)] = top
+    }
+}
+
+/// Whether the bare ground of the Nether without its surface and caves is solid at a place.
+pub fn Ground.deep_solid(g: Ground, x: i32, y: i32, z: i32) -> bool {
+    if y < 0 || y >= DEEP_HEIGHT { return false }
+    let u = (x & 3).to_f64() * 0.25
+    let v = (z & 3).to_f64() * 0.25
+    let t = (y & 7).to_f64() * 0.125
+    let sum = 0.0f64
+    for k in 0i32..8 {
+        let (a, b, c) = (k & 1, k >> 1 & 1, k >> 2)
+        let part = if a == 0 { 1.0 - u } else { u } * if b == 0 { 1.0 - v } else { v } * if c == 0 { 1.0 - t } else { t }
+        let line = Line {}
+        if part > 0.0 { sum += part * deep_density(g, mut line, (x >> 2) * 4 + a * 4, (y >> 3) * 8 + c * 8, (z >> 2) * 4 + b * 4) }
+    }
+    sum > 0.0
+}
+
+/// Makes the surface: what lies on top of the netherrack and what hangs below it.
+priv fn cover_nether(g: Ground, mut m: Memory, mut s: Surface) {
+    // Most chunks have a single biome, which saves looking for borders.
+    let one = s.cube(g, mut m, s.cx * 4 - 1, 0, s.cz * 4 - 1)
+    let same = true
+    for i in -1i32..5 { for j in -1i32..5 { if s.cube(g, mut m, s.cx * 4 + i, 0, s.cz * 4 + j) != one { same = false } } }
+    let floor = g.deep.named("minecraft:bedrock_floor")
+    let roof = g.deep.named("minecraft:bedrock_roof")
+    for n in 0i32..256 {
+        let (x, z) = (s.cx * 16 + (n >> 4), s.cz * 16 + (n & 15))
+        let (px, pz) = (x.to_f64(), z.to_f64())
+        let first = g.deep.column(x, z)
+        let r = DeepRules {
+            x, z, soil: (g.deep.at(.Surface, px, 0.0, pz) * 2.75 + 3.0 + first.unit() * 0.25).to_i32(),
+            patch: g.deep.at(.Patch, px, 0.0, pz) >= -0.012, state: g.deep.at(.NetherState, px, 0.0, pz) >= 0.0,
+            bare: g.deep.at(.Netherrack, px, 0.0, pz) >= 0.54, wart: g.deep.at(.NetherWart, px, 0.0, pz) >= 1.17,
+            sand: g.deep.at(.SoulSandLayer, px, 0.0, pz) >= -0.012, gravel: g.deep.at(.GravelLayer, px, 0.0, pz) >= -0.012, floor, roof,
+        }
+        let above = 0i32
+        // The lowest block of the ground here.
+        let under = DEEP_HEIGHT
+        let y = DEEP_HEIGHT
+        while y > 0 {
+            y -= 1
+            let here = s.get(x, y, z)
+            if here == AIR { above = 0 }
+            if here == AIR || here == BLOCK_LAVA { continue }
+            if under >= y {
+                under = y - 1
+                while under >= 0 && !is_open(s.get(x, under, z)) { under -= 1 }
+                under = if under < 0 { -32512 } else { under + 1 }
+            }
+            above += 1
+            if above <= 1 + r.soil || y - under < 1 + r.soil || y < 5 || y > 121 {
+                let b = if same { one } else { s.biome(g, mut m, x, y, z) }
+                let block = r.block(y, above, y - under + 1, b)
+                if block != BLOCK_NETHERRACK { s.put(x, y, z, block) }
+            }
+        }
+    }
+}
+
+/// Whether a chance that falls from 1 at `sure` to 0 at `never` is met.
+priv fn DeepRules.fades(r: DeepRules, seed: u64, y: i32, sure: i32, never: i32) -> bool {
+    if y <= sure { return true }
+    if y >= never { return false }
+    let n = Java.new(position_seed(r.x, y, r.z) ^ seed)
+    n.short().to_f64() < 1.0 - (y - sure).to_f64() / (never - sure).to_f64()
+}
+
+/// The block that belongs at `y`. `above` and `below` count the blocks of ground to the next opening.
+priv fn DeepRules.block(r: DeepRules, y: i32, above: i32, below: i32, b: u8) -> u16 {
+    if r.fades(r.floor, y, 0, 5) || !r.fades(r.roof, y, DEEP_HEIGHT - 6, DEEP_HEIGHT - 1) { return BLOCK_BEDROCK }
+    if y >= DEEP_HEIGHT - 6 { return BLOCK_NETHERRACK }
+    let top = above <= 1
+    let near = above <= 1 + r.soil
+    let shore = y + above >= 30 && y + above < 35
+    let hanging = below <= 1 + r.soil
+    if b == BASALT_DELTAS {
+        if hanging { return BLOCK_BASALT }
+        if near { return if r.patch && shore { BLOCK_GRAVEL } else if r.state { BLOCK_BASALT } else { BLOCK_BLACKSTONE } }
+    }
+    if b == SOUL_SAND_VALLEY {
+        if near && !hanging && r.patch && shore { return BLOCK_GRAVEL }
+        if near || hanging { return if r.state { BLOCK_SOUL_SAND } else { BLOCK_SOUL_SOIL } }
+    }
+    if top {
+        if y < DEEP_SEA && r.soil <= 0 { return BLOCK_LAVA }
+        if y >= DEEP_SEA - 1 && !r.bare {
+            if b == WARPED_FOREST { return if r.wart { BLOCK_WARPED_WART_BLOCK } else { BLOCK_WARPED_NYLIUM } }
+            if b == CRIMSON_FOREST { return if r.wart { BLOCK_NETHER_WART_BLOCK } else { BLOCK_CRIMSON_NYLIUM } }
+        }
+    }
+    if b == NETHER_WASTES {
+        if near && r.sand { return if r.soil > 0 && shore { BLOCK_SOUL_SAND } else { BLOCK_NETHERRACK } }
+        if top && y >= DEEP_SEA - 1 && y + above < 35 && r.gravel && (y >= DEEP_SEA || r.soil > 0) { return BLOCK_GRAVEL }
+    }
+    BLOCK_NETHERRACK
+}

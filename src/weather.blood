@@ -1,0 +1,72 @@
+/// Rain, snow and thunder, and what they leave behind.
+namespace redback
+
+/// The chance of lightning in one chunk and tick is one in this.
+priv const BOLTS: i32 = 100000
+/// The ticks that lightning can be seen.
+priv const BOLT_TICKS: u32 = 10
+
+pub fn Game.follow_weather(mut g: Game) {
+    if !g.world.level.rules.on(RULE_WEATHER) { return }
+    g.world.level.rain_left -= 1
+    g.world.level.thunder_left -= 1
+    let (rain, thunder) = (g.world.level.rain, g.world.level.thunder)
+    if g.world.level.rain_left <= 0 { g.set_weather(!rain, thunder && !rain, 0) }
+    // Thunder without rain waits for it.
+    if g.world.level.thunder_left <= 0 { g.set_weather(g.world.level.rain, !g.world.level.thunder && g.world.level.rain, g.world.level.rain_left) }
+}
+
+/// Changes the weather. `length` is how many ticks it lasts, or 0 for any time that is usual.
+pub fn Game.set_weather(mut g: Game, rain: bool, thunder: bool, length: i32) {
+    if rain != g.world.level.rain { g.shared.weather(false, rain) }
+    if thunder != g.world.level.thunder { g.shared.weather(true, thunder) }
+    g.world.level.rain = rain
+    g.world.level.thunder = thunder
+    g.world.level.rain_left = if length > 0 { length } else { g.random.between(12000, if rain { 24000 } else { 180000 }) }
+    g.world.level.thunder_left = if thunder { g.random.between(3600, 15600) } else { g.random.between(12000, 180000) }
+}
+
+/// What comes down in the chunk that begins at a place, in as many ticks.
+pub fn Game.rain_on(mut g: Game, x: i32, z: i32, ticks: i32) {
+    if g.world.level.thunder && g.random.below(BOLTS) < ticks {
+        let (bx, bz) = (x + g.random.below(16), z + g.random.below(16))
+        let y = g.world.roof(bx, 0, bz)
+        if g.wet_by_rain(bx.to_f32() + 0.5, y.to_f32() + 1.0, bz.to_f32() + 0.5) { g.strike(bx, y, bz) }
+    }
+    if g.random.below(16) >= ticks { return }
+    let (cx, cz) = (x + g.random.below(16), z + g.random.below(16))
+    let y = g.world.roof(cx, 0, cz)
+    if realm.inside(y) && g.world.life.biome(g.world.biome(cx, y, cz)).warmth < 15 { g.freeze(cx, y, cz) }
+}
+
+/// It is cold in this column. Water freezes from its edges, and snow covers the ground.
+priv fn Game.freeze(mut g: Game, x: i32, roof: i32, z: i32) {
+    let y = roof
+    while g.world.blocks.of(g.world.peek(x, y, z)).water { y += 1 }
+    let ground = g.world.peek(x, y - 1, z)
+    let below = g.world.blocks.of(ground)
+    if below.water {
+        if below.depth != 0 || g.world.glow(x, y - 1, z) >= 10 { return }
+        let open = true
+        for s in 2..6u8 {
+            let (sx, sy, sz) = beside(x, y - 1, z, s)
+            open = open && g.world.blocks.of(g.world.peek(sx, sy, sz)).water
+        }
+        if !open { g.change_block(x, y - 1, z, BLOCK_ICE) }
+        return
+    }
+    if !g.world.level.rain || !below.opaque || ground == BLOCK_ICE || ground == BLOCK_PACKED_ICE || g.world.peek(x, y, z) != AIR { return }
+    if g.world.glow(x, y, z) < 10 { g.change_block(x, y, z, BLOCK_SNOW_LAYER) }
+}
+
+/// Lightning strikes a place.
+pub fn Game.strike(mut g: Game, x: i32, y: i32, z: i32) {
+    let (bx, by, bz) = (x.to_f32(), y.to_f32(), z.to_f32())
+    g.add_thing(Thing { kind: .Bolt, id: 0, stack: Stack { item: 0, count: BOLT_TICKS, damage: 0, magic: 0, net: 0 }, x: bx + 0.5, y: by, z: bz + 0.5, vx: 0.0, vy: 0.0, vz: 0.0 }, 0)
+    // Everybody in the overworld hears it.
+    for i in 0..g.players.len() {
+        if g.players[i].stage == .Playing && g.players[i].realm() == realm.OVERWORLD { g.players[i].out.voice("thunder", "lightning_bolt", bx, by, bz, false) }
+    }
+    g.sound("explode", bx, by, bz, .None, .None)
+    if g.world.level.rules.on(RULE_FIRE) { g.set_fire(x, y, z) }
+}

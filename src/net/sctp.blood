@@ -1,0 +1,556 @@
+/// SCTP over DTLS (RFC 9260 and RFC 8261) with WebRTC data channels (RFC 8832).
+///
+/// An association does no input or output of its own: packets go in with `input`, and `transmit`
+/// builds the next one to send. Only what Bedrock needs is here: the client opens the association
+/// and its two channels, and the server sends on the reliable one.
+///
+/// Checksums of received packets are not verified. DTLS has already authenticated every byte.
+namespace redback.net
+
+/// The largest SCTP packet sent. With DTLS, UDP and IP around it, it passes links of 1280 bytes.
+pub const MAX_PACKET: u64 = 1191
+/// The payload of a full DATA chunk: the space after the packet and chunk headers, 4-aligned.
+priv const MAX_DATA: u64 = 1160
+priv const MTU: u32 = 1191
+
+priv const RECEIVE_WINDOW: u32 = 1048576
+/// How far ahead of a missing packet data is kept. Must be a power of two.
+priv const REORDER: u32 = 1024
+/// The largest message a client may send.
+priv const MAX_MESSAGE: u64 = 4194304
+/// Unacknowledged data beyond this means the client cannot keep up.
+priv const MAX_BACKLOG: u64 = 16777216
+priv const MAX_WINDOW: u32 = 8388608
+
+priv const DATA: u8 = 0
+priv const INIT: u8 = 1
+priv const INIT_ACK: u8 = 2
+priv const SACK: u8 = 3
+priv const HEARTBEAT: u8 = 4
+priv const HEARTBEAT_ACK: u8 = 5
+priv const ABORT: u8 = 6
+priv const SHUTDOWN: u8 = 7
+priv const COOKIE_ECHO: u8 = 10
+priv const COOKIE_ACK: u8 = 11
+priv const RECONFIG: u8 = 130
+priv const FORWARD_TSN: u8 = 192
+
+priv const PPID_CONTROL: u32 = 50
+priv const PPID_BINARY: u32 = 53
+priv const FIRST: u8 = 2
+priv const LAST: u8 = 1
+
+@derive(Copy, Eq) priv enum ChunkState { Queued, Flying, Acked, Lost }
+
+/// An outgoing DATA chunk: a piece of a message in the pool.
+@derive(Copy) priv struct Chunk {
+    message: Handle,
+    from: u32,
+    len: u32,
+    ppid: u32,
+    stream: u16,
+    seq: u16,
+    flags: u8,
+    state: ChunkState = .Queued,
+    sent: u64 = 0,
+    /// How often later data was acknowledged before this chunk.
+    skipped: u8 = 0,
+    tries: u8 = 0,
+}
+
+/// A chunk that arrived before the ones ahead of it.
+priv struct Early { flags: u8, stream: u16, ppid: u32, data: Vec<u8> }
+
+pub struct Assoc {
+    pub established: bool = false,
+    /// The peer ended the association or broke the protocol.
+    pub dead: bool = false,
+    /// The reliable channel is open.
+    pub ready: bool = false,
+    /// Complete game messages.
+    pub inbox: Vec<Vec<u8>> = [],
+    /// Bytes queued or waiting for acknowledgement.
+    pub backlog: u64 = 0,
+
+    priv my_tag: u32 = 0,
+    priv peer_tag: u32 = 0,
+
+    // Receiving.
+    priv received: u32 = 0,
+    /// Chunks after a gap, in a ring by TSN.
+    priv early: Vec<Option<Early>> = [],
+    priv highest: u32 = 0,
+    /// Packets with data that have not been acknowledged yet, and when the first of them came.
+    priv unacked: u32 = 0,
+    priv unacked_since: u64 = 0,
+    /// The message that is being put together from several chunks.
+    priv partial: Option<Vec<u8>> = .None,
+    /// The game message that is being put together from several segments.
+    priv segments: Vec<u8> = [],
+    priv reliable: u16 = 0,
+
+    // Sending. Chunks live in a ring by TSN: [oldest, fresh) were sent, [fresh, end) wait.
+    priv ring: Vec<Chunk> = [],
+    priv oldest: u32 = 0,
+    priv fresh: u32 = 0,
+    priv end: u32 = 0,
+    priv lost: u32 = 0,
+    priv seq: u16 = 0,
+    priv flying: u32 = 0,
+    priv window: u32 = 11910,
+    priv threshold: u32 = 0x7FFFFFFF,
+    priv acked_partly: u32 = 0,
+    priv peer_window: u32 = 0,
+    /// While losses are being repaired: the last TSN that was sent before they were noticed.
+    priv recovering: Option<u32> = .None,
+    /// Milliseconds.
+    priv rto: u64 = 500,
+    priv srtt: u64 = 0,
+    priv rtt_var: u64 = 0,
+    /// When to give the data in flight up for lost.
+    priv deadline: Option<u64> = .None,
+    priv control: Vec<u8> = [],
+}
+
+/// Whether TSN `a` comes before `b`, allowing for wrap-around.
+@inline priv fn before(a: u32, b: u32) -> bool { a.wrapping_sub(b) > 0x7FFFFFFF }
+@inline priv fn after(tsn: u32) -> u32 { tsn.wrapping_add(1) }
+@inline priv fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+@inline priv fn early_slot(tsn: u32) -> u64 { (tsn % REORDER).to_u64() }
+@inline priv fn Assoc.slot(a: Assoc, tsn: u32) -> u64 { tsn.to_u64() % a.ring.len() }
+
+/// An acknowledgement waits for data that it can travel with, but not for more than so many packets
+/// or milliseconds. Every packet costs both sides far more than the few bytes in it.
+priv const ACK_EVERY: u32 = 2
+priv const ACK_WAIT: u64 = 90
+
+/// Starts an association with its random numbers: the tag and the first TSN of the server.
+pub fn Assoc.new(tag: u32, first: u32) -> Assoc {
+    Assoc { my_tag: tag | 1, oldest: first, fresh: first, end: first }
+}
+
+/// Gives back the messages that were not delivered.
+pub fn Assoc.release(mut a: Assoc, mut pool: Pool) {
+    while a.oldest != a.end {
+        pool.release(a.ring[a.slot(a.oldest)].message)
+        a.oldest = after(a.oldest)
+    }
+    a.backlog = 0
+}
+
+// Receiving.
+
+pub fn Assoc.input(mut a: Assoc, mut pool: Pool, packet: [u8], now: u64) {
+    if packet.len() < 16 { return }
+    let tag = std.bytes.load_u32_be(packet, 4)
+    let at: u64 = 12
+    let news = false
+    while at + 4 <= packet.len() && !a.dead {
+        let kind = packet[at]
+        let size = std.bytes.load_u16_be(packet, at + 2).to_u64()
+        if size < 4 || at + size > packet.len() { return }
+        let chunk = packet[at..at + size]
+        if kind == INIT { if tag == 0 { init(mut a, chunk) } } else if tag == a.my_tag { input_chunk(mut a, mut pool, kind, chunk, now) }
+        news = news || kind == DATA || kind == FORWARD_TSN
+        at += padded(size)
+    }
+    if news {
+        if a.unacked == 0 { a.unacked_since = now }
+        a.unacked += 1
+    }
+}
+
+priv fn input_chunk(mut a: Assoc, mut pool: Pool, kind: u8, chunk: [u8], now: u64) {
+    match kind {
+        DATA => if chunk.len() > 16 { data(mut a, mut pool, chunk) },
+        SACK => if chunk.len() >= 16 { sack(mut a, mut pool, chunk, now) },
+        HEARTBEAT => answer(mut a, HEARTBEAT_ACK, chunk[4..]),
+        COOKIE_ECHO => {
+            if a.early.len() == 0 { return }
+            a.established = true
+            answer(mut a, COOKIE_ACK, [])
+        },
+        FORWARD_TSN => if chunk.len() >= 8 { skip_to(mut a, mut pool, std.bytes.load_u32_be(chunk, 4)) },
+        // Closing a channel, the association or the game all mean the same here.
+        ABORT | SHUTDOWN | RECONFIG => { a.dead = true },
+        _ => {},
+    }
+}
+
+priv fn init(mut a: Assoc, chunk: [u8]) {
+    if chunk.len() < 20 || a.established { return }
+    a.peer_tag = std.bytes.load_u32_be(chunk, 4)
+    a.peer_window = std.bytes.load_u32_be(chunk, 8)
+    a.received = std.bytes.load_u32_be(chunk, 16).wrapping_sub(1)
+    a.highest = a.received
+    if a.early.len() == 0 { for _ in 0..REORDER { a.early.push(.None) } }
+    let b: Vec<u8> = []
+    b.push_u32_be(a.my_tag)
+    b.push_u32_be(RECEIVE_WINDOW)
+    b.push_u16_be(65535)
+    b.push_u16_be(65535)
+    b.push_u32_be(a.oldest)
+    // The cookie can be trivial: DTLS already proves who is asking, and this state is kept.
+    b.push_u16_be(7)
+    b.push_u16_be(8)
+    b.push_u32_be(a.my_tag)
+    // Data that may be given up on, and the kinds of chunks for it.
+    b.push_bytes([0xC0, 0, 0, 4, 0x80, 0x08, 0, 6, FORWARD_TSN, RECONFIG, 0, 0])
+    a.control.clear()
+    answer(mut a, INIT_ACK, b)
+}
+
+/// Queues a control chunk. A peer that asks for more than fits a packet gets no answer.
+priv fn answer(mut a: Assoc, kind: u8, value: [u8]) {
+    let size = padded(value.len())
+    if a.control.len() + size + 4 > MAX_PACKET - 12 { return }
+    a.control.push(kind)
+    a.control.push(0)
+    a.control.push_u16_be((value.len() + 4).to_u16())
+    a.control.push_bytes(value)
+    for _ in value.len()..size { a.control.push(0) }
+}
+
+priv fn data(mut a: Assoc, mut pool: Pool, chunk: [u8]) {
+    let tsn = std.bytes.load_u32_be(chunk, 4)
+    let stream = std.bytes.load_u16_be(chunk, 8)
+    let ppid = std.bytes.load_u32_be(chunk, 12)
+    if a.early.len() == 0 { return }
+    if !before(a.received, tsn) {
+        // The peer repeats itself, so it has not heard of this.
+        a.unacked = ACK_EVERY
+        return
+    }
+    if tsn == after(a.received) {
+        a.received = tsn
+        accept(mut a, mut pool, chunk[1], stream, ppid, chunk[16..])
+        accept_early(mut a, mut pool)
+        return
+    }
+    if tsn.wrapping_sub(a.received) >= REORDER { return }
+    let slot = early_slot(tsn)
+    if a.early[slot].is_some() { return }
+    a.early[slot] = .Some(Early { flags: chunk[1], stream, ppid, data: chunk[16..].to_vec() })
+    if before(a.highest, tsn) { a.highest = tsn }
+}
+
+/// Delivers kept chunks that are next in line.
+priv fn accept_early(mut a: Assoc, mut pool: Pool) {
+    while before(a.received, a.highest) && !a.dead {
+        let .Some(c) = std.mem.replace(mut a.early[early_slot(after(a.received))], .None) else { return }
+        a.received = after(a.received)
+        accept(mut a, mut pool, c.flags, c.stream, c.ppid, c.data)
+    }
+}
+
+/// Stops waiting for data that the peer has given up on.
+priv fn skip_to(mut a: Assoc, mut pool: Pool, tsn: u32) {
+    if a.early.len() == 0 || !before(a.received, tsn) || tsn.wrapping_sub(a.received) >= REORDER { return }
+    while a.received != tsn {
+        a.received = after(a.received)
+        a.early[early_slot(a.received)] = .None
+    }
+    a.partial = .None
+    accept_early(mut a, mut pool)
+}
+
+/// Takes chunks in the order of their TSN, in which those of a message always follow each other.
+priv fn accept(mut a: Assoc, mut pool: Pool, flags: u8, stream: u16, ppid: u32, data: [u8]) {
+    if flags & 3 == FIRST | LAST {
+        message(mut a, mut pool, stream, ppid, data)
+        return
+    }
+    if flags & FIRST != 0 { a.partial = .Some([]) }
+    let .Some(whole) = std.mem.replace(mut a.partial, .None) else { return }
+    if whole.len() + data.len() > MAX_MESSAGE {
+        a.dead = true
+        return
+    }
+    whole.push_bytes(data)
+    if flags & LAST != 0 { message(mut a, mut pool, stream, ppid, whole) } else { a.partial = .Some(move whole) }
+}
+
+priv fn message(mut a: Assoc, mut pool: Pool, stream: u16, ppid: u32, data: [u8]) {
+    if ppid == PPID_CONTROL {
+        open_channel(mut a, mut pool, stream, data)
+        return
+    }
+    // Bedrock opens a second, unreliable channel but does not use it.
+    if !a.ready || stream != a.reliable || data.len() < 2 { return }
+    if a.segments.len() + data.len() > MAX_MESSAGE {
+        a.dead = true
+        return
+    }
+    a.segments.push_bytes(data[1..])
+    if data[0] == 0 { a.inbox.push(std.mem.take(mut a.segments)) }
+}
+
+priv fn open_channel(mut a: Assoc, mut pool: Pool, stream: u16, data: [u8]) {
+    if data.len() < 12 || data[0] != 3 { return }
+    let end = 12 + std.bytes.load_u16_be(data, 8).to_u64()
+    if data.len() < end { return }
+    let ack = pool.add([2])
+    queue(mut a, mut pool, ack, 0, 1, stream, 0, PPID_CONTROL)
+    pool.release(ack)
+    if std.bytes.cmp(data[12..end], "ReliableDataChannel") == .Equal {
+        a.reliable = stream
+        a.seq = 1
+        a.ready = true
+    }
+}
+
+// Sending.
+
+/// Queues a message on the reliable channel.
+pub fn Assoc.send(mut a: Assoc, mut pool: Pool, h: Handle) {
+    let total = pool.data(h).len()
+    let at: u64 = 0
+    while at < total {
+        let size = std.num.min(total - at, SEGMENT + 1)
+        queue(mut a, mut pool, h, at, size, a.reliable, a.seq, PPID_BINARY)
+        a.seq = a.seq.wrapping_add(1)
+        at += size
+    }
+    if a.backlog > MAX_BACKLOG { a.dead = true }
+}
+
+priv fn queue(mut a: Assoc, mut pool: Pool, h: Handle, from: u64, size: u64, stream: u16, seq: u16, ppid: u32) {
+    let at: u64 = 0
+    while at < size {
+        let len = std.num.min(size - at, MAX_DATA)
+        let flags = (if at == 0 { FIRST } else { 0 }) | (if at + len == size { LAST } else { 0 })
+        let chunk = Chunk { message: h, from: (from + at).to_u32(), len: len.to_u32(), ppid, stream, seq, flags }
+        if a.end.wrapping_sub(a.oldest).to_u64() == a.ring.len() { grow(mut a, chunk) }
+        let slot = a.slot(a.end)
+        a.ring[slot] = chunk
+        pool.retain(h)
+        a.end = after(a.end)
+        at += len
+    }
+    a.backlog += size
+}
+
+priv fn grow(mut a: Assoc, filler: Chunk) {
+    let size = std.num.max(a.ring.len() * 2, 256)
+    let ring = Vec.filled(size, filler)
+    let tsn = a.oldest
+    while tsn != a.end {
+        ring[tsn.to_u64() % size] = a.ring[a.slot(tsn)]
+        tsn = after(tsn)
+    }
+    a.ring = ring
+}
+
+priv fn sack(mut a: Assoc, mut pool: Pool, chunk: [u8], now: u64) {
+    let acked = std.bytes.load_u32_be(chunk, 4)
+    let gaps = std.bytes.load_u16_be(chunk, 12).to_u64()
+    if chunk.len() < 16 + gaps * 4 || before(after(acked), a.oldest) || before(a.fresh, after(acked)) { return }
+    let bytes: u32 = 0
+    let progress = false
+    while a.oldest != after(acked) {
+        let c = a.ring[a.slot(a.oldest)]
+        if c.state == .Flying {
+            a.flying -= c.len
+            bytes += c.len
+            if c.tries == 1 { measure(mut a, now - c.sent) }
+        } else if c.state == .Lost { a.lost -= 1 }
+        a.backlog -= c.len.to_u64()
+        pool.release(c.message)
+        a.oldest = after(a.oldest)
+        progress = true
+    }
+    let last = acked
+    let news = false
+    for i in 0..gaps {
+        let tsn = acked.wrapping_add(std.bytes.load_u16_be(chunk, 16 + i * 4).to_u32())
+        let stop = acked.wrapping_add(std.bytes.load_u16_be(chunk, 18 + i * 4).to_u32())
+        if before(tsn, a.oldest) || !before(stop, a.fresh) { continue }
+        while !before(stop, tsn) {
+            let slot = a.slot(tsn)
+            let c = a.ring[slot]
+            if c.state == .Flying {
+                a.flying -= c.len
+                bytes += c.len
+            } else if c.state == .Lost { a.lost -= 1 }
+            if c.state != .Acked {
+                a.ring[slot].state = .Acked
+                news = true
+            }
+            last = tsn
+            tsn = after(tsn)
+        }
+    }
+    if a.recovering is .Some(until) && before(until, after(acked)) { a.recovering = .None }
+    if news { find_lost(mut a, last) }
+    if progress && a.recovering.is_none() { open_window(mut a, bytes) }
+
+    a.peer_window = std.bytes.load_u32_be(chunk, 8).saturating_sub(a.flying)
+    if a.oldest == a.fresh { a.deadline = .None } else if progress { a.deadline = .Some(now + a.rto) }
+}
+
+/// Counts how often chunks before `last` were passed over. After three times they are sent again.
+priv fn find_lost(mut a: Assoc, last: u32) {
+    let tsn = a.oldest
+    while before(tsn, last) {
+        let slot = a.slot(tsn)
+        tsn = after(tsn)
+        // A chunk that was already sent again waits for the timer: old reports would count twice.
+        if a.ring[slot].state != .Flying || a.ring[slot].tries != 1 { continue }
+        a.ring[slot].skipped += 1
+        if a.ring[slot].skipped < 3 { continue }
+        a.ring[slot].state = .Lost
+        a.lost += 1
+        a.flying -= a.ring[slot].len
+        if a.recovering.is_none() {
+            a.recovering = .Some(a.fresh.wrapping_sub(1))
+            a.threshold = std.num.max(a.window / 2, 4 * MTU)
+            a.window = a.threshold
+            a.acked_partly = 0
+        }
+    }
+}
+
+priv fn open_window(mut a: Assoc, bytes: u32) {
+    // Only a window that is in use says anything about the network.
+    if a.flying + bytes + MTU < a.window || a.window > MAX_WINDOW { return }
+    if a.window <= a.threshold {
+        a.window += std.num.min(bytes, 8 * MTU)
+        return
+    }
+    a.acked_partly += bytes
+    if a.acked_partly >= a.window {
+        a.acked_partly -= a.window
+        a.window += MTU
+    }
+}
+
+priv fn measure(mut a: Assoc, rtt: u64) {
+    if a.srtt == 0 {
+        a.srtt = rtt + 1
+        a.rtt_var = rtt / 2
+    } else {
+        a.rtt_var = (3 * a.rtt_var + (std.num.max(rtt, a.srtt) - std.num.min(rtt, a.srtt))) / 4
+        a.srtt = (7 * a.srtt + rtt) / 8 + 1
+    }
+    a.rto = std.num.clamp(a.srtt + 4 * a.rtt_var, 300, 5000)
+}
+
+/// Gives up on everything in flight once nothing was acknowledged for too long.
+pub fn Assoc.check_timer(mut a: Assoc, now: u64) {
+    let .Some(deadline) = a.deadline else { return }
+    if now < deadline { return }
+    let tsn = a.oldest
+    while tsn != a.fresh {
+        let slot = a.slot(tsn)
+        if a.ring[slot].state == .Flying {
+            a.ring[slot].state = .Lost
+            a.lost += 1
+        }
+        tsn = after(tsn)
+    }
+    a.flying = 0
+    a.threshold = std.num.max(a.window / 2, 4 * MTU)
+    a.window = MTU
+    a.acked_partly = 0
+    a.recovering = .None
+    a.peer_window = std.num.max(a.peer_window, MTU)
+    a.rto = std.num.min(a.rto * 2, 5000)
+    a.deadline = .Some(now + a.rto)
+}
+
+/// The next chunk that may be sent now.
+priv fn next(a: Assoc) -> Option<u32> {
+    // An empty network may always carry one chunk, which also probes a closed window.
+    if a.flying > 0 && a.flying >= a.window { return .None }
+    if a.lost > 0 {
+        let tsn = a.oldest
+        while tsn != a.fresh {
+            if a.ring[a.slot(tsn)].state == .Lost { return .Some(tsn) }
+            tsn = after(tsn)
+        }
+    }
+    if a.fresh == a.end || (a.flying > 0 && a.ring[a.slot(a.fresh)].len > a.peer_window) { return .None }
+    .Some(a.fresh)
+}
+
+/// Writes the next packet to `out`. Returns whether there was something to send now.
+pub fn Assoc.transmit(mut a: Assoc, pool: Pool, mut out: Vec<u8>, now: u64) -> bool {
+    begin(a, mut out)
+    if a.control.len() > 0 {
+        out.push_bytes(a.control)
+        a.control.clear()
+        finish(mut out)
+        return true
+    }
+    if !a.established { return false }
+    if a.unacked > 0 && (a.unacked >= ACK_EVERY || now - a.unacked_since >= ACK_WAIT || before(a.received, a.highest) || next(a).is_some()) { write_sack(mut a, mut out) }
+    while next(a) is .Some(tsn) {
+        let slot = a.slot(tsn)
+        let c = a.ring[slot]
+        let len = c.len.to_u64()
+        if out.len() + 16 + padded(len) > MAX_PACKET { break }
+        out.push(DATA)
+        out.push(c.flags)
+        out.push_u16_be((16 + len).to_u16())
+        out.push_u32_be(tsn)
+        out.push_u16_be(c.stream)
+        out.push_u16_be(c.seq)
+        out.push_u32_be(c.ppid)
+        out.push_bytes(pool.data(c.message)[c.from.to_u64()..c.from.to_u64() + len])
+        for _ in len..padded(len) { out.push(0) }
+        if c.state == .Lost { a.lost -= 1 } else { a.fresh = after(a.fresh) }
+        a.ring[slot] = Chunk { state: .Flying, sent: now, tries: c.tries.saturating_add(1), skipped: 0, ..c }
+        a.flying += c.len
+        a.peer_window = a.peer_window.saturating_sub(c.len)
+        if a.deadline.is_none() { a.deadline = .Some(now + a.rto) }
+    }
+    if out.len() == 12 { return false }
+    finish(mut out)
+    true
+}
+
+/// Reports what has arrived, including the ranges after a gap.
+priv fn write_sack(mut a: Assoc, mut out: Vec<u8>) {
+    a.unacked = 0
+    let gaps: Vec<(u16, u16)> = []
+    let tsn = after(a.received)
+    while before(a.received, a.highest) && !before(a.highest, tsn) && gaps.len() < 32 {
+        if a.early[early_slot(tsn)].is_some() {
+            let offset = tsn.wrapping_sub(a.received).to_u16()
+            let last = gaps.len().saturating_sub(1)
+            if gaps.len() > 0 && gaps[last].1 + 1 == offset { gaps[last].1 = offset } else { gaps.push((offset, offset)) }
+        }
+        tsn = after(tsn)
+    }
+    out.push(SACK)
+    out.push(0)
+    out.push_u16_be((16 + gaps.len() * 4).to_u16())
+    out.push_u32_be(a.received)
+    out.push_u32_be(RECEIVE_WINDOW)
+    out.push_u16_be(gaps.len().to_u16())
+    out.push_u16_be(0)
+    for g in gaps {
+        out.push_u16_be(g.0)
+        out.push_u16_be(g.1)
+    }
+}
+
+/// Writes an ABORT, which ends the association at once.
+pub fn Assoc.abort(a: Assoc, mut out: Vec<u8>) {
+    begin(a, mut out)
+    out.push_u32_be(0x06000004)
+    finish(mut out)
+}
+
+priv fn begin(a: Assoc, mut out: Vec<u8>) {
+    out.clear()
+    out.push_u16_be(5000)
+    out.push_u16_be(5000)
+    out.push_u32_be(a.peer_tag)
+    out.push_u32_be(0)
+}
+
+priv fn finish(mut out: Vec<u8>) {
+    let sum = std.hash.crc32c(out)
+    out.put_u32_le(8, sum)
+}

@@ -1,0 +1,61 @@
+/// The items that creatures eat, hold and leave behind, looked up once.
+namespace redback
+
+pub struct Habits {
+    pub foods: Vec<u16>,
+    /// What it has in its hand, or 0.
+    pub holds: u16,
+    /// Raw and cooked, in the order of the creature's loot.
+    pub loot: Vec<(u16, u16)>,
+}
+
+priv const TOOLS: [(str, Special); 17] = [
+    ("bone_meal", .BoneMeal), ("bow", .Bow), ("snowball", .Snowball), ("egg", .Egg), ("ender_pearl", .Pearl), ("shears", .Shears), ("experience_bottle", .Bottle),
+    ("cake", .Cake), ("name_tag", .NameTag), ("minecart", .Cart), ("wooden_hoe", .Hoe), ("stone_hoe", .Hoe), ("copper_hoe", .Hoe), ("iron_hoe", .Hoe), ("golden_hoe", .Hoe), ("diamond_hoe", .Hoe), ("netherite_hoe", .Hoe),
+]
+
+priv const PLENTY: [(str, u8); 14] = [
+    ("coal", 1), ("diamond", 1), ("emerald", 1), ("lapis_lazuli", 1), ("quartz", 1), ("raw_iron", 1), ("raw_gold", 1), ("raw_copper", 1), ("gold_nugget", 1), ("amethyst_shard", 1),
+    ("redstone", 2), ("sweet_berries", 2), ("glowstone_dust", 4), ("melon_slice", 9),
+]
+
+/// Tells the items what they are used for.
+pub fn Items.appoint(mut t: Items, life: Life) {
+    for (name, special) in TOOLS { t.all[t.find(name).to_u64()].special = special }
+    for name in ["golden_helmet", "golden_chestplate", "golden_leggings", "golden_boots"] { t.all[t.find(name).to_u64()].golden = true }
+    for (name, how) in PLENTY { t.all[t.find(name).to_u64()].plenty = how }
+    let bottle = t.find("glass_bottle")
+    for (name, special, left) in [("potion", Special.Drink, bottle), ("splash_potion", .Splash, 0), ("milk_bucket", .Milk, t.find("bucket"))] {
+        // Every potion is a variant of the same item.
+        let id = t.all[t.find(name).to_u64()].id
+        for i in 1..t.all.len() {
+            if t.all[i].id != id { continue }
+            t.all[i].special = special
+            t.all[i].always_edible = special != .Splash
+            if left != 0 { t.all[i].leftover = left }
+        }
+    }
+    for i in 1..t.all.len() { if t.all[i].name.ends_with("_boat") && !t.all[i].name.ends_with("_chest_boat") || t.all[i].name == "bamboo_raft" { t.all[i].special = .Boat } }
+    // Buckets keep their old use, and the names of variants are those of the first.
+    for i in 1..t.all.len() { if t.all[i].name.len() == 0 && t.all[i].id != 0 { if t.first_name(t.all[i].id) is .Some(name) { t.all[i].name = move name } } }
+    for kind in 0..life.creatures.len() {
+        // The names of eggs are those of the creatures, without the 2 of newer versions.
+        let c = life.creatures[kind]
+        let egg = t.find("${if c.name.ends_with("_v2") { c.name[..c.name.len() - 3] } else { c.name[..] }}_spawn_egg")
+        if egg == 0 { egg = t.find("${c.java_name}_spawn_egg") }
+        if egg == 0 { continue }
+        t.all[egg.to_u64()].special = .SpawnEgg
+        t.all[egg.to_u64()].creature = kind.to_u8()
+    }
+}
+
+pub fn Creature.habits(c: Creature, items: Items) -> Habits {
+    let foods: Vec<u16> = []
+    for f in c.food { foods.push(items.find(f)) }
+    let loot: Vec<(u16, u16)> = []
+    for l in c.loot {
+        let raw = items.find(l.item)
+        loot.push((raw, if l.cooked.len() > 0 { items.find(l.cooked) } else { raw }))
+    }
+    Habits { foods: move foods, holds: if c.holds.len() > 0 { items.find(c.holds) } else { 0 }, loot: move loot }
+}

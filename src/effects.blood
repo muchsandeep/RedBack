@@ -1,0 +1,292 @@
+/// Effects: what potions, some food and beacons of misfortune do to players for a while.
+namespace redback
+
+// The numbers of effects in the protocol.
+pub const SPEED: u8 = 1
+pub const SLOWNESS: u8 = 2
+pub const HASTE: u8 = 3
+pub const FATIGUE: u8 = 4
+pub const STRENGTH: u8 = 5
+pub const HEALING: u8 = 6
+pub const HARMING: u8 = 7
+pub const JUMPING: u8 = 8
+pub const NAUSEA: u8 = 9
+pub const REGENERATION: u8 = 10
+pub const RESISTANCE: u8 = 11
+pub const FIRE_RESISTANCE: u8 = 12
+pub const WATER_BREATHING: u8 = 13
+pub const INVISIBILITY: u8 = 14
+pub const NIGHT_VISION: u8 = 16
+pub const HUNGER: u8 = 17
+pub const WEAKNESS: u8 = 18
+pub const POISON: u8 = 19
+pub const WITHER: u8 = 20
+pub const HEALTH_BOOST: u8 = 21
+pub const ABSORPTION: u8 = 22
+pub const SATURATION: u8 = 23
+pub const LEVITATION: u8 = 24
+pub const FATAL_POISON: u8 = 25
+pub const CONDUIT_POWER: u8 = 26
+pub const SLOW_FALLING: u8 = 27
+
+/// The names of the effects, in the order of their numbers, which begin with 1.
+priv const EFFECT_NAMES: [str; 30] = [
+    "speed", "slowness", "haste", "mining_fatigue", "strength", "instant_health", "instant_damage", "jump_boost", "nausea", "regeneration", "resistance", "fire_resistance",
+    "water_breathing", "invisibility", "blindness", "night_vision", "hunger", "weakness", "poison", "wither", "health_boost", "absorption", "saturation", "levitation",
+    "fatal_poison", "conduit_power", "slow_falling", "bad_omen", "village_hero", "darkness",
+]
+/// Effects that last longer than this do not end.
+pub const FOREVER: i32 = 100000000
+
+@derive(Copy, std.Eq) pub struct Effect {
+    pub kind: u8,
+    /// Counts from 1.
+    pub level: i32,
+    /// The ticks that are left.
+    pub left: i32,
+}
+
+/// The number of the effect with a name, or 0.
+pub fn effect_named(name: str) -> u8 {
+    let short = if name.starts_with("minecraft:") { name[10..] } else { name[..] }
+    for i in 0..EFFECT_NAMES.len() { if EFFECT_NAMES[i] == short { return (i + 1).to_u8() } }
+    0
+}
+pub fn Effect.name(e: Effect) -> str { EFFECT_NAMES[e.kind.to_u64() - 1].clone() }
+/// Whether an effect does all it does at once.
+pub fn sudden(kind: u8) -> bool { kind == HEALING || kind == HARMING || kind == SATURATION }
+
+priv fn lasting(kind: u8, level: i32, seconds: i32) -> Effect { Effect { kind, level, left: seconds * 20 } }
+priv fn only(kind: u8, level: i32, seconds: i32) -> Vec<Effect> { [lasting(kind, level, seconds)] }
+/// What sudden effects of a level do, compared with the first one.
+priv fn strength_of(level: i32) -> f32 { (1i32 << std.num.min(level - 1, 20)).to_f32() }
+
+/// What is in a bottle, by the variant of the item. Water and its like do nothing.
+pub fn potion_effects(potion: u32) -> Vec<Effect> {
+    match potion {
+        5 => only(NIGHT_VISION, 1, 180),
+        6 => only(NIGHT_VISION, 1, 480),
+        7 => only(INVISIBILITY, 1, 180),
+        8 => only(INVISIBILITY, 1, 480),
+        9 => only(JUMPING, 1, 180),
+        10 => only(JUMPING, 1, 480),
+        11 => only(JUMPING, 2, 90),
+        12 => only(FIRE_RESISTANCE, 1, 180),
+        13 => only(FIRE_RESISTANCE, 1, 480),
+        14 => only(SPEED, 1, 180),
+        15 => only(SPEED, 1, 480),
+        16 => only(SPEED, 2, 90),
+        17 => only(SLOWNESS, 1, 90),
+        18 => only(SLOWNESS, 1, 240),
+        19 => only(WATER_BREATHING, 1, 180),
+        20 => only(WATER_BREATHING, 1, 480),
+        21 => only(HEALING, 1, 0),
+        22 => only(HEALING, 2, 0),
+        23 => only(HARMING, 1, 0),
+        24 => only(HARMING, 2, 0),
+        25 => only(POISON, 1, 45),
+        26 => only(POISON, 1, 120),
+        27 => only(POISON, 2, 22),
+        28 => only(REGENERATION, 1, 45),
+        29 => only(REGENERATION, 1, 120),
+        30 => only(REGENERATION, 2, 22),
+        31 => only(STRENGTH, 1, 180),
+        32 => only(STRENGTH, 1, 480),
+        33 => only(STRENGTH, 2, 90),
+        34 => only(WEAKNESS, 1, 90),
+        35 => only(WEAKNESS, 1, 240),
+        36 => only(WITHER, 1, 40),
+        37 => [Effect { kind: RESISTANCE, level: 3, left: 400 }, Effect { kind: SLOWNESS, level: 4, left: 400 }],
+        38 => [Effect { kind: RESISTANCE, level: 3, left: 800 }, Effect { kind: SLOWNESS, level: 4, left: 800 }],
+        39 => [Effect { kind: RESISTANCE, level: 4, left: 400 }, Effect { kind: SLOWNESS, level: 6, left: 400 }],
+        40 => only(SLOW_FALLING, 1, 90),
+        41 => only(SLOW_FALLING, 1, 240),
+        42 => only(SLOWNESS, 4, 20),
+        _ => [],
+    }
+}
+
+/// What food does besides filling: the chance in percent, and the effect.
+priv fn food_effects(name: str) -> Vec<(i32, Effect)> {
+    match name {
+        "golden_apple" => [(100, lasting(REGENERATION, 2, 5)), (100, lasting(ABSORPTION, 1, 120))],
+        "enchanted_golden_apple" => [(100, lasting(REGENERATION, 2, 30)), (100, lasting(ABSORPTION, 4, 120)), (100, lasting(RESISTANCE, 1, 300)), (100, lasting(FIRE_RESISTANCE, 1, 300))],
+        "rotten_flesh" => [(80, lasting(HUNGER, 1, 30))],
+        "chicken" => [(30, lasting(HUNGER, 1, 30))],
+        "spider_eye" => [(100, lasting(POISON, 1, 5))],
+        "poisonous_potato" => [(60, lasting(POISON, 1, 5))],
+        "pufferfish" => [(100, lasting(HUNGER, 3, 15)), (100, lasting(NAUSEA, 1, 15)), (100, lasting(POISON, 2, 60))],
+        _ => [],
+    }
+}
+
+/// The level of an effect that a player has, or 0.
+pub fn Player.under(p: Player, kind: u8) -> i32 {
+    for e in p.effects { if e.kind == kind { return e.level } }
+    0
+}
+pub fn Player.full_health(p: Player) -> f32 { FULL_HEALTH + p.under(HEALTH_BOOST).to_f32() * 4.0 }
+/// How fast a player walks, compared with others.
+pub fn Player.pace(p: Player) -> f32 { std.num.max((1.0 + p.under(SPEED).to_f32() * 0.2) * (1.0 - p.under(SLOWNESS).to_f32() * 0.15), 0.0) }
+
+/// Puts an effect on a player. A weaker one than there is does nothing.
+pub fn Game.affect(mut g: Game, i: u64, e: Effect) {
+    if g.players[i].dead || g.players[i].mode == .Spectator { return }
+    match e.kind {
+        HEALING => {
+            g.players[i].cure(4.0 * strength_of(e.level))
+            return
+        },
+        HARMING => {
+            let _ = g.hurt(i, 6.0 * strength_of(e.level), "was killed by magic", .Magic)
+            return
+        },
+        SATURATION => {
+            g.players[i].food = std.num.min(g.players[i].food + e.level, FULL_FOOD)
+            g.players[i].saturation = std.num.min(g.players[i].saturation + e.level.to_f32() * 2.0, g.players[i].food.to_f32())
+            g.players[i].stats_changed = true
+            return
+        },
+        _ => {},
+    }
+    let old = g.players[i].effects.find_index { o => o.kind == e.kind }
+    if old is .Some(k) {
+        let o = g.players[i].effects[k]
+        if o.level > e.level || (o.level == e.level && o.left >= e.left) { return }
+        g.players[i].effects[k] = e
+    } else { g.players[i].effects.push(e) }
+    if e.kind == ABSORPTION { g.players[i].padding = e.level.to_f32() * 4.0 }
+    g.players[i].out.effect(if old.is_some() { 2 } else { 1 }, e)
+    g.effects_changed(i, e.kind)
+}
+
+/// Takes an effect from a player. Returns whether there was one.
+pub fn Game.relieve(mut g: Game, i: u64, kind: u8) -> bool {
+    let .Some(k) = g.players[i].effects.find_index({ o => o.kind == kind }) else { return false }
+    let _ = try g.players[i].effects.swap_remove(k)
+    if kind == ABSORPTION { g.players[i].padding = 0.0 }
+    g.players[i].out.effect(3, Effect { kind, level: 1, left: 0 })
+    g.players[i].health = std.num.min(g.players[i].health, g.players[i].full_health())
+    g.effects_changed(i, kind)
+    true
+}
+pub fn Game.relieve_all(mut g: Game, i: u64) { while g.players[i].effects.len() > 0 { let _ = g.relieve(i, g.players[i].effects[0].kind) } }
+
+priv fn Game.effects_changed(mut g: Game, i: u64, kind: u8) {
+    g.players[i].stats_changed = true
+    if kind == SPEED || kind == SLOWNESS { g.players[i].out.pace(g.players[i].pace()) }
+    if kind != INVISIBILITY { return }
+    let hidden = g.players[i].under(INVISIBILITY) > 0
+    g.players[i].flags = if hidden { g.players[i].flags | INVISIBLE } else { g.players[i].flags & ~INVISIBLE }
+    g.show_flags(i)
+}
+
+/// Tells a client that has just come to a world, or back to life, how its player is.
+pub fn Game.show_effects(mut g: Game, i: u64) {
+    for k in 0..g.players[i].effects.len() { g.players[i].out.effect(1, g.players[i].effects[k]) }
+    if g.players[i].pace() != 1.0 { g.players[i].out.pace(g.players[i].pace()) }
+    g.players[i].stats_changed = true
+}
+
+priv fn Player.cure(mut p: Player, points: f32) {
+    p.health = std.num.min(p.health + points, p.full_health())
+    p.stats_changed = true
+}
+
+/// Whether something that happens in some rhythm happens now. Each level doubles the pace.
+priv fn Effect.every(e: Effect, ticks: i32) -> bool { e.left % std.num.max(ticks >> std.num.min(e.level - 1, 10), 1) == 0 }
+
+/// Lets the effects of a player work for a tick.
+pub fn Game.feel(mut g: Game, i: u64) {
+    let k: u64 = 0
+    while k < g.players[i].effects.len() {
+        let e = g.players[i].effects[k]
+        if e.left < FOREVER { g.players[i].effects[k].left -= 1 }
+        if e.left <= 0 {
+            let _ = g.relieve(i, e.kind)
+            continue
+        }
+        k += 1
+        match e.kind {
+            REGENERATION => if e.every(50) && g.players[i].health < g.players[i].full_health() { g.players[i].cure(1.0) },
+            POISON => if e.every(25) && g.players[i].health > 1.0 { let _ = g.hurt(i, std.num.min(1.0, g.players[i].health - 1.0), "was poisoned", .Magic) },
+            FATAL_POISON => if e.every(25) { let _ = g.hurt(i, 1.0, "was poisoned", .Magic) },
+            WITHER => if e.every(40) { let _ = g.hurt(i, 1.0, "withered away", .Magic) },
+            HUNGER => g.players[i].tire(e.level.to_f32() * 0.005),
+            LEVITATION | SLOW_FALLING => { g.players[i].fall_from = g.players[i].y },
+            _ => {},
+        }
+        if g.players[i].dead { return }
+    }
+}
+
+/// A player has drunk or eaten something with effects.
+pub fn Game.swallowed(mut g: Game, i: u64, item: u16) {
+    let name = g.items.of(item).name.clone()
+    match g.items.of(item).special {
+        .Milk => g.relieve_all(i),
+        .Drink => { for e in potion_effects(g.items.of(item).variant) { g.affect(i, e) } },
+        _ => { for (chance, e) in food_effects(name) { if g.random.below(100) < chance { g.affect(i, e) } } },
+    }
+    if name == "honey_bottle" { let _ = g.relieve(i, POISON) }
+}
+
+/// A bottle breaks: its contents reach everybody around, less with the distance.
+pub fn Game.splash(mut g: Game, potion: u32, x: f32, y: f32, z: f32, by: Option<u64>, foe: i64) {
+    g.sound("glass", x, y, z, .None, .None)
+    let b = Buf.new()
+    b.level_event(2002, x, y, z, potion_colour(potion))
+    g.show_at(block_of(x), block_of(y), block_of(z), .None, b)
+    let effects = potion_effects(potion)
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing || g.players[i].dead { continue }
+        let far = square(g.players[i].x - x, g.players[i].feet() + 1.0 - y, g.players[i].z - z).sqrt()
+        if far >= 4.0 { continue }
+        for e in effects { if part_of(e, 1.0 - far / 4.0) is .Some(rest) { g.affect(i, rest) } }
+    }
+    let m = g.mobs.len()
+    while m > 0 {
+        m -= 1
+        let far = square(g.mobs[m].x - x, g.mobs[m].y + g.mobs[m].height() * 0.5 - y, g.mobs[m].z - z).sqrt()
+        if far >= 4.0 || g.mobs[m].health <= 0.0 { continue }
+        for e in effects { if part_of(e, 1.0 - far / 4.0) is .Some(rest) { g.affect_mob(m, rest, by, foe) } }
+    }
+}
+/// What of an effect arrives. Sudden ones count in full nearby, and lasting ones are shorter.
+priv fn part_of(e: Effect, share: f32) -> Option<Effect> {
+    if sudden(e.kind) { return if share > 0.25 { .Some(e) } else { .None } }
+    let left = (e.left.to_f32() * share * 0.75 + 0.5).to_i32()
+    if left < 20 { .None } else { .Some(Effect { left, ..e }) }
+}
+
+/// Creatures feel what heals and hurts. For the undead it is the other way round.
+priv fn Game.affect_mob(mut g: Game, m: u64, e: Effect, by: Option<u64>, foe: i64) {
+    let points = strength_of(e.level)
+    let undead = g.kind_of(m).undead()
+    if (e.kind == HARMING && !undead) || (e.kind == HEALING && undead) { let _ = g.hurt_mob(m, 6.0 * points, by, foe) } else if e.kind == HARMING || e.kind == HEALING {
+        g.mobs[m].health = std.num.min(g.mobs[m].health + 4.0 * points, g.kind_of(m).health)
+    } else if (e.kind == POISON || e.kind == WITHER) && !undead { g.mobs[m].poison = std.num.max(g.mobs[m].poison, e.left) }
+}
+
+priv fn potion_colour(potion: u32) -> i32 {
+    let effects = potion_effects(potion)
+    if effects.len() == 0 { return 0x385DC6 }
+    match effects[0].kind {
+        SPEED => 0x33EBFF,
+        SLOWNESS => 0x8BAFE0,
+        STRENGTH => 0xFFC700,
+        HEALING => 0xF82423,
+        HARMING => 0xA9656A,
+        JUMPING => 0xFDFF84,
+        REGENERATION => 0xCD5CAB,
+        RESISTANCE => 0x9146F0,
+        FIRE_RESISTANCE => 0xFF9900,
+        WATER_BREATHING => 0x98DAC0,
+        INVISIBILITY => 0xF6F6F6,
+        NIGHT_VISION => 0xC2FF66,
+        WEAKNESS => 0x484D48,
+        POISON => 0x87A363,
+        WITHER => 0x736156,
+        _ => 0xF3CFB9,
+    }
+}

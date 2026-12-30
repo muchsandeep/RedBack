@@ -1,0 +1,112 @@
+/// One creature: where it is, how it is doing and what it is up to.
+namespace redback
+
+@derive(Copy, std.Eq) pub enum Doing { Resting, Strolling, Chasing, Fleeing, Coming }
+
+pub struct Mob {
+    pub id: i64,
+    pub kind: u8,
+    /// The feet, the speed in blocks per tick, and where it looks in degrees.
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub vx: f32 = 0.0,
+    pub vy: f32 = 0.0,
+    pub vz: f32 = 0.0,
+    pub yaw: f32,
+    pub head: f32,
+    pub ground: bool = false,
+    pub wet: bool = false,
+    pub fall_from: f32,
+    pub chunk_x: i32 = 0,
+    pub chunk_z: i32 = 0,
+
+    pub health: f32,
+    /// How large slimes are, and the colour of the wool of sheep.
+    pub size: i32 = 1,
+    pub colour: u8 = 0,
+    pub sheared: bool = false,
+    /// The item in its hand.
+    pub item: Stack,
+    pub burning: i32 = 0,
+    /// Ticks it is poisoned.
+    pub poison: i32 = 0,
+    pub air: i32 = FULL_AIR,
+    pub safe_until: u64 = 0,
+    pub last_damage: f32 = 0.0,
+    /// The player who hit it last, and when.
+    pub hit_by: Option<u64> = .None,
+    pub hit_at: u64 = 0,
+    /// The nearest player and the square of the distance. Looked up now and then.
+    pub nearest: Option<u64> = .None,
+    pub near: f32 = 0.0,
+
+    pub doing: Doing = .Resting,
+    /// The player it is after, and the creature it is after, or 0.
+    pub prey: Option<u64> = .None,
+    pub foe: i64 = 0,
+    pub angry_until: u64 = 0,
+    /// Where it wants to go.
+    pub goal_x: f32 = 0.0,
+    pub goal_y: f32 = 0.0,
+    pub goal_z: f32 = 0.0,
+    /// The tick until which it wants to, and the one in which it took the last step.
+    pub goal_at: u64 = 0,
+    pub step_at: u64,
+    /// Whether something was in its way in the last tick.
+    pub stopped: bool = false,
+    pub path: Vec<(i32, i32, i32)> = [],
+    pub step: u64 = 0,
+    pub search_at: u64 = 0,
+    pub ready_at: u64 = 0,
+    pub fuse: i32 = 0,
+    /// Below zero for the young, who grow up at 0. Above it, ticks until it can have young again.
+    pub age: i32 = 0,
+    pub love: i32 = 0,
+    pub egg_in: i32 = 6000,
+
+    /// It stays when nobody is near, and is saved.
+    pub stays: bool,
+    pub since: u64,
+    /// Where clients think it is.
+    pub sent_x: f32,
+    pub sent_y: f32,
+    pub sent_z: f32,
+    pub sent_yaw: f32,
+    pub flags: u64 = 0,
+    /// A stack whose name it has, or nothing.
+    pub label: u16 = 0,
+    pub shop: Shop = Shop {},
+    // What its kind is like.
+    pub mind: Mind,
+    pub wool: bool,
+    pub full_width: f32,
+    pub full_height: f32,
+}
+
+pub fn Mob.new(id: i64, kind: u8, of: Creature, x: f32, y: f32, z: f32, yaw: f32, now: u64) -> Mob {
+    Mob {
+        id, kind, x, y, z, yaw, head: yaw, fall_from: y, health: of.health, item: Stack.default(), step_at: now, stays: of.category == .Animal || of.category == .Other, since: now,
+        sent_x: x, sent_y: y, sent_z: z, sent_yaw: yaw, mind: of.mind, wool: of.wool, full_width: of.width, full_height: of.height,
+    }
+}
+
+pub fn Mob.young(m: Mob) -> bool { m.age < 0 }
+/// Slimes come in three sizes, and the young are half as large.
+pub fn Mob.scale(m: Mob) -> f32 { if m.mind == .Hopper { m.size.to_f32() * 0.25 } else if m.young() { 0.5 } else { 1.0 } }
+pub fn Mob.width(m: Mob) -> f32 { m.full_width * m.scale() }
+pub fn Mob.height(m: Mob) -> f32 { m.full_height * m.scale() }
+
+pub fn Mob.actor(m: Mob, name: str, items: Items) -> Actor {
+    let slime = m.mind == .Hopper
+    let trade: Option<(i32, i32, i32)> = if m.shop.open { .Some((m.shop.job.to_i32() % WANDERER.to_i32(), m.shop.tier() - 1, m.shop.points)) } else { .None }
+    Actor {
+        id: m.id, kind: name.clone(), x: m.x, y: m.y, z: m.z, vx: m.vx, vy: m.vy, vz: m.vz, yaw: m.yaw, flags: m.flags,
+        name: items.tag(Stack { tag: m.label, ..Stack.default() }).name.clone(),
+        detail: if trade is .Some((job, tier, points)) { .Trader(job, tier, points) } else if slime { .Variant(m.size) } else if m.wool { .Colour(m.colour) } else { .None }, scale: if slime { 1.0 } else { m.scale() }, width: m.width(), height: m.height(),
+    }
+}
+
+/// The square of the distance to a place.
+pub fn Mob.far_from(m: Mob, x: f32, y: f32, z: f32) -> f32 { square(m.x - x, m.y - y, m.z - z) }
+pub fn square(x: f32, y: f32, z: f32) -> f32 { x * x + y * y + z * z }

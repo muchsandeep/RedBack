@@ -1,0 +1,178 @@
+/// Generates the world. The same seed always gives the same world, and a chunk depends on nothing
+/// but the seed and its position, so chunks can be made in any order and by any task.
+namespace redback
+
+/// Bare land that is kept: enough that every task can hold the nine pieces it needs, and that what
+/// lies along the edge of a player's view is still there when the next row is made.
+priv const LANDS: u64 = 256
+priv const PLANS: u64 = 1024
+
+pub struct Terrain {
+    pub seed: u64,
+    pub flat: bool,
+    blocks: Blocks,
+    life: Life,
+    ground: Ground,
+    /// What data/terrain.bin contains.
+    data: Vec<u8>,
+    /// Moves the borders between biomes.
+    wobble: u64,
+    lands: Shelf<Bare>,
+    plans: Shelf<Plan>,
+    traits: std.sync.Shared<Traits>,
+    kit: std.sync.Shared<Kit>,
+    sites: Sites,
+    warmth: Warmth,
+}
+
+/// What a task needs for making chunks.
+pub struct Maker { packer: Packer, digger: Digger }
+
+/// `data` and `buildings` are what data/terrain.bin and data/buildings.bin contain.
+pub fn Terrain.new(seed: u64, flat: bool, move blocks: Blocks, move life: Life, move data: Vec<u8>, buildings: [u8]) -> Terrain needs { redback.crypto.OpenSsl } {
+    let bytes = Buf.new()
+    bytes.u64(seed)
+    let digest = redback.crypto.sha256(bytes.bytes)
+    let ground = Ground.new(seed, data)
+    let wobble = std.bytes.load_u64_le(digest, 0)
+    let traits = std.sync.Shared.new(Traits.new(blocks))
+    let kit = std.sync.Shared.new(Kit.parse(buildings))
+    let digger = Digger.new(ground, data, wobble)
+    let sites = Sites.new(seed, kit.share(), ground, mut digger)
+    Terrain {
+        seed, flat, blocks: move blocks, life: move life, ground: move ground, data: move data, wobble,
+        lands: Shelf.new(LANDS), plans: Shelf.new(PLANS), traits: move traits, kit: move kit, sites: move sites, warmth: Warmth.new(),
+    }
+}
+pub fn Terrain.free(move t: Terrain) {
+    let Terrain { lands, plans, traits, kit, sites, .. } = move t
+    sites.free()
+    std.sync.Shared.release(move kit)
+    std.sync.Shared.release(move traits)
+    lands.free()
+    plans.free()
+}
+pub fn Terrain.maker(t: Terrain) -> Maker { Maker { packer: Packer.new(), digger: Digger.new(t.ground, t.data, t.wobble) } }
+
+/// The bare land of a chunk, which is shared and has to be released.
+priv fn Terrain.land(t: Terrain, mut d: Digger, of: i32, x: i32, z: i32) -> std.sync.Shared<Bare> {
+    t.lands.get((of.to_u32(), x, z)) { => t.dig(mut d, of, x, z) }
+}
+
+/// The plans of the buildings that may reach a chunk or, with `more`, those next to it. They are
+/// shared and have to be released.
+priv fn Terrain.buildings(t: Terrain, mut d: Digger, of: i32, x: i32, z: i32, more: i32) -> Vec<std.sync.Shared<Plan>> {
+    let out = Vec.new_linear<std.sync.Shared<Plan>>()
+    for (kind, cx, cz) in t.sites.around(mut d.mines, of, x, z, more) {
+        let plan = t.plans.get((kind.tag().to_u32(), cx, cz)) { => t.sites.plan(t.ground, mut d, kind, cx, cz) }
+        if (plan.with { p => p.pieces.is_empty() }) { std.sync.Shared.release(move plan) } else { out.push_linear(move plan) }
+    }
+    out
+}
+
+/// Makes the bare land of a chunk, which fits the buildings nearby.
+priv fn Terrain.dig(t: Terrain, mut d: Digger, of: i32, x: i32, z: i32) -> Bare {
+    let near = t.buildings(mut d, of, x, z, 0)
+    d.beard.clear()
+    for i in 0..near.len() { near[i].with { p => d.beard.gather(p, x, z) } }
+    Vec.drain_with(move near) { move p => std.sync.Shared.release(move p) }
+    d.shaped = true
+    let land = t.dig_shaped(mut d, of, x, z)
+    d.shaped = false
+    land
+}
+priv fn Terrain.dig_shaped(t: Terrain, mut d: Digger, of: i32, x: i32, z: i32) -> Bare {
+    let cubes = Vec.with_capacity<u8>(1536)
+    if of == realm.NETHER {
+        let blocks = d.dig_nether(t.ground, t.seed, x, z)
+        for i in 0i32..16 {
+            let b = t.ground.deep_biome(x * 4 + (i >> 2), z * 4 + (i & 3))
+            for _ in 0..96 { cubes.push(b) }
+        }
+        return Bare.new(move blocks, move cubes)
+    }
+    let blocks = d.dig(t.ground, t.seed, x, z)
+    for i in 0i32..1536 { cubes.push(d.s.cube(t.ground, mut d.m, x * 4 + i / 384, i % 96 - 16, z * 4 + i / 96 % 4)) }
+    Bare.new(move blocks, move cubes)
+}
+
+/// Makes a chunk. `cx` says which realm it is in.
+pub fn Terrain.make(t: Terrain, mut m: Maker, cx: i32, cz: i32) -> Packed {
+    let of = realm.of_chunk(cx)
+    if t.flat && of == realm.OVERWORLD { return t.make_flat(mut m, of) }
+    let (blocks, cubes, notes) = t.grow(mut m.digger, of, realm.plain(cx), cz, 99)
+    t.pack(mut m, blocks, cubes, move notes, of)
+}
+
+/// Makes the blocks, biomes and notes of a chunk. Only tests stop after some of the `steps`.
+pub fn Terrain.grow(t: Terrain, mut d: Digger, of: i32, x: i32, z: i32, steps: i32) -> (Vec<u16>, Vec<u8>, Vec<Note>) {
+    let around = Vec.new_linear<std.sync.Shared<Bare>>()
+    for i in 0i32..9 { around.push_linear(t.land(mut d, of, x + i / 3 - 1, z + i % 3 - 1)) }
+    let plans = t.buildings(mut d, of, x, z, 1)
+    let p = Plot.new(t.seed, x, z, move around, move plans, t.traits.share(), t.kit.share())
+    if of == realm.OVERWORLD {
+        if steps > 0 { for i in 0i32..9 { p.ores(x + i / 3 - 1, z + i % 3 - 1) } }
+        if steps > 1 {
+            p.geode()
+            p.lake()
+            p.cave_life()
+            p.springs()
+        }
+        if steps > 2 && steps < 100 { p.buildings() }
+        if steps > 3 { for i in 0i32..9 { p.forest(x + i / 3 - 1, z + i % 3 - 1) } }
+        if steps > 4 {
+            p.upright()
+            for i in 0i32..9 { p.meadow(x + i / 3 - 1, z + i % 3 - 1) }
+        }
+        if steps > 5 { p.frost(t.warmth) }
+    } else {
+        if steps > 0 { p.deep_stone() }
+        if steps > 1 && steps < 100 { p.buildings() }
+        if steps > 2 { p.deep_life() }
+    }
+    Plot.finish(move p)
+}
+
+priv fn Terrain.make_flat(t: Terrain, mut m: Maker, of: i32) -> Packed {
+    let blocks: Vec<u16> = Vec.filled(LAND, AIR)
+    for column in 0..256u64 {
+        blocks[column * 16] = BLOCK_BEDROCK
+        blocks[column * 16 + 1] = BLOCK_DIRT
+        blocks[column * 16 + 2] = BLOCK_DIRT
+        blocks[column * 16 + 3] = BLOCK_GRASS_BLOCK
+    }
+    t.pack(mut m, blocks, Vec.filled(1536, PLAINS), [], of)
+}
+
+priv fn Terrain.pack(t: Terrain, mut m: Maker, blocks: [u16], cubes: [u8], move notes: Vec<Note>, of: i32) -> Packed {
+    let first = realm.first_section(of)
+    Packed.make(mut m.packer, blocks, m.packer.biomes(cubes, first, first + realm.sections(of)), move notes, t.blocks)
+}
+
+/// Finds a building of a kind near a chunk, or gives up after some milliseconds. With `first` its
+/// first piece must be of that sort. In flat worlds there are only those of the Nether.
+pub fn Terrain.locate(t: Terrain, mut m: Maker, kind: Site, first: Option<Part>, cx: i32, cz: i32, millis: u64) -> Option<(i32, i32)> needs { std.sys.Clock } {
+    if t.flat && kind.realm() == realm.OVERWORLD { return .None }
+    t.sites.locate(t.ground, mut m.digger, kind, first, cx, cz, millis)
+}
+
+priv const AROUND_X: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+priv const AROUND_Z: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+
+/// Finds dry land for the start, as close to the middle of the world as possible. Returns the x and
+/// z of its chunk.
+pub fn Terrain.start(t: Terrain) -> (i32, i32) {
+    if t.flat { return (0, 0) }
+    let m = Memory.new()
+    for ring in 0i32..200 {
+        for side in 0..if ring == 0 { 1u64 } else { 8 } {
+            let (x, z) = (AROUND_X[side] * ring * 4, AROUND_Z[side] * ring * 4)
+            let level = t.ground.level(mut m, x * 16 + 8, z * 16 + 8)
+            if level == NOWHERE || level < 64 || level > 110 { continue }
+            let b = t.ground.biome(mut m, x * 16 + 8, level, z * 16 + 8)
+            let wet = is_ocean(b) || b == RIVER || b == FROZEN_RIVER || b == BEACH || b == SNOWY_BEACH || b == STONY_SHORE
+            if !wet { return (x, z) }
+        }
+    }
+    (0, 0)
+}

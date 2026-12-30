@@ -1,0 +1,152 @@
+/// Explosions, and the TNT that causes most of them.
+namespace redback
+
+/// Explosions in one tick. More TNT waits for the next one, so a big heap takes longer instead of
+/// stopping the server.
+priv const BLASTS: i32 = 6
+priv const TNT_SIZE: f32 = 4.0
+/// How far an explosion can break blocks, and the side of the cube around it that marks them.
+priv const BLAST_REACH: i32 = 12
+priv const BLAST_SIDE: i32 = 25
+
+/// Lit TNT burns down.
+pub fn Game.burn_fuses(mut g: Game) {
+    let left = BLASTS
+    let t: u64 = 0
+    while t < g.things.len() {
+        if g.things[t].kind != .Tnt || left == 0 {
+            t += 1
+            continue
+        }
+        if g.things[t].stack.count > 1 {
+            g.things[t].stack.count -= 1
+            t += 1
+            continue
+        }
+        left -= 1
+        let (x, y, z) = (g.things[t].x, g.things[t].y, g.things[t].z)
+        g.remove_thing(t)
+        if g.world.level.rules.on(RULE_TNT) { g.explode(x, y + 0.5, z, TNT_SIZE, false, true, .None) }
+    }
+}
+
+/// Lets something explode. `by` is the player who is to blame.
+pub fn Game.explode(mut g: Game, x: f32, y: f32, z: f32, size: f32, fire: bool, breaks: bool, by: Option<u64>) {
+    let b = Buf.new()
+    b.explosion(x, y, z)
+    b.sound("explode", x, y, z, .None)
+    g.show_at(block_of(x), block_of(y), block_of(z), .None, b)
+    // Who is behind a wall is hurt less, so this comes before the walls fall.
+    g.harm(x, y, z, size, by)
+    if !breaks { return }
+    let hit = g.reached(x, y, z, size)
+    for (bx, by, bz) in hit {
+        let block = g.world.peek(bx, by, bz)
+        let b = g.world.blocks.of(block)
+        if block == AIR || b.liquid() || b.hardness < 0.0 { continue }
+        let tnt = g.world.life.of(block).growth == .Tnt
+        g.blow(bx, by, bz, !tnt)
+        if tnt { g.prime(bx, by, bz, g.random.between(10, 30).to_u32()) }
+    }
+    if !fire { return }
+    for (bx, by, bz) in hit { if g.random.one_in(3) { g.set_fire(bx, by, bz) } }
+}
+
+/// The blocks that an explosion gets to. Rays go out to the surface of a cube of 16 and lose their
+/// force on what they cross.
+priv fn Game.reached(mut g: Game, x: f32, y: f32, z: f32, size: f32) -> Vec<(i32, i32, i32)> {
+    let marks = Vec.filled((BLAST_SIDE * BLAST_SIDE * BLAST_SIDE).to_u64(), false)
+    let hit: Vec<(i32, i32, i32)> = []
+    let (mx, my, mz) = (block_of(x), block_of(y), block_of(z))
+    for n in 0..4096i32 {
+        let (rx, ry, rz) = (n >> 8, n >> 4 & 15, n & 15)
+        if rx != 0 && rx != 15 && ry != 0 && ry != 15 && rz != 0 && rz != 15 { continue }
+        let (dx, dy, dz) = (rx.to_f32() / 7.5 - 1.0, ry.to_f32() / 7.5 - 1.0, rz.to_f32() / 7.5 - 1.0)
+        let scale = 0.3 / square(dx, dy, dz).sqrt()
+        let (px, py, pz) = (x, y, z)
+        let force = size * (0.7 + g.random.unit().to_f32() * 0.6)
+        while force > 0.0 {
+            let (bx, by, bz) = (block_of(px), block_of(py), block_of(pz))
+            let (ox, oy, oz) = (bx - mx + BLAST_REACH, by - my + BLAST_REACH, bz - mz + BLAST_REACH)
+            if std.num.min(ox, std.num.min(oy, oz)) < 0 || std.num.max(ox, std.num.max(oy, oz)) >= BLAST_SIDE || !realm.inside(by) { break }
+            let block = g.world.peek(bx, by, bz)
+            if block != AIR {
+                force -= (g.world.life.of(block).resistance + 0.3) * 0.3
+                let at = ((ox * BLAST_SIDE + oy) * BLAST_SIDE + oz).to_u64()
+                if force > 0.0 && !marks[at] {
+                    marks[at] = true
+                    hit.push((bx, by, bz))
+                }
+            }
+            px += dx * scale
+            py += dy * scale
+            pz += dz * scale
+            force -= 0.225
+        }
+    }
+    hit
+}
+
+/// Whether nothing solid is between two points.
+pub fn Game.open_between(mut g: Game, from: (f32, f32, f32), to: (f32, f32, f32)) -> bool {
+    let (dx, dy, dz) = (to.0 - from.0, to.1 - from.1, to.2 - from.2)
+    let steps = (square(dx, dy, dz).sqrt() * 3.0).to_i32() + 1
+    let last = (block_of(from.0), block_of(from.1), block_of(from.2))
+    for k in 1..steps {
+        let t = k.to_f32() / steps.to_f32()
+        let (x, y, z) = (block_of(from.0 + dx * t), block_of(from.1 + dy * t), block_of(from.2 + dz * t))
+        if x == last.0 && y == last.1 && z == last.2 { continue }
+        last = (x, y, z)
+        if g.world.life.of(g.world.peek(x, y, z)).top > 8 { return false }
+    }
+    true
+}
+
+/// How hard an explosion hits somebody, from 0 to 1: less when far away or behind something.
+priv fn Game.impact(mut g: Game, from: (f32, f32, f32), size: f32, x: f32, feet: f32, z: f32, height: f32) -> f32 {
+    let far = square(x - from.0, feet - from.1, z - from.2).sqrt() / (size * 2.0)
+    if far > 1.0 { return 0.0 }
+    let seen: f32 = 0.0
+    for share in [0.0625f32, 0.5, 1.0] { if g.open_between(from, (x, feet + height * share, z)) { seen += 1.0 } }
+    (1.0 - far) * seen / 3.0
+}
+priv fn blast_damage(impact: f32, size: f32) -> f32 { ((impact * impact + impact) * 7.0 * size + 1.0).floor() }
+
+/// What an explosion does to players, creatures and things.
+priv fn Game.harm(mut g: Game, x: f32, y: f32, z: f32, size: f32, by: Option<u64>) {
+    for i in 0..g.players.len() {
+        if g.players[i].stage != .Playing || g.players[i].dead || !g.players[i].mortal() { continue }
+        let (px, feet, pz) = (g.players[i].x, g.players[i].feet(), g.players[i].z)
+        let impact = g.impact((x, y, z), size, px, feet, pz, 1.75)
+        if impact <= 0.0 { continue }
+        let _ = g.hurt(i, blast_damage(impact, size), "blew up", .Blast)
+        if g.players[i].dead { continue }
+        let s = impact / std.num.max(square(px - x, feet - y, pz - z).sqrt(), 0.1)
+        g.players[i].out.motion(SELF, (px - x) * s, (feet + 1.0 - y) * s, (pz - z) * s)
+    }
+    for m in 0..g.mobs.len() {
+        if g.mobs[m].health <= 0.0 { continue }
+        let (mx, my, mz) = (g.mobs[m].x, g.mobs[m].y, g.mobs[m].z)
+        let impact = g.impact((x, y, z), size, mx, my, mz, g.mobs[m].height())
+        if impact <= 0.0 { continue }
+        let _ = g.hurt_mob(m, blast_damage(impact, size), by, 0)
+        let s = impact / std.num.max(square(mx - x, my - y, mz - z).sqrt(), 0.1)
+        g.push_mob(m, (mx - x) * s, (my + 0.5 - y) * s, (mz - z) * s)
+    }
+    let t = g.things.len()
+    while t > 0 {
+        t -= 1
+        let (dx, dy, dz) = (g.things[t].x - x, g.things[t].y - y, g.things[t].z - z)
+        let far = square(dx, dy, dz).sqrt()
+        if far > size * 2.0 { continue }
+        if g.things[t].kind == .Item && far < size {
+            g.remove_thing(t)
+            continue
+        }
+        let s = (1.0 - far / (size * 2.0)) / std.num.max(far, 0.25)
+        g.things[t].vx += dx * s
+        g.things[t].vy += dy * s
+        g.things[t].vz += dz * s
+        g.things[t].resting = false
+    }
+}

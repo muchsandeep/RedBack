@@ -1,0 +1,83 @@
+/// What players do with items that are not blocks: feeding plants, tilling, shooting and throwing.
+namespace redback
+
+/// Uses the held item on a block. Returns false when it has no such use, so that something may be
+/// placed.
+pub fn Game.use_tool_on(mut g: Game, i: u64, x: i32, y: i32, z: i32, face: u8) -> bool {
+    let item = g.players[i].items.held_stack().item
+    let mode = g.players[i].mode
+    if item == 0 || g.players[i].dead || (mode != .Survival && mode != .Creative) || !realm.inside(y) { return false }
+    match g.items.of(item).special {
+        .None | .Bucket | .WaterBucket | .LavaBucket | .Flint | .FireCharge => { return false },
+        .BoneMeal => if g.feed_plant(x, y, z) { g.spend(i, 0) },
+        .Hoe => if g.till(x, y, z, face) { g.wear(i, 1) },
+        .SpawnEgg => {
+            let (px, py, pz) = if g.world.nature(x, y, z).top == 0 { (x, y, z) } else { beside(x, y, z, face) }
+            if !realm.inside(py) || g.world.life.of(g.world.peek(px, py, pz)).top != 0 { return true }
+            let m = g.appear(g.items.of(item).creature, px.to_f32() + 0.5, py.to_f32(), pz.to_f32() + 0.5)
+            g.mobs[m].stays = true
+            g.spend(i, 0)
+        },
+        .Shears | .NameTag => {},
+        .Boat => g.launch_boat(i, x, y, z, face),
+        .Cart => g.place_cart(i, x, y, z),
+        // Bows and what is thrown do not care for the block.
+        _ => { return g.use_tool_in_air(i) },
+    }
+    true
+}
+
+/// Starts to draw a bow, or throws the held item. Returns whether it is such an item.
+pub fn Game.use_tool_in_air(mut g: Game, i: u64) -> bool {
+    let item = g.players[i].items.held_stack().item
+    if item == 0 || g.players[i].dead || g.players[i].mode == .Spectator { return false }
+    let kind: ShotKind = match g.items.of(item).special {
+        .Bow => {
+            if g.players[i].using_since == 0 && g.has_arrow(i) { g.set_using(i, g.ticks) }
+            return true
+        },
+        .Snowball => .Snowball,
+        .Egg => .Egg,
+        .Pearl => .Pearl,
+        .Bottle => .Experience,
+        .Splash => .Potion,
+        _ => { return false },
+    }
+    // The client says it twice when the item is used on a block.
+    if g.ticks - g.players[i].thrown_at < 4 { return true }
+    g.players[i].thrown_at = g.ticks
+    g.launch(i, kind, if kind == .Experience { 0.75 } else if kind == .Potion { 0.5 } else { 1.5 }, g.items.of(item).variant.to_f32())
+    g.sound("throw", g.players[i].x, g.players[i].y, g.players[i].z, .None, .None)
+    g.spend(i, 0)
+    true
+}
+
+/// Lets go of the bow.
+pub fn Game.release_bow(mut g: Game, i: u64) {
+    let since = g.players[i].using_since
+    let bow = g.players[i].items.held_stack()
+    let item = bow.item
+    if since == 0 { return }
+    g.stop_using(i)
+    if item == 0 || g.items.of(item).special != .Bow || g.players[i].dead || !g.has_arrow(i) { return }
+    let drawn = (g.ticks - since).to_f32() / 20.0
+    let force = std.num.min((drawn * drawn + drawn * 2.0) / 3.0, 1.0)
+    if force < 0.1 { return }
+    let power = bow.charm(POWER)
+    g.launch(i, .Arrow, force * 3.0, if power > 0 { 2.5 + power.to_f32() * 0.5 } else { 2.0 })
+    g.sound("bow", g.players[i].x, g.players[i].y, g.players[i].z, .None, .None)
+    if g.players[i].mode != .Survival { return }
+    if bow.charm(INFINITY) == 0 { g.players[i].items.take_one(g.items.arrow, mut g.players[i].out, g.items) }
+    g.wear(i, 1)
+}
+
+priv fn Game.has_arrow(g: Game, i: u64) -> bool { g.players[i].mode == .Creative || g.players[i].items.has(g.items.arrow) }
+
+/// Shoots something where a player looks.
+priv fn Game.launch(mut g: Game, i: u64, kind: ShotKind, speed: f32, damage: f32) {
+    let p = g.players[i]
+    let (dx, dy, dz) = direction(p.pitch, p.yaw)
+    let bow = if kind == .Arrow { p.items.held_stack() } else { Stack.default() }
+    let loose = kind == .Arrow && p.mode == .Survival && bow.charm(INFINITY) == 0
+    g.shoot(Shot { kind, id: 0, x: p.x, y: p.y - 0.125, z: p.z, vx: dx * speed, vy: dy * speed, vz: dz * speed, damage, owner: entity_of(i), loose, punch: bow.charm(PUNCH), flaming: bow.charm(FLAME) > 0 })
+}

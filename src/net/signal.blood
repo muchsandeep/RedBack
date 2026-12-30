@@ -1,0 +1,133 @@
+/// The HTTP side of joining: `GET /v1/join` returns the server's status for the server list, and
+/// `POST /v1/join/{id}` exchanges an SDP offer for an answer.
+namespace redback.net
+
+priv const MAX_CONNECTIONS: u64 = 128
+priv const MAX_REQUEST: u64 = 65536
+/// Milliseconds a client has to send its request and read the response.
+priv const HTTP_PATIENCE: u64 = 10000
+
+/// Poll tokens from this one on belong to HTTP connections.
+pub const FIRST_CONNECTION: u64 = 16
+
+priv linear struct Connection {
+    socket: std.os.Fd,
+    input: std.bytes.Bytes,
+    output: std.bytes.Bytes,
+    sent: u64,
+    deadline: u64,
+}
+
+pub linear struct Signal {
+    priv listener: std.os.Fd,
+    priv connections: Vec<Option<Connection>>,
+    /// The status document for `GET /v1/join`. The server keeps it current.
+    pub status: str,
+}
+
+pub fn Signal.new(move listener: std.os.Fd) -> Signal {
+    let connections = Vec.new_linear<Option<Connection>>()
+    for _ in 0..MAX_CONNECTIONS { connections.push_linear(.None) }
+    Signal { listener: move listener, connections: move connections, status: "{}" }
+}
+
+pub fn Signal.free(move s: Signal) needs { std.sys.Net } {
+    let Signal { listener, connections, .. } = move s
+    Vec.drain_with(move connections) { move c => if move c is .Some(c) { hang_up(move c) } }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn hang_up(move c: Connection) needs { std.sys.Net } {
+    let Connection { socket, .. } = move c
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// Fills a place, or empties it, and hangs up on whoever was there.
+priv fn put(mut place: Option<Connection>, move c: Option<Connection>) needs { std.sys.Net } {
+    let old = std.mem.replace(mut place, move c)
+    if move old is .Some(c) { hang_up(move c) }
+}
+
+/// Accepts waiting connections. When all places are taken, new ones are turned away.
+pub fn Signal.accept(mut s: Signal, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let socket = std.sys.Net.accept_nonblocking(s.listener) catch { _ => { return } }
+        let .Some(i) = s.connections.find_index { c => c.is_none() } else {
+            std.sys.Net.close_quiet(move socket)
+            continue
+        }
+        let token = std.sys.Token { raw: FIRST_CONNECTION + i }
+        let watched = try std.sys.Poll.register_fd(mut poll, socket.borrow(), token, std.sys.Interest.of(.Readable))
+        if watched.is_err() {
+            std.sys.Net.close_quiet(move socket)
+            continue
+        }
+        let c = Connection { socket: move socket, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), sent: 0, deadline: now + HTTP_PATIENCE }
+        put(mut s.connections[i], .Some(move c))
+    }
+}
+
+/// Drops connections that take too long. Call it regularly.
+pub fn Signal.tend(mut s: Signal, now: u64) needs { std.sys.Net } {
+    for i in 0..s.connections.len() {
+        if s.connections[i] is .Some(c) && now > c.deadline {
+            put(mut s.connections[i], .None)
+        }
+    }
+}
+
+/// Continues a connection after the poller reported it.
+pub fn Signal.progress(mut s: Signal, token: std.sys.Token, mut poll: std.sys.Poller, mut peers: Peers, time: i64)
+needs { redback.crypto.OpenSsl, std.sys.Net, std.sys.Poll } {
+    let i = token.raw - FIRST_CONNECTION
+    if i >= s.connections.len() { return }
+    let .Some(c) = std.mem.replace(mut s.connections[i], .None) else { return }
+    if advance(mut c, s.status, token, mut poll, mut peers, time) ?? false { put(mut s.connections[i], .Some(move c)) } else { hang_up(move c) }
+}
+
+/// Returns whether the connection goes on.
+priv fn advance(mut c: Connection, status: str, token: std.sys.Token, mut poll: std.sys.Poller, mut peers: Peers, time: i64) -> bool
+needs { redback.crypto.OpenSsl, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if c.output.len() == 0 {
+        if std.sys.Net.recv(c.socket, mut c.input)? == 0 { return false }
+        // A TLS greeting starts with byte 22. Refusing at once makes the client try plain HTTP.
+        if c.input.view_of()[0] == 22 || c.input.len() > MAX_REQUEST { return false }
+        let .Some(answer) = respond(c.input, status, mut peers, time) else { return true }
+        c.output.push_str(answer)
+        std.sys.Poll.modify_fd(mut poll, c.socket.borrow(), token, std.sys.Interest.of(.Writable))?
+    }
+    c.sent += std.sys.Net.send_from(c.socket, c.output, c.sent)?
+    c.sent < c.output.len()
+}
+
+/// The response to a request, once the request is complete.
+priv fn respond(input: [u8], status: str, mut peers: Peers, time: i64) -> Option<str> needs { redback.crypto.OpenSsl } {
+    let end = std.bytes.find(input, 0, input.len(), "\r\n\r\n")
+    if end == input.len() { return .None }
+    let head = std.text.from_utf8_lossy(input[..end])
+    if head.starts_with("GET /v1/join") { return .Some(reply("200 OK", "application/json", status)) }
+    if !head.starts_with("POST /v1/join/") { return .Some(reply("404 Not Found", "text/plain", "")) }
+    let size = std.num.parse_u64(header(head, "content-length")) ?? 0
+    if size == 0 || size > MAX_REQUEST { return .Some(reply("400 Bad Request", "text/plain", "")) }
+    let body = input[end + 4..]
+    if body.len() < size { return .None }
+    // The name the client used may be the address that a router forwards to this machine.
+    let reached: Option<std.sys.Ipv4Addr> = (try std.sys.Ipv4Addr.parse(header(head, "host").split(":")[0])).ok()
+    match peers.offer(std.text.from_utf8_lossy(body[..size]), reached, time) {
+        .Some(answer) => .Some(reply("200 OK", "application/sdp", answer)),
+        .None => .Some(reply("503 Service Unavailable", "text/plain", "")),
+    }
+}
+
+/// The value of an HTTP header whose `name` is in small letters.
+priv fn header(head: str, name: str) -> str {
+    for line in head.lines() {
+        let colon = line.find(":") ?? line.len()
+        if std.text.eq_ignore_ascii_case(line[..colon], name) { return line[std.num.min(colon + 1, line.len())..].trim() }
+    }
+    ""
+}
+
+priv fn reply(status: str, kind: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}

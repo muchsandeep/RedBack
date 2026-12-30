@@ -1,0 +1,44 @@
+/// The dimensions, called realms here: the world above and the Nether.
+///
+/// All of the game works with a single world. Each realm has its own range of heights in it, so a
+/// position alone says in which realm it is, and everything that works with positions needs to know
+/// nothing about realms. Only what players see and what is generated has heights of its own, called
+/// local here. In the same way, the realm of a chunk is part of its x.
+namespace redback.realm
+
+pub const OVERWORLD: i32 = 0
+pub const NETHER: i32 = 1
+
+/// Blocks from one realm to the next, along the height. Heights count from half as many below.
+priv const STEP: i32 = 4096
+/// Chunks from one realm to the next, along x.
+priv const WIDE: i32 = 0x100_0000
+
+pub fn of(y: i32) -> i32 { (y + STEP / 2) >> 12 }
+/// The height where the local height is 0.
+pub fn base(realm: i32) -> i32 { realm * STEP }
+pub fn local(y: i32) -> i32 { y - base(of(y)) }
+
+/// The lowest and the highest local height for blocks.
+pub fn bottom(realm: i32) -> i32 { if realm == OVERWORLD { -64 } else { 0 } }
+pub fn top(realm: i32) -> i32 { if realm == OVERWORLD { 319 } else { 127 } }
+/// Whether there can be a block at a height.
+pub fn inside(y: i32) -> bool {
+    let r = of(y)
+    local(y) >= bottom(r) && local(y) <= top(r)
+}
+/// Whether something at a height has fallen out of the world.
+pub fn lost(y: i32) -> bool { local(y) < bottom(of(y)) - 40 }
+
+/// The sections of a realm: where they begin among the 24 of a chunk, and how many there are.
+pub fn first_section(realm: i32) -> u64 { if realm == OVERWORLD { 0 } else { 4 } }
+pub fn sections(realm: i32) -> u64 { if realm == OVERWORLD { 24 } else { 8 } }
+
+/// The x of the chunk that a block is in.
+pub fn column(x: i32, y: i32) -> i32 { (x >> 4) + of(y) * WIDE }
+pub fn of_chunk(cx: i32) -> i32 { (cx + WIDE / 2) >> 24 }
+/// The x of a chunk in its realm, as clients know it.
+pub fn plain(cx: i32) -> i32 { cx - of_chunk(cx) * WIDE }
+pub fn chunk(realm: i32, x: i32) -> i32 { x + realm * WIDE }
+
+pub fn name(realm: i32) -> str { if realm == NETHER { "nether" } else { "overworld" } }

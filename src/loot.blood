@@ -1,0 +1,118 @@
+/// What is in the chests of buildings.
+namespace redback
+
+/// What one draw can give. Items that do not exist in this edition count as nothing.
+@derive(Copy) priv enum Find { Nothing, Item(u16), Table(u32) }
+/// How many of it there are and how much of a tool is left, in hundredths.
+@derive(Copy) priv struct Chance { find: Find, weight: i32, least: i32, most: i32, worst: f64, best: f64, charmed: bool }
+/// Draws from one list, which happen with a certain likelihood.
+priv struct Draws { least: i32, most: i32, likely: f64, total: i32, chances: Vec<Chance> }
+
+pub struct Hoard { tables: Vec<Vec<Draws>> }
+
+/// The table of data/buildings.bin that has the loot.
+priv const LOOTS: u64 = 6
+/// Tables can name others, but not more often than this.
+priv const DEEPEST: i32 = 4
+
+pub fn Hoard.parse(d: [u8], words: Words, items: Items) -> Hoard {
+    let tables: Vec<Vec<Draws>> = []
+    for i in 0..kit_count(d, LOOTS) {
+        let r = Reader.new(d[kit_entry(d, LOOTS, i)..])
+        let table: Vec<Draws> = []
+        for _ in 0..r.u32() {
+            let (least, most, count, total) = (r.u8().to_i32(), r.u8().to_i32(), r.u16(), r.i32())
+            let likely = std.f32.from_bits(r.u32()).to_f64()
+            let chances: Vec<Chance> = []
+            for _ in 0..count {
+                let head = r.u16()
+                let kind = head & 255
+                let (weight, value) = (r.u16().to_i32(), r.u16().to_u32())
+                let find: Find = match kind {
+                    1 => .Item(items.find(std.text.from_utf8_lossy(words.word(value)))),
+                    2 => .Table(value),
+                    _ => .Nothing,
+                }
+                chances.push(Chance { find, weight, least: r.u8().to_i32(), most: r.u8().to_i32(), worst: r.u8().to_f64(), best: r.u8().to_f64(), charmed: head >> 8 != 0 })
+                let _ = r.u16()
+            }
+            table.push(Draws { least, most, likely, total, chances: move chances })
+        }
+        tables.push(move table)
+    }
+    Hoard { tables: move tables }
+}
+
+/// Draws from a table and adds what comes out of it.
+pub fn Hoard.draw(l: Hoard, mut out: Vec<Stack>, items: Items, charms: Charms, mut r: Random, table: u32, depth: i32) {
+    if depth > DEEPEST { return }
+    for d in l.tables[table.to_u64()] {
+        let times = if r.unit() < d.likely { r.between(d.least, d.most) } else { 0 }
+        for _ in 0..times {
+            let at: u64 = 0
+            let left = r.below(d.total) - d.chances[0].weight
+            while left >= 0 {
+                at += 1
+                left -= d.chances[at].weight
+            }
+            let c = d.chances[at]
+            match c.find {
+                .Nothing | .Item(0) => {},
+                .Table(other) => l.draw(mut out, items, charms, mut r, other, depth + 1),
+                .Item(item) => {
+                    let count = r.between(c.least, c.most).to_u32()
+                    let whole = (c.worst + r.unit() * (c.best - c.worst)) / 100.0
+                    let kind = items.of(item)
+                    let damage = (kind.durability.to_f64() * (1.0 - whole)).to_u32()
+                    while count > 0 {
+                        let n = std.num.min(count, kind.max_stack)
+                        let s = items.stack(item, n, damage)
+                        out.push(if c.charmed { items.charm(charms, s, mut r) } else { s })
+                        count -= n
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// A stack with enchantments as things in chests have them. A book holds a single one.
+pub fn Items.charm(t: Items, charms: Charms, s: Stack, mut r: Random) -> Stack {
+    let made = s
+    if s.item == t.book {
+        let kind = r.below(CHARM_KINDS).to_u8()
+        let level = r.between(1, charms.most(kind))
+        made = t.stack(t.charmed_book, 1, 0)
+        made.magic = BOOK
+        let _ = made.enchant(kind, level)
+        return made
+    }
+    let worth = r.between(5, 30)
+    for (kind, level) in charms.pick_for(t.of(s.item), mut r, worth) { let _ = made.enchant(kind, level) }
+    made
+}
+
+/// Splits stacks as long as there is room and scatters them over the slots.
+pub fn scatter(mut list: Vec<Stack>, mut r: Random) {
+    for _ in 0..CHEST_SLOTS {
+        if list.is_empty() || list.len() >= CHEST_SLOTS { break }
+        let at = r.below(list.len().to_i32()).to_u64()
+        let count = list[at].count
+        if count < 2 || r.below(2) == 0 { continue }
+        let part = r.between(1, (count / 2).to_i32()).to_u32()
+        list[at].count = count - part
+        list.push(Stack { count: part, ..list[at] })
+    }
+    list.truncate(CHEST_SLOTS)
+    while list.len() < CHEST_SLOTS { list.push(Stack.default()) }
+    for i in 0..CHEST_SLOTS - 1 { list.swap(i, i + r.below((CHEST_SLOTS - i).to_i32()).to_u64()) }
+}
+
+/// The slots of a chest at a place, which are the same whenever it is opened first.
+pub fn Game.roll_chest(g: Game, table: u32, x: i32, y: i32, z: i32) -> Vec<Stack> {
+    let r = Random.at(g.world.level.seed, x, z, (y + 91).to_i64().to_u64())
+    let out: Vec<Stack> = []
+    g.hoard.draw(mut out, g.items, g.charms, mut r, table, 0)
+    scatter(mut out, mut r)
+    out
+}

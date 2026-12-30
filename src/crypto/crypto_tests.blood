@@ -1,0 +1,49 @@
+namespace redback.crypto
+
+@derive(Copy, std.Show) struct Refused {}
+
+fn own(id: Identity) -> Key needs { OpenSsl } fails { Refused } {
+    let .Some(key) = Key.p384(id.encoded) else { fail Refused {} }
+    key
+}
+
+test "signatures verify, and only for what was signed" {
+    provide { OpenSsl, std.sys.MemFs } {
+        let id = Identity.open("server.key")?
+        let proof = id.key.sign_es384("hello")
+        assert id.key.verify_es384(proof, "hello")
+        assert !id.key.verify_es384(proof, "hellO")
+        defer id.free()
+        let public = own(id)?
+        defer public.free()
+        assert public.same(id.key)
+        assert public.verify_es384(proof, "hello")
+        // The key is the same when the server starts again.
+        let again = Identity.open("server.key")?
+        assert again.key.same(id.key)
+        again.free()
+    }
+}
+
+test "hashes" {
+    provide { OpenSsl } {
+        assert std.enc.hex_str(sha256("abc")).starts_with("ba7816bf")
+        assert std.enc.hex_str(md5("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+        assert std.enc.hex_str(hmac_sha1("key", "The quick brown fox jumps over the lazy dog")) == "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"
+    }
+}
+
+test "a session starts with a greeting that fits a datagram" {
+    provide { OpenSsl } {
+        let d = Dtls.new()
+        assert d.fingerprint.len() == 95
+        let s = d.start(1200)
+        assert s.handshake()
+        let out: [u8; 1400] = [0; 1400]
+        let n = s.output(mut out)
+        assert n > 60 && out[0] == 22
+        assert s.output(mut out) == 0
+        s.free()
+        d.free()
+    }
+}

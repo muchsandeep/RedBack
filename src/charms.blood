@@ -1,0 +1,275 @@
+/// Enchantments: which there are, what goes together and what the enchanting table offers.
+///
+/// The enchantments of a stack are packed into one number, so that stacks stay small: up to seven,
+/// with nine bits each. The lowest six are the number of the enchantment plus 1, and the rest its level.
+namespace redback
+
+// The numbers of enchantments in the protocol.
+pub const PROTECTION: u8 = 0
+pub const FIRE_PROTECTION: u8 = 1
+pub const FEATHER_FALLING: u8 = 2
+pub const BLAST_PROTECTION: u8 = 3
+pub const SHOT_PROTECTION: u8 = 4
+pub const THORNS: u8 = 5
+pub const RESPIRATION: u8 = 6
+pub const SHARPNESS: u8 = 9
+pub const SMITE: u8 = 10
+pub const BANE: u8 = 11
+pub const KNOCKBACK: u8 = 12
+pub const FIRE_ASPECT: u8 = 13
+pub const LOOTING: u8 = 14
+pub const EFFICIENCY: u8 = 15
+pub const SILK_TOUCH: u8 = 16
+pub const UNBREAKING: u8 = 17
+pub const FORTUNE: u8 = 18
+pub const POWER: u8 = 19
+pub const PUNCH: u8 = 20
+pub const FLAME: u8 = 21
+pub const INFINITY: u8 = 22
+pub const MENDING: u8 = 26
+pub const BINDING: u8 = 27
+pub const VANISHING: u8 = 28
+
+/// What enchantments are for.
+@derive(Copy, std.Eq) priv enum Fits { Armour, Helmet, Leggings, Boots, Sword, Blade, Digger, Bow, Crossbow, Trident, Rod, Durable, Worn }
+
+priv struct Charm {
+    name: str,
+    most: i32,
+    /// How often it comes up at the table, or 0 for never.
+    weight: i32,
+    /// What the first level takes, what each further one adds, and how far above that it still comes up.
+    cost: i32,
+    step: i32,
+    reach: i32,
+    fits: Fits,
+}
+priv fn charm(name: str, most: i32, weight: i32, cost: i32, step: i32, reach: i32, fits: Fits) -> Charm { Charm { name: name.clone(), most, weight, cost, step, reach, fits } }
+
+pub struct Charms { all: Vec<Charm> }
+
+/// What an enchantment costs at an anvil for each level.
+pub fn Charms.price(t: Charms, kind: u8) -> i32 {
+    let c = t.all[kind.to_u64()]
+    match c.weight { 10 => 1, 5 => 2, 2 => 4, 0 if c.name == "mending" || c.name == "frost_walker" => 4, _ => 8 }
+}
+
+/// All enchantments in the order of their numbers.
+pub fn Charms.new() -> Charms {
+    Charms { all: [
+        charm("protection", 4, 10, 1, 11, 11, .Armour),
+        charm("fire_protection", 4, 5, 10, 8, 8, .Armour),
+        charm("feather_falling", 4, 5, 5, 6, 6, .Boots),
+        charm("blast_protection", 4, 2, 5, 8, 8, .Armour),
+        charm("projectile_protection", 4, 5, 3, 6, 6, .Armour),
+        charm("thorns", 3, 1, 10, 20, 50, .Armour),
+        charm("respiration", 3, 2, 10, 10, 30, .Helmet),
+        charm("depth_strider", 3, 2, 10, 10, 15, .Boots),
+        charm("aqua_affinity", 1, 2, 1, 0, 40, .Helmet),
+        charm("sharpness", 5, 10, 1, 11, 20, .Blade),
+        charm("smite", 5, 5, 5, 8, 20, .Blade),
+        charm("bane_of_arthropods", 5, 5, 5, 8, 20, .Blade),
+        charm("knockback", 2, 5, 5, 20, 50, .Sword),
+        charm("fire_aspect", 2, 2, 10, 20, 50, .Sword),
+        charm("looting", 3, 2, 15, 9, 50, .Sword),
+        charm("efficiency", 5, 10, 1, 10, 50, .Digger),
+        charm("silk_touch", 1, 1, 15, 0, 50, .Digger),
+        charm("unbreaking", 3, 5, 5, 8, 50, .Durable),
+        charm("fortune", 3, 2, 15, 9, 50, .Digger),
+        charm("power", 5, 10, 1, 10, 15, .Bow),
+        charm("punch", 2, 2, 12, 20, 25, .Bow),
+        charm("flame", 1, 2, 20, 0, 30, .Bow),
+        charm("infinity", 1, 1, 20, 0, 30, .Bow),
+        charm("luck_of_the_sea", 3, 2, 15, 9, 50, .Rod),
+        charm("lure", 3, 2, 15, 9, 50, .Rod),
+        charm("frost_walker", 2, 0, 10, 10, 15, .Boots),
+        charm("mending", 1, 0, 25, 0, 50, .Durable),
+        charm("binding", 1, 0, 25, 0, 50, .Worn),
+        charm("vanishing", 1, 0, 25, 0, 50, .Durable),
+        charm("impaling", 5, 2, 1, 8, 20, .Trident),
+        charm("riptide", 3, 2, 17, 7, 50, .Trident),
+        charm("loyalty", 3, 5, 12, 7, 50, .Trident),
+        charm("channeling", 1, 1, 25, 0, 50, .Trident),
+        charm("multishot", 1, 2, 20, 0, 30, .Crossbow),
+        charm("piercing", 4, 10, 1, 10, 40, .Crossbow),
+        charm("quick_charge", 3, 5, 12, 20, 40, .Crossbow),
+        charm("soul_speed", 3, 0, 10, 10, 15, .Boots),
+        charm("swift_sneak", 3, 0, 25, 25, 50, .Leggings),
+    ] }
+}
+
+/// The groups in which only one can be on an item.
+priv const RIVALS: [[u8; 4]; 5] = [[PROTECTION, FIRE_PROTECTION, BLAST_PROTECTION, SHOT_PROTECTION], [SHARPNESS, SMITE, BANE, BANE], [SILK_TOUCH, FORTUNE, FORTUNE, FORTUNE], [INFINITY, MENDING, MENDING, MENDING], [33, 34, 34, 34]]
+priv fn rivals(a: u8, b: u8) -> bool {
+    for g in RIVALS { if (g[0] == a || g[1] == a || g[2] == a || g[3] == a) && (g[0] == b || g[1] == b || g[2] == b || g[3] == b) { return true } }
+    false
+}
+
+// On stacks.
+
+/// How many enchantments fit on one stack.
+pub const MOST_CHARMS: u64 = 7
+
+/// This bit says that the enchantments are in a book, where they wait for an anvil.
+pub const BOOK: u64 = 0x8000_0000_0000_0000
+
+/// The level of an enchantment that a stack has the use of, or 0.
+pub fn Stack.charm(s: Stack, kind: u8) -> i32 { if s.magic & BOOK != 0 { 0 } else { s.level_of(kind) } }
+/// The level of an enchantment on a stack or in a book, or 0.
+pub fn Stack.level_of(s: Stack, kind: u8) -> i32 {
+    let left = s.magic & ~BOOK
+    while left != 0 {
+        if left & 63 == kind.to_u64() + 1 { return (left >> 6 & 7).to_i32() }
+        left = left >> 9
+    }
+    0
+}
+/// All enchantments on a stack: numbers and levels.
+pub fn Stack.charms(s: Stack) -> Vec<(u8, i32)> {
+    let out: Vec<(u8, i32)> = []
+    let left = s.magic & ~BOOK
+    while left != 0 {
+        out.push(((left & 63).to_u8() - 1, (left >> 6 & 7).to_i32()))
+        left = left >> 9
+    }
+    out
+}
+/// Adds an enchantment, or changes its level. Returns whether there was room.
+pub fn Stack.enchant(mut s: Stack, kind: u8, level: i32) -> bool {
+    let now = s.charms()
+    if now.find_index({ c => c.0 == kind }) is .Some(k) { now[k] = (kind, level) } else {
+        if now.len() == MOST_CHARMS { return false }
+        now.push((kind, level))
+    }
+    // In order, so that equal stacks have equal numbers.
+    now.sort_by_key { c => c.0 }
+    s.magic = s.magic & BOOK
+    for k in 0..now.len() { s.magic = s.magic | (now[k].0.to_u64() + 1 | now[k].1.to_u64() << 6) << (k * 9).to_u32() }
+    true
+}
+
+pub fn Charms.find(t: Charms, name: str) -> Option<u8> {
+    let short = if name.starts_with("minecraft:") { name[10..] } else { name[..] }
+    if t.all.find_index({ c => c.name == short }) is .Some(i) { .Some(i.to_u8()) } else { .None }
+}
+pub fn Charms.most(t: Charms, kind: u8) -> i32 { t.all[kind.to_u64()].most }
+
+/// Whether an enchantment can be on a kind of item.
+pub fn Charms.suits(t: Charms, kind: u8, item: Item) -> bool {
+    if item.name == "book" || item.name == "enchanted_book" { return true }
+    let digger = item.tool >= 1 && item.tool <= 4
+    match t.all[kind.to_u64()].fits {
+        .Armour => item.armour_slot != 0 && item.durability > 0,
+        .Helmet => item.armour_slot == 1 && item.durability > 0,
+        .Leggings => item.armour_slot == 3 && item.durability > 0,
+        .Boots => item.armour_slot == 4 && item.durability > 0,
+        .Worn => item.armour_slot != 0,
+        .Sword => item.tool == SWORD,
+        .Blade => item.tool == SWORD || item.name.ends_with("_axe"),
+        .Digger => digger,
+        .Bow => item.name == "bow",
+        .Crossbow => item.name == "crossbow",
+        .Trident => item.name == "trident",
+        .Rod => item.name == "fishing_rod",
+        .Durable => item.durability > 0,
+    }
+}
+/// Whether an enchantment goes together with those that a stack has.
+/// The enchantments in the extra data of an item, as those of a stack.
+pub fn magic_in(extra: [u8]) -> u64 {
+    let s = Stack.default()
+    let kind: Option<u8> = .None
+    let at: u64 = 0
+    while at + 8 <= extra.len() {
+        if extra[at..at + 5] == b"\x02\x02\x00id" {
+            kind = .Some(extra[at + 5])
+            at += 7
+        } else if extra[at..at + 6] == b"\x02\x03\x00lvl" {
+            if kind is .Some(k) { let _ = s.enchant(k, extra[at + 6].to_i32()) }
+            at += 8
+        } else { at += 1 }
+    }
+    s.magic
+}
+pub fn agrees(s: Stack, kind: u8) -> bool {
+    for (other, _) in s.charms() { if other != kind && rivals(other, kind) { return false } }
+    true
+}
+
+// The table.
+
+/// One of the three offers of the table.
+pub struct Offer { pub cost: i32, pub charms: Vec<(u8, i32)> }
+
+/// How well an item takes enchantments, or 0 when the table does nothing with it.
+priv fn Item.receptive(item: Item) -> i32 {
+    if item.name == "book" { return 1 }
+    if item.durability == 0 { return 0 }
+    let name = item.name
+    let worn = item.armour_slot != 0
+    if name.starts_with("golden_") { return if worn { 25 } else { 22 } }
+    if name.starts_with("iron_") { return if worn { 9 } else { 14 } }
+    if name.starts_with("diamond_") { return 10 }
+    if name.starts_with("netherite_") || name.starts_with("wooden_") || name.starts_with("leather_") { return 15 }
+    if name.starts_with("chainmail_") { return 12 }
+    if name.starts_with("copper_") { return if worn { 8 } else { 13 } }
+    if name.starts_with("stone_") { return 5 }
+    if name == "turtle_helmet" { return 9 }
+    if name == "bow" || name == "crossbow" || name == "trident" || name == "fishing_rod" { 1 } else { 0 }
+}
+
+/// What the table offers for a stack with some bookshelves around it. The same seed gives the same offers.
+pub fn Charms.offers(t: Charms, s: Stack, item: Item, seed: u64, shelves: i32) -> Vec<Offer> {
+    let value = item.receptive()
+    if value == 0 || s.count != 1 || s.magic != 0 { return [] }
+    let r = Random.new(seed)
+    let base = r.below(8) + 1 + shelves / 2 + r.below(shelves + 1)
+    let out: Vec<Offer> = []
+    for cost in [std.num.max(base / 3, 1), base * 2 / 3 + 1, std.num.max(base, shelves * 2)] { out.push(Offer { cost, charms: t.choose(item, mut r, value, cost) }) }
+    out
+}
+
+pub const CHARM_KINDS: i32 = 38
+
+/// Enchantments for an item as from a table that is worth so many levels.
+pub fn Charms.pick_for(t: Charms, item: Item, mut r: Random, level: i32) -> Vec<(u8, i32)> { t.choose(item, mut r, std.num.max(item.receptive(), 1), level) }
+
+priv fn Charms.choose(t: Charms, item: Item, mut r: Random, value: i32, level: i32) -> Vec<(u8, i32)> {
+    let bonus = (r.unit() + r.unit() - 1.0) * 0.15
+    let base = level + 1 + r.below(value / 4 + 1) + r.below(value / 4 + 1)
+    let power = std.num.max((base.to_f64() * (1.0 + bonus)).round().to_i32(), 1)
+    let able: Vec<(u8, i32)> = []
+    for k in 0..t.all.len() {
+        let c = t.all[k]
+        if c.weight == 0 || !t.suits(k.to_u8(), item) { continue }
+        let n = c.most
+        while n > 0 {
+            let least = c.cost + (n - 1) * c.step
+            if power >= least && power <= least + c.reach {
+                able.push((k.to_u8(), n))
+                break
+            }
+            n -= 1
+        }
+    }
+    let out: Vec<(u8, i32)> = []
+    while able.len() > 0 && out.len() < MOST_CHARMS {
+        let total: i32 = 0
+        for (k, _) in able { total += t.all[k.to_u64()].weight }
+        let at = r.below(total)
+        let pick: u64 = 0
+        for n in 0..able.len() {
+            at -= t.all[able[n].0.to_u64()].weight
+            if at < 0 {
+                pick = n
+                break
+            }
+        }
+        let got = able[pick]
+        out.push(got)
+        able.retain { a => a.0 != got.0 && !rivals(a.0, got.0) }
+        if r.below(50) > power { break }
+        power /= 2
+    }
+    out
+}

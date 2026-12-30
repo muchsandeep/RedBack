@@ -1,0 +1,16 @@
+namespace redback
+
+test "a shelf makes things once" {
+    let s: Shelf<u64> = Shelf.new(2)
+    let made = 0u64
+    for i in [1i32, 2, 1, 2, 3, 2, 3, 1] {
+        let v = s.get((0, i, 0)) { =>
+            made += 1
+            i.to_u64() * 10
+        }
+        assert v.with({ x => x.clone() }) == i.to_u64() * 10
+        std.sync.Shared.release(move v)
+    }
+    assert made == 4
+    s.free()
+}

@@ -1,0 +1,221 @@
+/// What blocks do on their own: water and lava flow, sand falls, and plants, torches and doors break
+/// when they lose their hold.
+namespace redback
+
+/// Updates of each kind in one tick. The rest waits, so a flood slows down instead of the server.
+priv const PLAIN_UPDATES: u64 = 1024
+/// Fires and trees take more work.
+priv const COSTLY_UPDATES: u64 = 64
+/// How far liquids look for a way down.
+priv const VIEW: i32 = 4
+priv const NO_WAY: i32 = 100
+
+pub fn Game.settle_blocks(mut g: Game) {
+    for task in [Task.Loose, .Falling, .Water, .Lava, .QuickLava, .Burning, .Felled, .Second, .Fourth, .Sixth, .Eighth, .Soon, .Late] {
+        for _ in 0..if task == .Burning || task == .Felled { COSTLY_UPDATES } else { PLAIN_UPDATES } {
+            let .Some((x, y, z)) = g.updates.next(task, g.ticks) else { break }
+            let block = g.world.peek(x, y, z)
+            let b = g.world.blocks.of(block)
+            match task {
+                .Loose => g.check_hold(x, y, z, block),
+                .Falling => g.fall_down(x, y, z, block),
+                .Water => if b.water { g.flow(x, y, z, block) },
+                .Lava | .QuickLava => if b.lava { g.flow(x, y, z, block) },
+                .Burning => g.burn(x, y, z, block),
+                .Felled => g.let_leaves_go(x, y, z),
+                _ => g.trigger(x, y, z, block),
+            }
+        }
+    }
+    g.settle_signals()
+}
+
+/// Breaks a block that has lost its other half or what it is attached to.
+priv fn Game.check_hold(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    if is_portal(block) {
+        g.check_portal(x, y, z, block)
+        return
+    }
+    let b = g.world.blocks.of(block)
+    if b.mate_side is .Some(side) {
+        let (mx, my, mz) = beside(x, y, z, side)
+        if g.world.peek(mx, my, mz) != b.mate && g.world.loaded(realm.column(mx, my), mz >> 4).is_some() {
+            // The other half has dropped the item for both.
+            g.change_block(x, y, z, AIR)
+            return
+        }
+    }
+    if !g.supported(block, x, y, z) { g.destroy(x, y, z, .None, Stack.default(), true) }
+}
+
+/// Falling blocks go down one block at a time.
+priv fn Game.fall_down(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    if !g.world.blocks.of(block).falls || !realm.inside(y - 1) { return }
+    let below = g.world.blocks.of(g.world.peek(x, y - 1, z))
+    if below.solid { return }
+    if !below.replaceable { g.destroy(x, y - 1, z, .None, Stack.default(), true) }
+    g.change_block(x, y, z, AIR)
+    g.change_block(x, y - 1, z, block)
+}
+
+// Liquids. Their level is 8 for sources and falling liquid, and falls to 1 with the distance.
+
+priv fn Block.level(b: Block) -> i32 { if b.depth >= 8 { 8 } else { 8 - b.depth.to_i32() } }
+priv fn Block.same_liquid(a: Block, b: Block) -> bool { (a.water && b.water) || (a.lava && b.lava) }
+priv fn Block.source(b: Block) -> bool { b.liquid() && b.depth == 0 }
+/// Whether a liquid can take the place of a block, washing it away.
+priv fn Block.gives_way(b: Block) -> bool { !b.liquid() && !b.solid && b.on_use == .Nothing && (b.replaceable || b.support_side.is_some()) }
+
+/// The state of the liquid that `like` is, at a level.
+priv fn liquid_at(like: Block, level: i32) -> u16 { (if like.water { BLOCK_FLOWING_WATER } else { BLOCK_FLOWING_LAVA }) + (8 - level).to_u16() }
+priv fn falling_liquid(like: Block) -> u16 { (if like.water { BLOCK_FLOWING_WATER } else { BLOCK_FLOWING_LAVA }) + 8 }
+
+/// Flows into a place, if that is possible.
+priv fn Game.pour(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let b = g.world.blocks.of(block)
+    let was = g.world.peek(x, y, z)
+    let there = g.world.blocks.of(was)
+    if there.same_liquid(b) {
+        if !there.source() && there.level() < b.level() { g.change_block(x, y, z, block) }
+        return
+    }
+    if there.liquid() {
+        // Lava comes down on water, or the other way round.
+        g.change_block(x, y, z, if b.lava { BLOCK_STONE } else if there.source() { BLOCK_OBSIDIAN } else { BLOCK_COBBLESTONE })
+        return
+    }
+    if !there.gives_way() { return }
+    if was != AIR { g.destroy(x, y, z, .None, Stack.default(), true) }
+    g.change_block(x, y, z, block)
+}
+
+/// Turns lava that touches water into rock. Returns whether it did.
+priv fn Game.harden(mut g: Game, x: i32, y: i32, z: i32, b: Block) -> bool {
+    if !b.lava { return false }
+    for side in 1..6u8 {
+        let (nx, ny, nz) = beside(x, y, z, side)
+        if !g.world.blocks.of(g.world.peek(nx, ny, nz)).water { continue }
+        g.change_block(x, y, z, if b.source() { BLOCK_OBSIDIAN } else { BLOCK_COBBLESTONE })
+        g.sound_at("fizz", x, y, z)
+        return true
+    }
+    false
+}
+
+/// Steps to the nearest place where a liquid could go down, going first to a side.
+priv fn Game.way_down(mut g: Game, x: i32, y: i32, z: i32, side: u8, steps: i32, b: Block) -> i32 {
+    let (nx, _, nz) = beside(x, y, z, side)
+    let there = g.world.blocks.of(g.world.peek(nx, y, nz))
+    if !there.gives_way() && !(there.same_liquid(b) && !there.source()) { return NO_WAY }
+    let below = g.world.blocks.of(g.world.peek(nx, y - 1, nz))
+    if below.gives_way() || below.same_liquid(b) { return steps }
+    if steps >= VIEW { return NO_WAY }
+    let best = NO_WAY
+    for next in 2..6u8 { if next != side ^ 1 { best = std.num.min(best, g.way_down(nx, y, nz, next, steps + 1, b)) } }
+    best
+}
+
+priv fn Game.flow(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let b = g.world.blocks.of(block)
+    if g.harden(x, y, z, b) { return }
+    let step: i32 = if b.water || realm.of(y) == realm.NETHER { 1 } else { 2 }
+    let below = g.world.blocks.of(g.world.peek(x, y - 1, z))
+    let now = b
+    if !b.source() {
+        // What feeds it: liquid above or a higher level beside it.
+        let best: i32 = 0
+        let sources: i32 = 0
+        for side in 2..6u8 {
+            let (nx, _, nz) = beside(x, y, z, side)
+            let n = g.world.blocks.of(g.world.peek(nx, y, nz))
+            if !n.same_liquid(b) { continue }
+            if n.source() { sources += 1 }
+            best = std.num.max(best, n.level() - step)
+        }
+        let state = if b.water && sources >= 2 && (below.solid || (below.water && below.source())) { BLOCK_WATER }
+            else if g.world.blocks.of(g.world.peek(x, y + 1, z)).same_liquid(b) { falling_liquid(b) }
+            else if best > 0 { liquid_at(b, best) } else { AIR }
+        if state != block { g.change_block(x, y, z, state) }
+        if state == AIR { return }
+        now = g.world.blocks.of(state)
+    }
+    if realm.inside(y - 1) && (below.gives_way() || (below.liquid() && (!below.source() || !below.same_liquid(b)))) {
+        g.pour(x, y - 1, z, falling_liquid(b))
+        if !now.source() { return }
+    }
+    // Over its own kind it only spreads as a source.
+    if below.same_liquid(b) && !now.source() { return }
+    let next = now.level() - step
+    if next <= 0 { return }
+    let ways: [i32; 6] = [NO_WAY; 6]
+    let best = NO_WAY
+    for side in 2..6u8 {
+        let steps = g.way_down(x, y, z, side, 1, b)
+        ways[side.to_u64()] = steps
+        best = std.num.min(best, steps)
+    }
+    for side in 2..6u8 {
+        if ways[side.to_u64()] != best { continue }
+        let (nx, _, nz) = beside(x, y, z, side)
+        g.pour(nx, y, nz, liquid_at(b, next))
+    }
+}
+
+// Fire.
+
+/// Looks at a fire again. What it does depends on its age, on what burns around it and on the air.
+priv fn Game.burn(mut g: Game, x: i32, y: i32, z: i32, block: u16) {
+    let n = g.world.life.of(block)
+    if n.growth != .Fire || !g.world.level.rules.on(RULE_FIRE) { return }
+    let below = g.world.peek(x, y - 1, z)
+    if below == BLOCK_NETHERRACK || below == BLOCK_MAGMA {
+        g.kindle(x, y, z)
+        return
+    }
+    let age = n.param.to_i32()
+    let drowned = g.wet_by_rain(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5) && g.random.unit() < 0.2 + age.to_f64() * 0.03
+    let starved = g.tinder_beside(x, y, z) == 0 && (!g.world.blocks.of(below).solid || age > 3)
+    if drowned || starved || (age == 15 && g.world.life.of(below).tinder == 0 && g.random.one_in(4)) {
+        g.change_block(x, y, z, AIR)
+        return
+    }
+    if age < 15 && g.random.one_in(3) { g.world.set(x, y, z, n.next) }
+    g.kindle(x, y, z)
+
+    let humid = g.world.life.biome(g.world.biome(x, y, z)).humid
+    for side in 0..6u8 {
+        let (nx, ny, nz) = beside(x, y, z, side)
+        g.consume(nx, ny, nz, (if side < 2 { 250 } else { 300 }) - if humid { 50 } else { 0 }, age)
+    }
+    // It jumps to places around it, and further up than down.
+    for dy in -1..5i32 { for dx in -1..2i32 { for dz in -1..2i32 { g.leap(x + dx, y + dy, z + dz, if dy > 1 { dy * 100 } else { 100 }, age, humid) } } }
+}
+
+/// Fire comes to a free place beside something that burns, if chance has it.
+priv fn Game.leap(mut g: Game, x: i32, y: i32, z: i32, odds: i32, age: i32, humid: bool) {
+    if g.world.peek(x, y, z) != AIR { return }
+    let tinder = g.tinder_beside(x, y, z)
+    if tinder == 0 { return }
+    // 14 stands for the normal difficulty.
+    let chance = (tinder + 40 + 14) / (age + 30) / if humid { 2 } else { 1 }
+    if chance > 0 && g.random.below(odds) <= chance && !g.wet_by_rain(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5) { g.spread_fire(x, y, z, age) }
+}
+
+/// Puts a new fire somewhere, a little older or as old as the one it comes from.
+priv fn Game.spread_fire(mut g: Game, x: i32, y: i32, z: i32, age: i32) {
+    if !realm.inside(y) { return }
+    let fire = BLOCK_FIRE
+    let wanted = std.num.min(age + g.random.below(5) / 4, 15)
+    while g.world.life.of(fire).param.to_i32() < wanted { fire = g.world.life.of(fire).next }
+    g.change_block(x, y, z, fire)
+    g.kindle(x, y, z)
+}
+
+/// Burns a block away, if chance has it.
+priv fn Game.consume(mut g: Game, x: i32, y: i32, z: i32, odds: i32, age: i32) {
+    let n = g.world.life.of(g.world.peek(x, y, z))
+    if g.random.below(odds) >= n.fuel.to_i32() || !realm.inside(y) { return }
+    let tnt = n.growth == .Tnt
+    if !tnt && g.random.below(age + 10) < 5 && !g.wet_by_rain(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5) { g.spread_fire(x, y, z, age) } else { g.destroy(x, y, z, .None, Stack.default(), false) }
+    if tnt && g.world.level.rules.on(RULE_TNT) { g.prime(x, y, z, 80) }
+}
